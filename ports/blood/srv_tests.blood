@@ -1,0 +1,168 @@
+namespace proxy
+
+const OWNER: str = "_kerberos._tcp.TEST.LOCAL"
+/// Where the question's name stands, as a pointer.
+const TO_OWNER: [u8; 2] = [0xc0, 0x0c]
+
+fn push_name(mut m: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        if label.is_empty() { continue }
+        m.push_byte(label.len().to_u8())
+        m.push_str(label)
+    }
+    m.push_byte(0)
+}
+
+fn push_u16s(mut m: std.bytes.Bytes, values: [u16]) {
+    for v in values { m.push_u16_be(v) }
+}
+
+/// The answer of a name server to our question, with these records.
+fn dns_answer(records: Vec<Srv>) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.new()
+    push_u16s(mut m, [0, 0x8000, 1, records.len().to_u16(), 0, 0])
+    push_name(mut m, OWNER)
+    push_u16s(mut m, [TYPE_SRV, CLASS_IN])
+    for r in records {
+        let body = std.bytes.Bytes.new()
+        push_u16s(mut body, [r.priority, r.weight, r.port])
+        push_name(mut body, r.host)
+        m.push_bytes(TO_OWNER)
+        push_u16s(mut m, [TYPE_SRV, CLASS_IN, 0, 30, body.len().to_u16()])
+        m.push_bytes(body.view_of())
+    }
+    m
+}
+
+fn parsed(m: std.bytes.Bytes) -> Option<Vec<Srv>> { (try parse_srv(OWNER, m.view_of())).ok() }
+
+fn four_records() -> Vec<Srv> {
+    [
+        Srv { priority: 30, weight: 0, port: 88, host: "a.test" }, Srv { priority: 20, weight: 1, port: 88, host: "b.test" },
+        Srv { priority: 20, weight: 9, port: 89, host: "c.test" }, Srv { priority: 10, weight: 0, port: 88, host: "d.test" },
+    ]
+}
+
+test "an answer gives its records, and any part of it gives nothing" {
+    let m = dns_answer(four_records())
+    assert parsed(m) is .Some(got) && got == four_records()
+    for i in 0..m.len() {
+        assert (try parse_srv(OWNER, m.view_range(0, i))).is_err()
+    }
+    assert parsed(dns_answer([])) is .Some(none) && none.is_empty()
+    m.push_byte(0)
+    assert parsed(m) is .None
+}
+
+test "a cut answer, an error and a question are no answer" {
+    let cases: Vec<(u64, u8)> = [(2, 0x82), (2, 0x00), (3, 0x03), (3, 0x02)]
+    for (at, value) in cases {
+        let m = dns_answer(four_records())
+        m.set(at, value)
+        assert parsed(m) is .None
+    }
+}
+
+test "a message longer than DNS allows is refused" {
+    let m = dns_answer([])
+    // One more record of a kind that nobody reads fills the message.
+    m.set(7, 1)
+    m.push_bytes(TO_OWNER)
+    let rest = MOST_MESSAGE - m.len() - 10
+    push_u16s(mut m, [1, CLASS_IN, 0, 30, rest.to_u16()])
+    for _ in 0..rest { m.push_byte(0) }
+    assert m.len() == MOST_MESSAGE && parsed(m) is .Some(_)
+    m.set(m.len() - rest - 1, (rest + 1 & 0xff).to_u8())
+    m.set(m.len() - rest - 2, (rest + 1 >> 8).to_u8())
+    m.push_byte(0)
+    assert parsed(m) is .None
+}
+
+test "names that point in a ring, ahead of the message or out of their record are refused" {
+    let whole = dns_answer([Srv { priority: 1, weight: 0, port: 88, host: "localhost" }])
+    let host = whole.len() - 11
+    let ring = whole.clone()
+    ring.set(host, 0xc0)
+    ring.set(host + 1, host.to_u8())
+    ring.set(host - 7, 8)
+    ring.truncate(host + 2)
+    assert parsed(ring) is .None
+    let past = ring.clone()
+    past.set(host + 1, (host + 2).to_u8())
+    assert parsed(past) is .None
+    let cut = ring.clone()
+    cut.set(host - 7, 7)
+    cut.truncate(host + 1)
+    assert parsed(cut) is .None
+    let question = whole.clone()
+    question.set(DNS_HEAD, 0xc0)
+    question.set(DNS_HEAD + 1, 0x0c)
+    assert parsed(question) is .None
+    let fine = ring.clone()
+    fine.set(host + 1, 0x0c)
+    assert parsed(fine) is .Some(got) && got[0].host == OWNER
+}
+
+test "a record of another name, kind or class does not count" {
+    let record: Vec<Srv> = [Srv { priority: 1, weight: 0, port: 88, host: "a.test" }]
+    let kind = dns_answer([]).len() + 3
+    let cases: Vec<(u64, u8)> = [(kind, 1), (kind + 2, 3)]
+    for (at, value) in cases {
+        let m = dns_answer(record)
+        m.set(at, value)
+        assert parsed(m) is .Some(got) && got.is_empty()
+    }
+    assert (try parse_srv("_kerberos._tcp.OTHER", dns_answer(record).view_of())) is .Ok(got) && got.is_empty()
+    assert (try parse_srv("_KERBEROS._tcp.test.local", dns_answer(record).view_of())) is .Ok(got) && got.len() == 1
+}
+
+test "a record without a port, a host or a host name spoils the answer" {
+    for bad in [
+        Srv { priority: 0, weight: 0, port: 0, host: "a.test" }, Srv { priority: 0, weight: 0, port: 88, host: "." },
+        Srv { priority: 0, weight: 0, port: 88, host: "-a.test" }, Srv { priority: 0, weight: 0, port: 88, host: "a b.test" },
+        Srv { priority: 0, weight: 0, port: 88, host: "a/b.test" }, Srv { priority: 0, weight: 0, port: 88, host: "a:b" },
+    ] {
+        let records = four_records()
+        records.push(bad.clone())
+        assert parsed(dns_answer(records)) is .None
+    }
+}
+
+test "a name has labels of 63 bytes and 255 bytes at most" {
+    let label = "a".repeat(63)
+    let longest = "$label.$label.$label.${"a".repeat(61)}"
+    for (host, good) in [(longest.clone(), true), ("${longest}a", false), ("${"a".repeat(64)}.test", false)] {
+        assert parsed(dns_answer([Srv { priority: 0, weight: 0, port: 88, host: host.clone() }])).is_some() == good
+    }
+}
+
+layer Directory.Draws(high: bool): Directory {
+    fn addresses(host: str, port: str, until: u64) -> Vec<std.sys.SocketAddr> { [] }
+    fn services(owner: str, until: u64) -> std.bytes.Bytes { std.bytes.Bytes.new() }
+    fn draw(most: u32) -> u32 { if high { most } else { 0 } }
+}
+
+test "priority decides first, then a draw by weight" {
+    for (high, expected) in [(false, "dbca"), (true, "dcba")] {
+        provide { Directory.Draws(high) } {
+            let list = four_records()
+            order_srv(mut list)
+            for i in 0..4 { assert list[i].host.byte(0) == expected.byte(i) }
+        }
+    }
+    let zero: Vec<Srv> = [Srv { priority: 0, weight: 1, host: "a" }, Srv { priority: 0, weight: 0, host: "b" }, Srv { priority: 0, weight: 9, host: "c" }]
+    provide { Directory.Draws(false) } { order_srv(mut zero) }
+    assert zero[0].weight == 0
+}
+
+test "no bytes make the parser trap or give a bad record" {
+    verify.property(seed: 5601, trials: 400) { mut t =>
+        let m = dns_answer(four_records())
+        for _ in 0..t.pick(6) { m.set(t.pick(m.len()), t.pick(256).to_u8()) }
+        m.truncate(t.pick(m.len() + 1))
+        match parsed(m) {
+            .None => true,
+            .Some(list) => list.all { r => r.port != 0 && is_host_name(r.host) && r.host.len() < MOST_NAME },
+        }
+    }
+}

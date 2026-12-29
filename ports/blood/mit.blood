@@ -1,0 +1,342 @@
+/// MIT Kerberos as this program uses it: its functions, the layouts of its structures, and the
+/// memory that both sides see. The layouts are those of krb5.h of release 1.20.
+namespace proxy
+
+@repr(transparent) @derive(Copy) pub struct Context { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Principal { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct LoginOptions { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct LoginSteps { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct ServiceSteps { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Cache { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct AuthContext { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct CipherKey { priv raw: u64 }
+@repr(transparent) @derive(Copy) pub struct Profile { priv raw: u64 }
+
+/// Where the library writes a pointer.
+@repr(C) @derive(Copy) pub struct Address { value: u64 = 0 }
+@repr(C) @derive(Copy) pub struct Length { value: u64 = 0 }
+@repr(C) @derive(Copy) pub struct Flags { value: u32 = 0 }
+@repr(C) @derive(Copy) pub struct Number { value: i32 = 0 }
+
+@repr(C) @derive(Copy) pub struct Data { magic: i32 = 0, length: u32 = 0, at: u64 = 0 }
+
+@repr(C) @derive(Copy) pub struct KeyBlock { magic: i32 = 0, enctype: i32 = 0, length: u32 = 0, at: u64 = 0 }
+
+@repr(C) @derive(Copy) pub struct Sealed { magic: i32 = 0, enctype: i32 = 0, version: u32 = 0, text: Data = Data {} }
+
+@repr(C)
+pub struct Creds {
+    magic: i32 = 0
+    client: u64 = 0
+    server: u64 = 0
+    key: KeyBlock = KeyBlock {}
+    auth_time: u32 = 0
+    start_time: u32 = 0
+    end_time: u32 = 0
+    renew_till: u32 = 0
+    for_user: u32 = 0
+    flags: i32 = 0
+    addresses: u64 = 0
+    ticket: Data = Data {}
+    second_ticket: Data = Data {}
+    auth_data: u64 = 0
+}
+
+/// The start of a krb5_error, up to the code.
+@repr(C) @derive(Copy)
+pub struct ErrorHead { magic: i32 = 0, client_sec: i32 = 0, client_usec: i32 = 0, server_usec: i32 = 0, server_sec: i32 = 0, code: u32 = 0 }
+
+fn sized(size: u64, in_c: u64) -> u64 {
+    assert size == in_c
+    size
+}
+const ADDRESS_SIZE: u64 = sized(std.mem.size_of<Address>(), 8)
+const ERROR_HEAD_SIZE: u64 = sized(std.mem.size_of<ErrorHead>(), 24)
+const DATA_SIZE: u64 = sized(std.mem.size_of<Data>(), 16)
+const KEY_BLOCK_SIZE: u64 = sized(std.mem.size_of<KeyBlock>(), 24)
+const SEALED_SIZE: u64 = sized(std.mem.size_of<Sealed>(), 32)
+const CREDS_SIZE: u64 = sized(std.mem.size_of<Creds>(), 120)
+
+pub shareable extern service Krb5 {
+    fn set_env(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 = "setenv";
+    fn init_context(mut out: Address) -> i32 = "krb5_init_context";
+    fn free_context(ctx: Context) = "krb5_free_context";
+    fn message(ctx: Context, code: i32) -> u64 = "krb5_get_error_message";
+    fn free_message(ctx: Context, text: u64) = "krb5_free_error_message";
+    fn set_time(ctx: Context, sec: u32, usec: i32) -> i32 = "krb5_set_real_time";
+    fn parse_name(ctx: Context, name: std.ffi.CStr, mut out: Address) -> i32 = "krb5_parse_name";
+    fn free_principal(ctx: Context, who: Principal) = "krb5_free_principal";
+    fn host_realm(ctx: Context, host: std.ffi.CStr, mut out: Address) -> i32 = "krb5_get_host_realm";
+    fn free_host_realm(ctx: Context, list: u64) -> i32 = "krb5_free_host_realm";
+    fn options(ctx: Context, mut out: Address) -> i32 = "krb5_get_init_creds_opt_alloc";
+    fn free_options(ctx: Context, options: LoginOptions) = "krb5_get_init_creds_opt_free";
+    fn renew_life(options: LoginOptions, seconds: i32) = "krb5_get_init_creds_opt_set_renew_life";
+    fn login(ctx: Context, who: Principal, prompter: u64, prompter_data: u64, start: i32, options: LoginOptions, mut out: Address) -> i32 = "krb5_init_creds_init";
+    fn password(ctx: Context, login: LoginSteps, @ptr password: [u8]) -> i32 = "krb5_init_creds_set_password";
+    fn login_step(ctx: Context, login: LoginSteps, reply: Data, mut request: Data, mut realm: Data, mut flags: Flags) -> i32 = "krb5_init_creds_step";
+    fn login_creds(ctx: Context, login: LoginSteps, mut out: Creds) -> i32 = "krb5_init_creds_get_creds";
+    fn free_login(ctx: Context, login: LoginSteps) = "krb5_init_creds_free";
+    fn cache(ctx: Context, kind: std.ffi.CStr, hint: u64, mut out: Address) -> i32 = "krb5_cc_new_unique";
+    fn init_cache(ctx: Context, cache: Cache, who: Principal) -> i32 = "krb5_cc_initialize";
+    fn store(ctx: Context, cache: Cache, creds: Creds) -> i32 = "krb5_cc_store_cred";
+    fn free_cache(ctx: Context, cache: Cache) -> i32 = "krb5_cc_destroy";
+    fn service(ctx: Context, cache: Cache, want: Creds, options: i32, mut out: Address) -> i32 = "krb5_tkt_creds_init";
+    fn service_step(ctx: Context, service: ServiceSteps, reply: Data, mut request: Data, mut realm: Data, mut flags: Flags) -> i32 = "krb5_tkt_creds_step";
+    fn free_service(ctx: Context, service: ServiceSteps) = "krb5_tkt_creds_free";
+    fn read_error(ctx: Context, reply: Data, mut out: Address) -> i32 = "krb5_rd_error";
+    fn free_error(ctx: Context, error: u64) = "krb5_free_error";
+    fn free_data(ctx: Context, mut data: Data) = "krb5_free_data_contents";
+    fn free_creds(ctx: Context, mut creds: Creds) = "krb5_free_cred_contents";
+    fn profile(ctx: Context, mut out: Address) -> i32 = "krb5_get_profile";
+    fn profile_values(profile: Profile, @ptr path: [Address], mut out: Address) -> i64 = "profile_get_values";
+    fn profile_flag(profile: Profile, section: std.ffi.CStr, name: std.ffi.CStr, below: u64, otherwise: i32, mut out: Number) -> i64 = "profile_get_boolean";
+    fn free_values(list: u64) = "profile_free_list";
+    fn free_profile(profile: Profile) = "profile_release";
+    fn auth_context(ctx: Context, mut out: Address) -> i32 = "krb5_auth_con_init";
+    fn auth_flags(ctx: Context, auth: AuthContext, flags: i32) -> i32 = "krb5_auth_con_setflags";
+    fn auth_checksum(ctx: Context, auth: AuthContext, kind: i32) -> i32 = "krb5_auth_con_set_req_cksumtype";
+    fn free_auth(ctx: Context, auth: AuthContext) -> i32 = "krb5_auth_con_free";
+    fn cipher_key(ctx: Context, block: KeyBlock, mut out: Address) -> i32 = "krb5_k_create_key";
+    fn free_cipher_key(ctx: Context, key: CipherKey) = "krb5_k_free_key";
+    fn encrypt(ctx: Context, key: CipherKey, usage: i32, state: u64, plain: Data, mut sealed: Sealed) -> i32 = "krb5_k_encrypt";
+    fn decrypt(ctx: Context, key: CipherKey, usage: i32, state: u64, sealed: Sealed, mut plain: Data) -> i32 = "krb5_k_decrypt";
+    fn sealed_length(ctx: Context, enctype: i32, plain: u64, mut out: Length) -> i32 = "krb5_c_encrypt_length";
+    fn key_lengths(ctx: Context, enctype: i32, mut random: Length, mut key: Length) -> i32 = "krb5_c_keylengths";
+    fn random(ctx: Context, mut out: Data) -> i32 = "krb5_c_random_make_octets";
+    fn random_key(ctx: Context, enctype: i32, random: Data, mut out: KeyBlock) -> i32 = "krb5_c_random_to_key";
+    fn service_creds(ctx: Context, service: ServiceSteps, mut out: Creds) -> i32 = "krb5_tkt_creds_get_creds";
+    fn check_skew(ctx: Context, start: u32) -> i32 = "krb5_check_clockskew";
+    fn request(ctx: Context, mut auth: Address, options: i32, checksum: Data, creds: Creds, mut out: Data) -> i32 = "krb5_mk_req_extended";
+    fn time(ctx: Context, mut sec: Flags, mut usec: Number) -> i32 = "krb5_us_timeofday";
+}
+
+/// The calls whose answer decides whether a ticket is good. The tests put other answers in their place.
+pub shareable service Krb5Grant {
+    fn service_creds(ctx: Context, service: ServiceSteps, mut out: Creds) -> i32;
+    fn check_skew(ctx: Context, start: u32) -> i32;
+    fn request(ctx: Context, mut auth: Address, options: i32, checksum: Data, creds: Creds, mut out: Data) -> i32;
+    fn time(ctx: Context, mut sec: Flags, mut usec: Number) -> i32;
+}
+
+pub layer Krb5Grant.Live: Krb5Grant needs { Krb5 } {
+    fn service_creds(ctx: Context, service: ServiceSteps, mut out: Creds) -> i32 { Krb5.service_creds(ctx, service, mut out) }
+    fn check_skew(ctx: Context, start: u32) -> i32 { Krb5.check_skew(ctx, start) }
+    fn request(ctx: Context, mut auth: Address, options: i32, checksum: Data, creds: Creds, mut out: Data) -> i32 {
+        Krb5.request(ctx, mut auth, options, checksum, creds, mut out)
+    }
+    fn time(ctx: Context, mut sec: Flags, mut usec: Number) -> i32 { Krb5.time(ctx, mut sec, mut usec) }
+}
+
+pub shareable extern service CMemory {
+    fn alloc(count: u64, size: u64) -> u64 = "calloc";
+    fn free(at: u64) = "free";
+    fn wipe(at: u64, n: u64) = "explicit_bzero";
+    fn text_length(at: u64) -> u64 = "strlen";
+    fn load_address(mut to: Address, from: u64, n: u64) -> u64 = "memcpy";
+    fn load_error(mut to: ErrorHead, from: u64, n: u64) -> u64 = "memcpy";
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+}
+
+@derive(Eq, Show, Copy)
+pub struct KrbCode { pub code: i32 }
+
+fn check(code: i32) fails { KrbCode } { if code != 0 { fail KrbCode { code } } }
+
+const PROF_NO_SECTION: i64 = -1429577726
+const PROF_NO_RELATION: i64 = -1429577725
+const KRB5_CC_NOMEM: i32 = -1765328186
+const PROTOCOL_CODES: u32 = 128
+const KRB_ERR_GENERIC: u32 = 60
+
+/// Memory for bytes that the library reaches through a pointer in a structure. A buffer of Blood
+/// may move or end while C still knows its address.
+pub linear struct CBuffer { priv at: u64, room: u64 }
+
+/// Zeroed memory of the C library.
+fn c_alloc(size: u64) -> u64 needs { CMemory } fails { KrbCode } {
+    let at = CMemory.alloc(1, std.num.max(size, 1))
+    if at == 0 { fail KrbCode { code: KRB5_CC_NOMEM } }
+    at
+}
+
+pub fn CBuffer.new(room: u64) -> CBuffer needs { CMemory } fails { KrbCode } { CBuffer { at: c_alloc(room)?, room } }
+
+pub fn CBuffer.of(bytes: [u8]) -> CBuffer needs { CMemory } fails { KrbCode } {
+    let b = CBuffer.new(bytes.len())?
+    b.put(0, bytes)
+    b
+}
+
+pub fn CBuffer.place(b: CBuffer, from: u64, n: u64) -> u64 {
+    assert from <= b.room && n <= b.room - from
+    b.at + from
+}
+
+pub fn CBuffer.put(b: CBuffer, to: u64, bytes: [u8]) needs { CMemory } {
+    let at = b.place(to, bytes.len())
+    let _ = CMemory.copy_in(at, bytes, bytes.len())
+}
+
+pub fn CBuffer.bytes(b: CBuffer, from: u64, n: u64) -> std.bytes.Bytes needs { CMemory } { bytes_at(b.place(from, n), n) }
+
+pub fn CBuffer.data(b: CBuffer, from: u64, n: u64) -> Data { Data { length: n.to_u32(), at: b.place(from, n) } }
+
+pub fn CBuffer.free(move b: CBuffer) needs { CMemory } {
+    let CBuffer { at, room } = move b
+    CMemory.wipe(at, room)
+    CMemory.free(at)
+}
+
+fn bytes_at(at: u64, n: u64) -> std.bytes.Bytes needs { CMemory } {
+    let out = std.bytes.Bytes.zeroed(n)
+    if n > 0 { let _ = CMemory.copy_out(mut out.slice_mut(0, n), at, n) }
+    out
+}
+
+/// The bytes of a krb5_data that the library allocated, which this frees.
+fn Data.take(mut d: Data, ctx: Context) -> std.bytes.Bytes needs { Krb5, CMemory } {
+    let out = bytes_at(d.at, d.length.to_u64())
+    Krb5.free_data(ctx, mut d)
+    out
+}
+
+fn text_at(at: u64) -> str needs { CMemory } { std.bytes.Bytes.into_str_lossy(bytes_at(at, CMemory.text_length(at))) }
+
+/// A list of C strings that ends with NULL.
+fn texts_at(list: u64) -> Vec<str> needs { CMemory } {
+    let out: Vec<str> = []
+    let next = list
+    loop {
+        let text = Address {}
+        let _ = CMemory.load_address(mut text, next, ADDRESS_SIZE)
+        if text.value == 0 { return out }
+        out.push(text_at(text.value))
+        next += ADDRESS_SIZE
+    }
+}
+
+fn Context.open() -> Context needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    check(Krb5.init_context(mut out))?
+    Context { raw: out.value }
+}
+
+/// The library keeps details of its last error, so this comes right after the call that failed.
+fn Context.explain(ctx: Context, code: i32, what: str) -> str needs { Krb5, CMemory } {
+    let text = Krb5.message(ctx, code)
+    if text == 0 { return "$what: unknown error" }
+    let words = text_at(text)
+    Krb5.free_message(ctx, text)
+    "$what: $words"
+}
+
+fn Context.principal(ctx: Context, name: str) -> Principal needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+        check(Krb5.parse_name(ctx, text, mut out))?
+    }
+    Principal { raw: out.value }
+}
+
+fn Context.login_options(ctx: Context) -> LoginOptions needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    check(Krb5.options(ctx, mut out))?
+    LoginOptions { raw: out.value }
+}
+
+fn Context.login(ctx: Context, who: Principal, options: LoginOptions) -> LoginSteps needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    check(Krb5.login(ctx, who, 0, 0, 0, options, mut out))?
+    LoginSteps { raw: out.value }
+}
+
+fn Context.memory_cache(ctx: Context) -> Cache needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    check(Krb5.cache(ctx, c"MEMORY", 0, mut out))?
+    Cache { raw: out.value }
+}
+
+fn Context.service(ctx: Context, cache: Cache, client: Principal, server: Principal) -> ServiceSteps needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    check(Krb5.service(ctx, cache, Creds { client: client.raw, server: server.raw }, KRB5_GC_NO_STORE, mut out))?
+    ServiceSteps { raw: out.value }
+}
+
+fn Context.cipher_key(ctx: Context, block: KeyBlock) -> CipherKey needs { Krb5 } fails { KrbCode } {
+    let out = Address {}
+    check(Krb5.cipher_key(ctx, block, mut out))?
+    CipherKey { raw: out.value }
+}
+
+fn Context.key_lengths(ctx: Context, enctype: i32) -> (u64, u64) needs { Krb5 } fails { KrbCode } {
+    let random = Length {}
+    let key = Length {}
+    check(Krb5.key_lengths(ctx, enctype, mut random, mut key))?
+    (random.value, key.value)
+}
+
+fn Context.sealed_length(ctx: Context, enctype: i32, plain: u64) -> u64 needs { Krb5 } fails { KrbCode } {
+    let out = Length {}
+    check(Krb5.sealed_length(ctx, enctype, plain, mut out))?
+    out.value
+}
+
+/// The code of a KRB-ERROR, or `.None` if the reply is something else.
+fn Context.error_in(ctx: Context, reply: std.bytes.Bytes) -> Option<i32> needs { Krb5, CMemory } fails { KrbCode } {
+    let block = CBuffer.of(reply.view_of())?
+    let out = Address {}
+    let rc = Krb5.read_error(ctx, block.data(0, reply.len()), mut out)
+    block.free()
+    if rc != 0 { return .None }
+    let head = ErrorHead {}
+    let _ = CMemory.load_error(mut head, out.value, ERROR_HEAD_SIZE)
+    Krb5.free_error(ctx, out.value)
+    .Some(kdc_code(head.code))
+}
+
+/// The library numbers the codes of the protocol from the base of its error table. The number
+/// comes from the network and may be anything.
+fn kdc_code(protocol: u32) -> i32 {
+    let known = if protocol < PROTOCOL_CODES { protocol } else { KRB_ERR_GENERIC }
+    (ERROR_TABLE_BASE_KRB5 + known.to_i64()).to_i32()
+}
+
+/// The realm of a host from the configuration, if it names one.
+fn Context.realm_of(ctx: Context, host: str) -> str needs { Krb5, CMemory } {
+    let out = Address {}
+    let rc: i32 = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(host) catch { std.Malformed { .. } => return "" }
+        Krb5.host_realm(ctx, name, mut out)
+    }
+    if rc != 0 { return "" }
+    let realms = texts_at(out.value)
+    let _ = Krb5.free_host_realm(ctx, out.value)
+    if realms.is_empty() { "" } else { realms[0].clone() }
+}
+
+/// The KDCs that the configuration lists for a realm. `.None` means that DNS decides.
+fn Context.listed_kdcs(ctx: Context, realm: str) -> Option<Vec<str>> needs { Krb5, CMemory } fails { KrbCode } {
+    let out = Address {}
+    if Krb5.profile(ctx, mut out) != 0 { fail KrbCode { code: KRB5_REALM_UNKNOWN } }
+    let profile = Profile { raw: out.value }
+    defer Krb5.free_profile(profile)
+    let list = Address {}
+    let status: i64 = provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(realm) catch { std.Malformed { .. } => fail KrbCode { code: KRB5_KDC_UNREACH } }
+        let path = [Address { value: c"realms".as_ptr() }, Address { value: name.as_ptr() }, Address { value: c"kdc".as_ptr() }, Address {}]
+        Krb5.profile_values(profile, path, mut list)
+    }
+    if status == 0 {
+        let names = texts_at(list.value)
+        Krb5.free_values(list.value)
+        return .Some(names)
+    }
+    let enabled = Number {}
+    if status != PROF_NO_RELATION && status != PROF_NO_SECTION ||
+        Krb5.profile_flag(profile, c"libdefaults", c"dns_lookup_kdc", 0, 1, mut enabled) != 0 || enabled.value == 0 {
+        fail KrbCode { code: KRB5_KDC_UNREACH }
+    }
+    .None
+}

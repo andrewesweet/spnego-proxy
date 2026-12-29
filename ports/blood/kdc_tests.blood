@@ -1,0 +1,532 @@
+/// These tests talk to the KDC, the name server and the ports that tools/check_srv.sh starts.
+namespace proxy
+
+const ALICE: str = "alice@TEST.LOCAL"
+const HERE: str = "HTTP/localhost"
+const PATIENCE: u64 = 3 * SECOND
+const KRB5KRB_AP_ERR_SKEW: i32 = -1765328347
+const KRB5_BAD_ENCTYPE: i32 = -1765328196
+const ENCTYPE_UNKNOWN: i32 = 0x1ff
+const EFAULT: i32 = 14
+
+/// `dead` is bound and nobody listens. At `dropping` somebody reads a request and hangs up. At
+/// `mangling` the answers of the KDC come with a few wrong bytes.
+struct Stage { dir: str, port: u16, dead: u16, dropping: u16, mangling: u16 }
+
+fn port_of(name: str) -> u16 needs { std.sys.Env } { ((try std.num.parse_u64(std.sys.Env.var(name) ?? "")).ok() ?? 0).to_u16() }
+
+fn stage() -> Stage needs { std.sys.Env } {
+    let dir = std.sys.Env.var("KDC_DIR") ?? ""
+    assert !dir.is_empty()
+    Stage { dir, port: port_of("KDC_PORT"), dead: port_of("KDC_DEAD"), dropping: port_of("KDC_DROPPING"), mangling: port_of("KDC_MANGLING") }
+}
+
+fn Stage.use(s: Stage, config: str) needs { Krb5 } { assert (try load_krb5_config("${s.dir}/$config")).is_ok() }
+
+@derive(Copy, Eq)
+enum Names { Good, TwoAddresses, Unreachable, Root, Empty, Lost, DropsFirst }
+
+@derive(Copy, Eq)
+enum Grant { Whole, ShortKey, UnknownKey, HugeTicket }
+
+@derive(Copy, Eq)
+enum Watch { Right, Missing, Behind }
+
+@derive(Copy)
+struct Bent { names: Names = .Good, questions: u64 = 0, shift: i64 = 0, grant: Grant = .Whole, watch: Watch = .Right }
+
+shareable service Script {
+    fn names(n: Names);
+    fn questions() -> u64;
+    fn shift(seconds: i64);
+    fn grant(g: Grant);
+    fn watch(w: Watch);
+    fn now() -> Bent;
+}
+
+layer Script.Live: Script {
+    let b: std.sync.Shared<std.sync.Mutex<Bent>> = std.sync.Shared.new_mutex<Bent>(Bent {})
+    fn names(n: Names) { std.sync.Shared.with_mutex(b, { mut b => b.names = n }) }
+    fn questions() -> u64 { std.sync.Shared.with_mutex(b, { mut b => b.questions += 1; b.questions - 1 }) }
+    fn shift(seconds: i64) { std.sync.Shared.with_mutex(b, { mut b => b.shift = seconds }) }
+    fn grant(g: Grant) { std.sync.Shared.with_mutex(b, { mut b => b.grant = g }) }
+    fn watch(w: Watch) { std.sync.Shared.with_mutex(b, { mut b => b.watch = w }) }
+    fn now() -> Bent { std.sync.Shared.with_mutex(b, { mut b => b }) }
+}
+
+fn at_host(priority: u16, port: u16) -> Srv { Srv { priority, weight: 0, port, host: "localhost" } }
+
+layer Directory.Scripted(port: u16, dead: u16, dropping: u16): Directory needs { Script } {
+    fn addresses(host: str, service: str, until: u64) -> Vec<std.sys.SocketAddr> {
+        assert host == "localhost." || host == "other.test." || host == "127.0.0.1"
+        let port = ((try std.num.parse_u64(service)).ok() ?? 0).to_u16()
+        let good = std.sys.SocketAddr.localhost(port)
+        // Nobody listens at the first address of this host.
+        if host != "other.test." { return [good] }
+        [(try std.sys.SocketAddr.parse_ip("127.0.0.2", port)).ok() ?? good, good]
+    }
+    fn services(owner: str, until: u64) -> std.bytes.Bytes {
+        assert owner == OWNER
+        let _ = Script.questions()
+        let records: Vec<Srv> = match Script.now().names {
+            .Good => [
+                at_host(30, port), Srv { priority: 20, weight: 1, port, host: "localhost" },
+                Srv { priority: 20, weight: 9, port, host: "other.test" }, at_host(10, dead),
+            ],
+            .TwoAddresses => [Srv { priority: 10, weight: 0, port, host: "other.test" }],
+            .Unreachable => [at_host(10, dead)],
+            .Root => [Srv { priority: 0, weight: 0, port: 0, host: "." }],
+            .Empty => [],
+            .Lost => [at_host(10, dropping)],
+            .DropsFirst => [at_host(10, dropping), at_host(20, port)],
+        }
+        dns_answer(records)
+    }
+    fn draw(most: u32) -> u32 { 0 }
+}
+
+/// The grants of the library with one fault.
+layer Krb5Grant.Bent: Krb5Grant needs { Script, Krb5, CMemory } {
+    fn service_creds(ctx: Context, service: ServiceSteps, mut out: Creds) -> i32 {
+        let rc = Krb5.service_creds(ctx, service, mut out)
+        match Script.now().grant {
+            .ShortKey => { out.key.length = 1 },
+            .UnknownKey => { out.key.enctype = ENCTYPE_UNKNOWN },
+            _ => {},
+        }
+        rc
+    }
+    fn check_skew(ctx: Context, start: u32) -> i32 { Krb5.check_skew(ctx, (start.to_i64() + Script.now().shift).to_u32()) }
+    fn request(ctx: Context, mut auth: Address, options: i32, checksum: Data, creds: Creds, mut out: Data) -> i32 {
+        let rc = Krb5.request(ctx, mut auth, options, checksum, creds, mut out)
+        if rc == 0 && Script.now().grant == .HugeTicket {
+            Krb5.free_data(ctx, mut out)
+            let size = TOKEN_ROOM - TOKEN_WRAP + 1
+            out = Data { length: size.to_u32(), at: CMemory.alloc(size, 1) }
+        }
+        rc
+    }
+    fn time(ctx: Context, mut sec: Flags, mut usec: Number) -> i32 {
+        let watch = Script.now().watch
+        let rc = Krb5.time(ctx, mut sec, mut usec)
+        if watch == .Behind { sec.value -= 10 }
+        if watch == .Missing { EFAULT } else { rc }
+    }
+}
+
+/// The far side: what a server does with a token.
+@repr(C) @derive(Copy)
+struct Authenticator {
+    magic: i32 = 0
+    client: u64 = 0
+    checksum: u64 = 0
+    usec: i32 = 0
+    second: u32 = 0
+    subkey: u64 = 0
+    number: u32 = 0
+    auth_data: u64 = 0
+}
+const AUTHENTICATOR_SIZE: u64 = sized(std.mem.size_of<Authenticator>(), 56)
+
+shareable extern service Acceptor {
+    fn read(ctx: Context, mut auth: Address, request: Data, server: u64, keytab: u64, options: u64, ticket: u64) -> i32 = "krb5_rd_req";
+    fn authenticator(ctx: Context, auth: AuthContext, mut out: Address) -> i32 = "krb5_auth_con_getauthenticator";
+    fn free_authenticator(ctx: Context, at: u64) = "krb5_free_authenticator";
+    fn load(mut to: Authenticator, from: u64, n: u64) -> u64 = "memcpy";
+    fn load_key(mut to: KeyBlock, from: u64, n: u64) -> u64 = "memcpy";
+    fn random_key(ctx: Context, enctype: i32, mut out: KeyBlock) -> i32 = "krb5_c_make_random_key";
+    fn free_key(ctx: Context, mut key: KeyBlock) = "krb5_free_keyblock_contents";
+}
+
+fn code_of(code: i32) -> i64 { code.to_i64() - ERROR_TABLE_BASE_KRB5 }
+fn soon() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + PATIENCE }
+fn password() -> Vec<u8> { std.bytes.of_str("correct-horse-1") }
+
+fn logged_in(who: str) -> Ticket
+    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    let t = begin_login(who, soon())?
+    if (try finish_login(mut t, password(), soon())) is .Err(e) {
+        put_away(move t)
+        fail e
+    }
+    // Only this user has to prove the password before the KDC answers.
+    assert t.proof == (who == ALICE) && t.start > 0 && t.end > t.start
+    t
+}
+
+fn put_away(move t: Ticket) needs { Krb5 } { assert (try KrbState.free(move t.state)).is_ok() }
+
+/// The whole way from the configuration to a service ticket.
+fn attempt(s: Stage, config: str, questions: u64, works: bool)
+    needs { Script, Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    let before = Script.now().questions
+    s.use(config)
+    assert Script.now().questions == before
+    let result = try begin_login(ALICE, soon())
+    match move result {
+        .Err(e) => { assert !works && e.code == code_of(KRB5_KDC_UNREACH) && !e.sent },
+        .Ok(t) => {
+            assert works
+            if questions > 0 { assert t.state.servers is .Some(found) && found.first == std.num.min(found.names.len() - 1, 1) }
+            finish_login(mut t, password(), soon())?
+            let service = fetch_service(mut t, HERE, soon())?
+            assert t.state.servers is .None && service.end > service.start
+            put_away(move service)
+            put_away(move t)
+        },
+    }
+    assert Script.now().questions == before + questions
+}
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "a login finds its KDC in the file or by DNS, in the right order" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+        let s = stage()
+        provide { Directory.Scripted(s.port, s.dead, s.dropping) } {
+            Script.names(.Unreachable)
+            attempt(s, "listed", 0, true)?
+            attempt(s, "enabled", 1, false)?
+            Script.names(.Good)
+            attempt(s, "disabled", 0, false)?
+            for config in ["enabled", "default", "no-realms"] { attempt(s, config, 1, true)? }
+            Script.names(.TwoAddresses)
+            attempt(s, "enabled", 1, true)?
+            Script.names(.Root)
+            attempt(s, "enabled", 1, false)?
+            Script.names(.Empty)
+            attempt(s, "enabled", 1, false)?
+        }
+    }
+}
+
+@derive(Copy, Eq)
+enum Loss { Dropped, Refused, Wrong }
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "a proof goes to one KDC, and each failure says what was sent" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+        let s = stage()
+        provide { Directory.Scripted(s.port, s.dead, s.dropping) } {
+            s.use("enabled")
+            Script.names(.Lost)
+            assert (try begin_login(ALICE, soon())) is .Err(e) && e.code == code_of(KRB5_KDC_UNREACH) && e.sent
+            Script.names(.DropsFirst)
+            for loss in [Loss.Dropped, Loss.Refused, Loss.Wrong] {
+                let t = begin_login(ALICE, soon())?
+                let .Some(found) = t.state.servers else { fail KdcError { text: "no servers" } }
+                assert found.first == 1
+                if loss == .Dropped { found.first = 0 }
+                if loss == .Refused { found.names[1] = "localhost.:${s.dead}" }
+                t.state.servers = .Some(found)
+                let secret = if loss == .Wrong { std.bytes.of_str("wrong") } else { password() }
+                let result = try finish_login(mut t, secret, soon())
+                let code = if loss == .Wrong { KRB5KDC_ERR_PREAUTH_FAILED } else { KRB5_KDC_UNREACH }
+                assert result is .Err(e) && e.code == code_of(code) &&
+                    e.proof == (loss != .Refused) && e.rejected == (loss == .Wrong) && !e.accepted
+                put_away(move t)
+            }
+        }
+    }
+}
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "a grant that starts too early or too late is refused" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+        let s = stage()
+        provide { Directory.Scripted(s.port, s.dead, s.dropping), Krb5Grant.Bent } {
+            s.use("short-skew")
+            for shift in [-90i64, 90] {
+                let t = begin_login(ALICE, soon())?
+                Script.shift(shift)
+                assert (try finish_login(mut t, password(), soon())) is .Err(e) && e.code == code_of(KRB5KRB_AP_ERR_SKEW) &&
+                    e.proof && e.accepted
+                assert t.state.cache is .None
+                put_away(move t)
+                Script.shift(0)
+                let tgt = logged_in(ALICE)?
+                Script.shift(shift)
+                assert (try fetch_service(mut tgt, HERE, soon())) is .Err(late) && late.code == code_of(KRB5KRB_AP_ERR_SKEW)
+                Script.shift(0)
+                put_away(move tgt)
+            }
+        }
+    }
+}
+
+/// Reads a token as the upstream does and gives the time of its authenticator.
+fn time_in(token: Token, wall: i64) -> i64 needs { Krb5, CMemory, Acceptor } fails { KrbCode } {
+    let request = bare(token)
+    let ctx = Context.open()?
+    let memory = CBuffer.of(request.view_of())?
+    let auth = Address {}
+    assert Krb5.auth_context(ctx, mut auth) == 0 && Krb5.auth_flags(ctx, AuthContext { raw: auth.value }, 0) == 0
+    assert Krb5.set_time(ctx, (wall / MICROS).to_u32(), 0) == 0
+    assert Acceptor.read(ctx, mut auth, memory.data(0, request.len()), 0, 0, 0, 0) == 0
+    let at = Address {}
+    assert Acceptor.authenticator(ctx, AuthContext { raw: auth.value }, mut at) == 0
+    let a = Authenticator {}
+    let _ = Acceptor.load(mut a, at.value, AUTHENTICATOR_SIZE)
+    let key = KeyBlock {}
+    let _ = Acceptor.load_key(mut key, a.subkey, KEY_BLOCK_SIZE)
+    // The number must not tell the first bytes of the key.
+    let lead = std.bytes.load_u32_le(bytes_at(key.at, 4).view_of(), 0) & 0x3fffffff
+    assert a.number != 0 && a.number != lead
+    Acceptor.free_authenticator(ctx, at.value)
+    let _ = Krb5.free_auth(ctx, AuthContext { raw: auth.value })
+    memory.free()
+    Krb5.free_context(ctx)
+    a.second.to_i64() * MICROS + a.usec.to_i64()
+}
+
+fn wall_now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000 / MICROS * MICROS }
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "an unusable grant is refused, and the next one gives tokens without the TGT" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, CMemory, Acceptor, Script.Live } {
+        let s = stage()
+        provide { Directory.Scripted(s.port, s.dead, s.dropping), Krb5Grant.Bent } {
+            s.use("listed")
+            let tgt = logged_in(ALICE)?
+            let faults: Vec<(Grant, i32)> = [
+                (.ShortKey, CRYPTO_INTERNAL), (.UnknownKey, KRB5_BAD_ENCTYPE), (.HugeTicket, KRB5KRB_ERR_FIELD_TOOLONG),
+            ]
+            for (grant, code) in faults {
+                // The library itself leaks 24 bytes for this one.
+                if grant == .UnknownKey && std.sys.Env.var("KDC_COUNTS_LEAKS") is .Some(_) { continue }
+                Script.grant(grant)
+                assert (try fetch_service(mut tgt, HERE, soon())) is .Err(e) && e.code == code_of(code)
+            }
+            Script.grant(.Whole)
+            let service = fetch_service(mut tgt, HERE, soon())?
+            put_away(move tgt)
+            let wall = wall_now()
+            for first in [wall, wall + 1000 * MICROS, wall + 500_000] {
+                let token = service.state.token(first)?
+                assert token.last == first && time_in(token, first)? == first
+            }
+            put_away(move service)
+        }
+    }
+}
+
+const TYPES: [i32; 8] = [17, 18, 19, 20, 16, 23, 25, 26]
+
+/// Reads the whole frame of RFC 4178 strictly and gives the place of the AP-REQ.
+fn framed(m: std.bytes.Bytes, all: Part) -> Part fails { Unfamiliar } {
+    let outer = all.only(m, DER_APPLICATION)?
+    outer.starts(m, SPNEGO_OID)?
+    let fields = outer.only(m, DER_FIELD)?.only(m, DER_SEQUENCE)?
+    let mechs = Part { from: fields.from, to: fields.from + MECHS.len() }
+    mechs.starts(m, MECHS)?
+    fields.from = mechs.from
+    let request = fields.only(m, DER_FIELD + 2)?.only(m, DER_OCTETS)?.only(m, DER_APPLICATION)?
+    request.starts(m, AP_REQ_START)?
+    request
+}
+
+fn Part.starts(mut p: Part, m: std.bytes.Bytes, start: [u8]) fails { Unfamiliar } {
+    if p.len() < start.len() || !std.bytes.eq(m.view_range(p.from, p.from + start.len()), start) { fail Unfamiliar {} }
+    p.from += start.len()
+}
+
+fn bare(token: Token) -> std.bytes.Bytes {
+    let m = std.bytes.Bytes.from_vec((try std.enc.base64_decode_vec(token.text, .Standard)).ok() ?? [])
+    let request = (try framed(m, Part { from: 0, to: m.len() })).ok()
+    assert request.is_some()
+    (request ?? Part { from: 0, to: 0 }).of(m)
+}
+
+fn subkey_of(f: RequestForm) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(f.subkey.view_range(f.subkey.len() - f.key_len, f.subkey.len()))
+    out
+}
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "a repeated request has the form that the library gives it, for each encryption type" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, CMemory, Acceptor, Script.Live } {
+        let st = stage()
+        provide { Directory.Scripted(st.port, st.dead, st.dropping), Krb5Grant.Bent } {
+            st.use("listed")
+            let tgt = logged_in(ALICE)?
+            let t = fetch_service(mut tgt, HERE, soon())?
+            put_away(move tgt)
+            let wall = wall_now()
+            narrow_rooms(t.state)
+            for usec in [0i64, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 999999] {
+                let token = t.state.token(wall + usec)?
+                assert token.last == wall + usec && time_in(token, wall)? == token.last
+            }
+            let own = std.mem.replace(mut t.state.form, .None)
+            let real = t.state.creds.key
+            for kind in TYPES {
+                let key = KeyBlock {}
+                assert Acceptor.random_key(t.state.context, kind, mut key) == 0
+                t.state.creds.key = key
+                each_token_differs(mut t.state, wall)?
+                Acceptor.free_key(t.state.context, mut key)
+            }
+            t.state.creds.key = real
+            let written = t.state.token(wall + 2 * MICROS)?
+            let at = time_in(written, wall)?
+            assert at >= wall + 2 * MICROS && at <= written.last
+            for watch in [Watch.Missing, Watch.Behind] {
+                Script.watch(watch)
+                assert (try t.state.token(wall)).is_err()
+            }
+            Script.watch(.Right)
+            odd_forms(t.state)?
+            t.state.form = own
+            put_away(move t)
+        }
+    }
+}
+
+/// Where a request does not fit, the library writes it and its length is checked.
+fn narrow_rooms(s: KrbState) needs { Krb5, CMemory } {
+    let fits: u64 = 0
+    for room in 0..=s.room {
+        let out = DerWriter.new(room)
+        if s.form is .Some(f) && (try f.repeat(s.context, s.creds.key.enctype, MICROS, mut out)).is_ok() {
+            out.frame()
+            fits += 1
+        }
+    }
+    assert fits > 0 && fits <= TOKEN_SPREAD + 1
+}
+
+fn each_token_differs(mut s: KrbState, wall: i64) needs { Krb5, Krb5Grant, CMemory } fails { KrbCode, KdcError } {
+    let ctx = s.context
+    let trial = s.first_request()?
+    let .Some(form) = learn(ctx, s.creds.key, trial) else { fail KrbCode { code: 1 } }
+    let who = form.who.clone()
+    let key = form.key
+    s.form = .Some(form)
+    let last = std.bytes.Bytes.new()
+    for k in 0..200 {
+        let first = wall + 4999 * k.to_i64()
+        let token = s.token(first)?
+        assert token.last == first
+        let .Some(seen) = learn(ctx, s.creds.key, bare(token)) else { fail KrbCode { code: 2 } }
+        assert std.bytes.eq(seen.who.view_of(), who.view_of())
+        let now = subkey_of(seen)
+        assert !std.bytes.eq(now.view_of(), last.view_of())
+        last = now
+        Krb5.free_cipher_key(ctx, seen.key)
+    }
+    s.form = .None
+    Krb5.free_cipher_key(ctx, key)
+    for k in 0..trial.len() {
+        trial.set(k, trial.byte(k) ^ 1)
+        if learn(ctx, s.creds.key, trial) is .Some(odd) { Krb5.free_cipher_key(ctx, odd.key) }
+        trial.set(k, trial.byte(k) ^ 1)
+    }
+}
+
+/// Forms that mean the same to a reader, and that the library never writes.
+fn odd_forms(s: KrbState) needs { Krb5, Krb5Grant, CMemory } fails { KrbCode } {
+    let ctx = s.context
+    let block = s.creds.key
+    let request = s.first_request()?
+    assert request.byte(1) == 0x82
+    let longer = std.bytes.Bytes.new()
+    longer.push_bytes([request.byte(0), 0x83, 0])
+    longer.push_bytes(request.view_range(2, request.len()))
+    assert learn(ctx, block, longer) is .None
+    let .Some(form) = learn(ctx, block, request) else { fail KrbCode { code: 1 } }
+    for leap in [false, true] {
+        let text = DerWriter.new(4096)
+        let key = Vec.filled<u8>(form.key_len, 1)
+        text.authenticator(form, 1_700_000_000 * MICROS, key, 1)
+        let when = std.bytes.find(text.bytes.view_of(), text.at, text.bytes.len(), [DER_TIME, 15]) + 2
+        if leap {
+            text.bytes.set(when + 12, '6')
+            text.bytes.set(when + 13, '0')
+        }
+        let sealed = sealed_bytes(ctx, form.key, block.enctype, text.written())?
+        let whole = DerWriter.new(sealed.len() + request.len() + TOKEN_SPREAD)
+        whole.request(form, sealed.view_of())
+        let again = std.bytes.Bytes.new()
+        again.push_bytes(whole.written())
+        let seen = learn(ctx, block, again)
+        assert seen.is_none() == leap
+        if seen is .Some(f) { Krb5.free_cipher_key(ctx, f.key) }
+    }
+    Krb5.free_cipher_key(ctx, form.key)
+}
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "an answer with wrong bytes gives an error or a ticket, and never stops the program" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+        let s = stage()
+        provide { Directory.Scripted(s.mangling, s.dead, s.dropping) } {
+            s.use("enabled")
+            Script.names(.TwoAddresses)
+            let failed: u64 = 0
+            for _ in 0..1500 {
+                match try logged_in(ALICE) {
+                    .Err(_) => { failed += 1 },
+                    .Ok(t) => {
+                        match try fetch_service(mut t, HERE, soon()) {
+                            .Err(_) => { failed += 1 },
+                            .Ok(service) => put_away(move service),
+                        }
+                        put_away(move t)
+                    },
+                }
+            }
+            assert failed > 100
+        }
+    }
+}
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "a user with a long name gets tokens" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Script.Live } {
+        let s = stage()
+        provide { Directory.Scripted(s.port, s.dead, s.dropping) } {
+            s.use("listed")
+            for len in [1500u64, 1900] {
+                let tgt = logged_in("${"u".repeat(len)}@TEST.LOCAL")?
+                let t = fetch_service(mut tgt, HERE, soon())?
+                assert t.state.form is .Some(_) && t.state.room <= TOKEN_ROOM
+                let wall = wall_now()
+                for i in 0..100 {
+                    let first = wall + i.to_i64()
+                    assert t.state.token(first)?.last == first
+                }
+                put_away(move t)
+                put_away(move tgt)
+            }
+        }
+    }
+}
+
+@skip("tools/check_srv.sh runs it with a KDC")
+test "the resolver of the machine answers before the deadline or not at all" {
+    provide { std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, Sockets, Krb5, Krb5Grant.Live, CMemory, Resolver } {
+        provide { Directory.Live } {
+            let s = stage()
+            s.use("enabled")
+            let t = logged_in(ALICE)?
+            let service = fetch_service(mut t, HERE, soon())?
+            put_away(move service)
+            put_away(move t)
+            assert (try begin_login("alice@NOBODY.TEST", soon())) is .Err(e) && e.code == code_of(KRB5_KDC_UNREACH)
+            assert Directory.addresses("slow-1.test", "88", soon()) == [std.sys.SocketAddr.localhost(88)]
+            assert Directory.addresses("127.0.0.1", "750", soon()) == [std.sys.SocketAddr.localhost(750)]
+            let wait = SECOND / 10
+            for i in 0..20 {
+                let start = std.sys.Clock.now()
+                if i % 2 == 0 { assert Directory.services("_kerberos._tcp.SILENT.TEST", start + wait).is_empty() } else {
+                    assert Directory.addresses("slow-300.test", "88", start + wait).is_empty()
+                }
+                let took = std.sys.Clock.now() - start
+                assert took >= wait && took < 5 * wait
+            }
+            // The late answers come while this one is on its way, and the call after it frees them.
+            assert Directory.addresses("slow-600.test", "88", soon()).len() == 1
+            assert Directory.addresses("slow-1.test", "88", soon()).len() == 1
+        }
+    }
+}
