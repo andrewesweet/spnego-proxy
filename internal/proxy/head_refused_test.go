@@ -7,9 +7,6 @@ import (
 	"time"
 )
 
-// TestRefusedHeadHasNoBody checks that the 400 for a request that cannot be
-// parsed has no body if its request line says HEAD (RFC 9110 §9.3.2), and that
-// a request line that is no request still gets the text.
 func TestRefusedHeadHasNoBody(t *testing.T) {
 	const head = "HEAD http://example.test/ HTTP/1.1\r\n"
 	for _, tt := range []struct {

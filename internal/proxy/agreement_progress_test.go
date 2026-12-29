@@ -9,14 +9,13 @@ import (
 	"time"
 )
 
-// TUNNEL-16. The octets of the 2xx are no bytes of the tunnel. If they had to wait
-// for a client that read nothing, their way out must not set the idle clock back.
+// TUNNEL-16.
 func TestALateAgreementIsNoProgress(t *testing.T) {
 	const timeout, late = time.Second, 600 * time.Millisecond
 	for _, tc := range []struct {
 		name string
 		loop bool
-		data string // of the server, behind the 2xx
+		data string
 		want time.Duration
 	}{
 		{name: "goroutines", want: timeout},
@@ -31,7 +30,6 @@ func TestALateAgreementIsNoProgress(t *testing.T) {
 			t.Parallel()
 			client, conn := newTunnelTestTCPPair(t)
 			peer, upstream := newTunnelTestTCPPair(t)
-			// Fill the way to the client.
 			_ = conn.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
 			for err := error(nil); err == nil; {
 				_, err = conn.Write(make([]byte, 64<<10))
@@ -41,7 +39,7 @@ func TestALateAgreementIsNoProgress(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !tc.loop {
-				conn = struct{ net.Conn }{conn} // no loop takes it
+				conn = struct{ net.Conn }{conn}
 			}
 			tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), timeout)
 			tunnel.halves[1].agreement = []byte("HTTP/1.1 200 OK\r\n\r\n")

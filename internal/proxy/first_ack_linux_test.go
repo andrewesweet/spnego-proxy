@@ -10,9 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// TestFirstAckWaitsForData counts the segments of a connection to an upstream
-// proxy that has no data yet: the SYN and no ACK. The kernel sends the ACK after
-// 40 ms at the latest, so a slow machine gets more than one try.
+// The kernel sends the ACK after 40 ms at the latest.
 func TestFirstAckWaitsForData(t *testing.T) {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

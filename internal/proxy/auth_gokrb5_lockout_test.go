@@ -30,15 +30,11 @@ import (
 	"github.com/jcmturner/krb5test"
 )
 
-// testKDCUser and testKDCSPN are the principals every test KDC in this file
-// knows about.
 const (
 	testKDCUser = "testuser"
 	testKDCSPN  = "HTTP/proxy.test.realm.com"
 )
 
-// asExchangeCounter counts the AS exchanges a mock KDC serves, which is the
-// observable form of "a password login happened".
 type asExchangeCounter struct {
 	mu sync.Mutex
 	re *regexp.Regexp
@@ -58,10 +54,7 @@ func (c *asExchangeCounter) count() int {
 	return c.n
 }
 
-// startLockoutKDC starts a mock KDC and returns it with the counter of the AS
-// exchanges it serves. A non-zero lifetime makes the KDC issue TGTs that live
-// that long and are not renewable, so gokrb5's renewal goroutine takes the
-// password-login branch when it fires.
+// Non-zero lifetime makes TGTs non-renewable, so gokrb5's renewal goroutine logs in with the password.
 func startLockoutKDC(t *testing.T, lifetime time.Duration) (*krb5test.KDC, *asExchangeCounter) {
 	t.Helper()
 	as := &asExchangeCounter{re: regexp.MustCompile(`AS_REQ from=[^ ]+: selected enctype`)}
@@ -78,9 +71,6 @@ func startLockoutKDC(t *testing.T, lifetime time.Duration) (*krb5test.KDC, *asEx
 	return kdc, as
 }
 
-// newLockoutProvider builds a Gokrb5TokenProvider that authenticates as
-// testKDCUser against the mock KDC, reading its password from a file the
-// caller can rewrite.
 func newLockoutProvider(t *testing.T, kdc *krb5test.KDC, passwordFile string) *Gokrb5TokenProvider {
 	t.Helper()
 	cfgFile := writeMockKDCKrb5Conf(t, kdc.TCPListener.Addr().String(), kdc.Realm)
@@ -92,7 +82,6 @@ func newLockoutProvider(t *testing.T, kdc *krb5test.KDC, passwordFile string) *G
 	return p
 }
 
-// lockedBuffer is a goroutine-safe sink for captured slog output.
 type lockedBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -116,7 +105,6 @@ func (b *lockedBuffer) reset() {
 	b.buf.Reset()
 }
 
-// captureSlog redirects the default logger into a buffer for one test.
 func captureSlog(t *testing.T) *lockedBuffer {
 	t.Helper()
 	buf := &lockedBuffer{}
@@ -126,11 +114,7 @@ func captureSlog(t *testing.T) *lockedBuffer {
 	return buf
 }
 
-// TestGokrb5TokenProviderLogsInOnlyInsideGetToken pins that no password login
-// runs outside the counted token path. gokrb5 starts a renewal goroutine per
-// TGT; past renew-till that goroutine logs in with the stored password, so a
-// password change used to produce rejected logins with no GetToken call and no
-// breaker failure counted.
+// gokrb5's renewal goroutine logs in with the stored password past renew-till.
 func TestGokrb5TokenProviderLogsInOnlyInsideGetToken(t *testing.T) {
 	kdc, as := startLockoutKDC(t, 3*time.Second)
 	pwFile := writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600)
@@ -144,22 +128,17 @@ func TestGokrb5TokenProviderLogsInOnlyInsideGetToken(t *testing.T) {
 		t.Fatal("the first GetToken reached no AS exchange: the KDC counter is not observing logins")
 	}
 
-	// The account password changes at the KDC while the proxy holds the old
-	// one, so any login the proxy attempts from now on is rejected.
 	newPassword := "a-new-password"
 	if err := kdc.Keytab.AddEntry(testKDCUser, kdc.Realm, newPassword, time.Now().UTC(), 2, etypeID.ETypesByName["aes256-cts-hmac-sha1-96"]); err != nil {
 		t.Fatalf("change password at the KDC: %v", err)
 	}
 
 	idleStart := as.count()
-	// 5/6 of a 3 s TGT is 2.5 s: the renewal goroutine fires inside this wait.
 	time.Sleep(3500 * time.Millisecond)
 	if got := as.count() - idleStart; got != 0 {
 		t.Errorf("KDC served %d AS exchanges with no GetToken call: a password login ran outside the token path", got)
 	}
 
-	// Every rejected login now happens inside GetToken, so the breaker counts
-	// all of them and opens once the threshold is reached.
 	for i := range int(CBConsecutiveFailures) - 1 {
 		if _, err := cb.GetToken(); err == nil {
 			t.Fatalf("GetToken %d: expected the KDC to reject the stale password", i+1)
@@ -249,10 +228,6 @@ func startPasswordRejectingKDC(t *testing.T, kdc *krb5test.KDC) (string, <-chan 
 	return ln.Addr().String(), rejections
 }
 
-// TestGokrb5TokenProviderStopsLoginsAfterPasswordRejection pins that a KDC
-// password rejection is terminal until the password file changes: the proxy
-// stops sending logins, warns once rather than once per request, and resumes
-// on its own when the file content changes.
 func TestGokrb5TokenProviderStopsLoginsAfterPasswordRejection(t *testing.T) {
 	kdc, as := startLockoutKDC(t, 0)
 	pwFile := writePasswordFile(t, "wrong-password", 0o600)
@@ -289,8 +264,6 @@ func TestGokrb5TokenProviderStopsLoginsAfterPasswordRejection(t *testing.T) {
 		t.Errorf("warning logged %d times across %d refused calls, want 1 (rate-limited, not per request)", got, refusedCalls+1)
 	}
 
-	// The operator writes the correct password into the file: logins resume
-	// without a restart.
 	if err := os.WriteFile(pwFile, []byte(kdc.Principals[testKDCUser].Password), 0o600); err != nil {
 		t.Fatalf("rewrite password file: %v", err)
 	}
@@ -307,9 +280,6 @@ func TestGokrb5TokenProviderStopsLoginsAfterPasswordRejection(t *testing.T) {
 	}
 }
 
-// Runtime password-read failures reach the forwarding logger. That public log
-// output must explain the failure without exposing the credential file path,
-// both before a login and while a rejected password is latched.
 func TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath(t *testing.T) {
 	for _, rejected := range []bool{false, true} {
 		t.Run(fmt.Sprint(rejected), func(t *testing.T) {
@@ -342,8 +312,7 @@ func TestGokrb5TokenProviderReadFailureLogsExcludeCredentialPath(t *testing.T) {
 }
 
 func TestGokrb5TokenProviderPasswordFingerprint(t *testing.T) {
-	// RFC 4231, test case 1. HMAC pads this 20-byte key with zero bytes to
-	// its block size, so storing it in a zero-filled 32-byte array is equivalent.
+	// RFC 4231 test case 1: HMAC pads the 20-byte key to block size with zero bytes.
 	p := newTestGokrb5TokenProvider(t)
 	t.Cleanup(func() { _ = p.Close() })
 	other := newTestGokrb5TokenProvider(t)
@@ -610,9 +579,6 @@ func TestGokrb5TokenProviderRecoversAfterClockSkew(t *testing.T) {
 	}
 }
 
-// TestIsPasswordRejection pins which failures the provider treats as a KDC
-// password rejection. A transient failure must not stop logins, because that
-// would leave the proxy unable to recover from a KDC restart.
 func TestIsPasswordRejection(t *testing.T) {
 	tests := []struct {
 		name string
@@ -660,9 +626,6 @@ func TestIsPasswordRejection(t *testing.T) {
 	}
 }
 
-// TestGokrb5TokenProviderBurstStopsAtThreshold pins the reported surface: a
-// burst of client connections whose token acquisition fails must not send one
-// rejected login per connection to the KDC, whatever the number of connections.
 func TestGokrb5TokenProviderBurstStopsAtThreshold(t *testing.T) {
 	kdc, as := startLockoutKDC(t, 0)
 	pwFile := writePasswordFile(t, "wrong-password", 0o600)
@@ -740,10 +703,6 @@ func TestGokrb5TokenProviderBurstStopsAtThreshold(t *testing.T) {
 	}
 }
 
-// TestGokrb5TokenProviderReusesCachedTicket pins that a valid TGT is reused
-// instead of logging in again: two token acquisitions with a usable TGT must
-// cost one AS exchange (one password login) and one TGS exchange, because the
-// second acquisition reuses both the cached TGT and the cached service ticket.
 func TestGokrb5TokenProviderReusesCachedTicket(t *testing.T) {
 	kdc, as := startLockoutKDC(t, 10*time.Minute)
 	tgs := &asExchangeCounter{re: regexp.MustCompile(`TGS_REQ from=[^ ]+: selected enctype`)}
@@ -780,8 +739,6 @@ func TestGokrb5TokenProviderReusesCachedTicket(t *testing.T) {
 	}
 }
 
-// The mock KDC grants directly. Ask for a proof first so that rejecting
-// its grant locally also exercises the account limit.
 func TestProofAccountingOnLocalRefusal(t *testing.T) {
 	kdc, grants := startLockoutKDC(t, 0)
 	for _, tc := range []struct {
@@ -795,7 +752,7 @@ func TestProofAccountingOnLocalRefusal(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
 			p.SetPasswordLimits(1, time.Minute)
-			p.cfg.LibDefaults.Clockskew = -time.Second // force local rejection of every grant
+			p.cfg.LibDefaults.Clockskew = -time.Second
 			hint, err := asn1.Marshal(types.ETypeInfo2{{EType: tc.id}})
 			if err != nil {
 				t.Fatal(err)

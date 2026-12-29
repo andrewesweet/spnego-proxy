@@ -8,7 +8,6 @@ import (
 	"time"
 )
 
-// blockedWriter is a log that nobody reads until open is closed.
 type blockedWriter struct {
 	open    chan struct{}
 	entered chan struct{}
@@ -25,9 +24,6 @@ func (w *blockedWriter) Write(p []byte) (int, error) {
 	return w.got.Write(p)
 }
 
-// TestClosingLogHoldsNothingUp has a log that takes no line. The other tunnels
-// of the loop go on, and a place of -max-conns is free. But the tunnel counts as
-// open for a shutdown until its line is out.
 func TestClosingLogHoldsNothingUp(t *testing.T) {
 	out := &blockedWriter{open: make(chan struct{}), entered: make(chan struct{})}
 	before := slog.Default()
@@ -74,11 +70,9 @@ func TestClosingLogHoldsNothingUp(t *testing.T) {
 	}
 }
 
-// TestClosingLogIsBounded demands that lines without end cannot pile up when
-// -max-conns limits the tunnels.
 func TestClosingLogIsBounded(t *testing.T) {
 	const ended = closingLogAhead + 10
-	log := &closingLog{wake: make(chan struct{}, 1)} // nobody writes
+	log := &closingLog{wake: make(chan struct{}, 1)}
 	places := newSessionSlots(ended)
 	for range ended {
 		places <- struct{}{}

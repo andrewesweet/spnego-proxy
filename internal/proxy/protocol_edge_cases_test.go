@@ -1,16 +1,6 @@
 package proxy
 
-// protocol_edge_cases_test.go — acceptance tests for GitHub issue #127.
-//
-// Requirements covered:
-//   F1  RFC 9110 §10.1.1 — Expect: 100-continue forwarded to upstream
-//   F2  RFC 9110 §15.2   — 1xx interim responses relayed to HTTP/1.1 clients,
-//                          dropped for HTTP/1.0 clients, final response still read.
-//                          (HTTP/1.0 half was a documented known gap before D3.)
-//   G1  RFC 9110 §7.6.2  — Max-Forwards decremented for TRACE/OPTIONS; stop at zero
-//   I1  RFC 9112 §9.3    — HTTP/1.0 client connection closed after response
-//   I2  RFC 9112 §9.6    — Connection: close from client honored
-//   N2  RFC 8470 §5.1    — Early-Data header not removed
+// Acceptance tests for GitHub issue #127.
 
 import (
 	"bufio"
@@ -25,16 +15,7 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// F1 — RFC 9110 §10.1.1: Forward Expect: 100-continue to upstream
-// ---------------------------------------------------------------------------
-
-// TestF1_ExpectHeaderForwarded verifies that when an HTTP/1.1 client sends
-// Expect: 100-continue (in various casings), the proxy forwards that header
-// to the upstream.
-//
-// RFC 9110 §10.1.1: a proxy MUST forward the Expect: 100-continue field if it
-// is forwarding a request to an HTTP/1.1 or later upstream.
+// RFC 9110 §10.1.1: a proxy forwards Expect: 100-continue to an HTTP/1.1 upstream.
 func TestF1_ExpectHeaderForwarded(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -71,48 +52,22 @@ func TestF1_ExpectHeaderForwarded(t *testing.T) {
 	}
 }
 
-// TestF1_ExpectHeaderNotAddedWhenAbsent verifies that the proxy does not
-// invent an Expect header when the client did not send one.
 func TestF1_ExpectHeaderNotAddedWhenAbsent(t *testing.T) {
 	upReq := proxyRoundTrip(t, http.Header{})
 	assertHeaderAbsent(t, upReq.Header, "Expect")
 }
 
-// ---------------------------------------------------------------------------
-// F2 — RFC 9110 §15.2: interim (1xx) responses before the final response
-// ---------------------------------------------------------------------------
-//
-// RFC 9110 §15.2: a client MUST be able to parse one or more 1xx responses
-// received before a final response, and a proxy MUST forward 1xx responses it
-// did not itself request. RFC 9110 §15.2 also forbids sending a 1xx response
-// to an HTTP/1.0 client, which cannot parse one.
-//
-// The proxy must therefore keep reading after every 1xx other than 101 (101 is
-// the final response of a protocol upgrade) until the final response arrives.
-// Go's http.ReadResponse returns a 1xx as an ordinary bodyless response; only
-// http.Transport loops past interim responses, and the proxy does not use it.
-//
-// The upstream side of these tests is a raw TCP listener because
-// http.Response.Write cannot emit a bare 1xx response.
-
-// clientMessage is one response as the client saw it on the wire.
-//
-// header keeps every field, so a test can assert on the Via header (RFC 9110
-// §7.6.3 requires a proxy to add it to every response it forwards, interim
-// ones included) or on a marker the origin set.
+// RFC 9110 §15.2: a proxy forwards 1xx responses it did not request, except to
+// HTTP/1.0 clients. Go's http.ReadResponse returns a 1xx as a bodyless response,
+// and Response.Write cannot emit a bare 1xx, so the origin is raw TCP.
+// clientMessage keeps every response field; RFC 9110 §7.6.3 requires Via on every
+// forwarded response, interim ones included.
 type clientMessage struct {
 	statusCode int
 	header     http.Header
 	body       string
 }
 
-// forwardRequest builds the raw bytes of one request routed through the
-// upstream proxy (direct=false) or the -noproxy direct path (direct=true).
-// The upstream path targets the fixed authority example.test, which the raw
-// origin answers like any other absolute-form authority; the -noproxy path
-// must name origin itself for the matcher to take it. A non-empty body adds
-// Content-Length and Expect: 100-continue, the shape curl uses for a large
-// upload over plain HTTP.
 func forwardRequest(direct bool, origin, method, path, proto, body string) string {
 	authority := "example.test"
 	if direct {
@@ -128,11 +83,6 @@ func forwardRequest(direct bool, origin, method, path, proto, body string) strin
 	return b.String()
 }
 
-// startRawInterimOrigin starts a raw TCP origin (also usable as an upstream
-// proxy, since it accepts absolute-form request targets) that answers every
-// request on a connection with interim written verbatim, followed by the
-// response final returns for that request. Raw bytes are needed because
-// http.Response.Write cannot emit a bare 1xx response.
 func startRawInterimOrigin(t *testing.T, interim string, final func(*http.Request) string) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -163,8 +113,6 @@ func startRawInterimOrigin(t *testing.T, interim string, final func(*http.Reques
 	return l.Addr().String()
 }
 
-// startInterimOrigin starts a raw origin whose final response is a 200 whose
-// body echoes the request path.
 func startInterimOrigin(t *testing.T, interim string) string {
 	t.Helper()
 	return startRawInterimOrigin(t, interim, func(req *http.Request) string {
@@ -173,8 +121,6 @@ func startInterimOrigin(t *testing.T, interim string) string {
 	})
 }
 
-// startBodylessInterimOrigin starts a raw origin whose final response is a
-// bodyless 200 that names the request path in X-Request-Path.
 func startBodylessInterimOrigin(t *testing.T, interim string) string {
 	t.Helper()
 	return startRawInterimOrigin(t, interim, func(req *http.Request) string {
@@ -182,9 +128,6 @@ func startBodylessInterimOrigin(t *testing.T, interim string) string {
 	})
 }
 
-// startInterimProxy starts a proxy that reaches origin through the upstream
-// proxy path (direct=false) or the -noproxy direct path (direct=true) and
-// returns its address.
 func startInterimProxy(t *testing.T, origin string, direct bool) string {
 	t.Helper()
 	proxy := NewProxyUnderTest(t, origin)
@@ -195,10 +138,6 @@ func startInterimProxy(t *testing.T, origin string, direct bool) string {
 	return proxy.Addr()
 }
 
-// readThroughFinal reads responses the way net/http.Transport does: each 1xx
-// response is followed by another one, and the first non-1xx response is
-// final. It fails the test on a read error or when every response received so
-// far is still an interim one.
 func readThroughFinal(t *testing.T, conn net.Conn, br *bufio.Reader) []clientMessage {
 	t.Helper()
 	const maxInterim = 4
@@ -223,8 +162,6 @@ func readThroughFinal(t *testing.T, conn net.Conn, br *bufio.Reader) []clientMes
 	return nil
 }
 
-// interimPaths names the two proxy routes that relay a response read from the
-// wire: through the SPNEGO upstream proxy and through -noproxy direct.
 var interimPaths = []struct {
 	name   string
 	direct bool
@@ -233,9 +170,7 @@ var interimPaths = []struct {
 	{"noproxy direct", true},
 }
 
-// RFC 9110 §10.1.1 permits a client to withhold its body until 100 Continue.
-// An endpoint that sends 100 before reading the body must unblock that client;
-// buffering the entire upload before reading responses would deadlock.
+// RFC 9110 §10.1.1: a client may withhold its body until 100 Continue.
 func TestF2_ExpectContinueBeforeUpload(t *testing.T) {
 	for _, path := range interimPaths {
 		for _, tc := range []struct {
@@ -356,9 +291,6 @@ func TestF2_ExpectContinueBeforeUpload(t *testing.T) {
 	}
 }
 
-// TestF2_InterimResponsesRelayedBeforeFinal verifies that a 1xx response from
-// upstream is relayed to an HTTP/1.1 client in order and before the final
-// response, and that the final response is still delivered with its own body.
 func TestF2_InterimResponsesRelayedBeforeFinal(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -478,9 +410,6 @@ func TestF2_InterimResponsesHaveNoBodyFraming(t *testing.T) {
 	}
 }
 
-// TestF2_InterimResponsesDroppedForHTTP10Client verifies that no 1xx response
-// reaches an HTTP/1.0 client, which cannot parse one, while the final response
-// still does.
 func TestF2_InterimResponsesDroppedForHTTP10Client(t *testing.T) {
 	for _, path := range interimPaths {
 		t.Run(path.name, func(t *testing.T) {
@@ -512,9 +441,6 @@ func TestF2_InterimResponsesDroppedForHTTP10Client(t *testing.T) {
 	}
 }
 
-// TestF2_EachRequestGetsOwnFinalResponse checks HTTP/1.1 persistence: sequential
-// and pipelined requests on one connection must each receive their own complete
-// final response body, with or without preceding interim responses.
 func TestF2_EachRequestGetsOwnFinalResponse(t *testing.T) {
 	for _, path := range interimPaths {
 		for _, tc := range []struct {
@@ -567,26 +493,14 @@ func TestF2_EachRequestGetsOwnFinalResponse(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// G1 — RFC 9110 §7.6.2: Decrement Max-Forwards for TRACE/OPTIONS
-// ---------------------------------------------------------------------------
-
-// TestG1_MaxForwards_Table covers Max-Forwards handling for TRACE, OPTIONS,
-// and other methods in a single table-driven test.
-//
-// RFC 9110 §7.6.2: each proxy that forwards a TRACE or OPTIONS request MUST
-// decrement the Max-Forwards value by 1 before forwarding. If the received
-// value is 0, the recipient MUST NOT forward the request; instead, it MUST
-// respond as the final recipient. For other methods, the header is forwarded
-// unchanged. If the header is absent, the proxy MUST NOT add it. If the
-// value is not a valid integer, the proxy SHOULD forward it unmodified.
+// RFC 9110 §7.6.2: decrement Max-Forwards for TRACE/OPTIONS; at zero respond locally.
 func TestG1_MaxForwards_Table(t *testing.T) {
 	tests := []struct {
 		name         string
 		method       string
-		maxForwards  string // "" means absent
-		wantUpstream bool   // whether the request should reach the upstream
-		wantMF       string // expected Max-Forwards on upstream, "" means absent
+		maxForwards  string
+		wantUpstream bool
+		wantMF       string
 	}{
 		{
 			name:         "TRACE MF=0 handled locally",
@@ -624,9 +538,9 @@ func TestG1_MaxForwards_Table(t *testing.T) {
 		{
 			name:         "TRACE absent MF not added",
 			method:       "TRACE",
-			maxForwards:  "", // absent
+			maxForwards:  "",
 			wantUpstream: true,
-			wantMF:       "", // must remain absent
+			wantMF:       "",
 		},
 		{
 			name:         "TRACE invalid MF forwarded unmodified",
@@ -675,11 +589,7 @@ func TestG1_MaxForwards_Table(t *testing.T) {
 				if string(body) != want {
 					t.Errorf("body %q, want %q", body, want)
 				}
-				// OPTIONS MF=0: Allow header must be present per RFC 9110
-				// §9.3.7, and carry the proxy's exact advertised method set
-				// (RFC 9110 §10.1.1; PATCH per RFC 5789 §3.1). Pinning the
-				// literal locks this HTTP-contract surface against drift —
-				// asserting against allowMethods would be tautological.
+				// RFC 9110 §9.3.7, §10.1.1; RFC 5789 §3.1: a literal pins the Allow set.
 				if tc.method == "OPTIONS" {
 					const wantAllow = "GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT"
 					if allow := resp.Header.Get(headerAllow); allow != wantAllow {
@@ -691,13 +601,7 @@ func TestG1_MaxForwards_Table(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// I1/I2 — Connection closed after response
-// ---------------------------------------------------------------------------
-
-// TestI1I2_ConnectionClosedAfterResponse verifies that the proxy closes the
-// connection after the response for HTTP/1.0 clients (RFC 9112 §9.3) and
-// when the client sends Connection: close (RFC 9112 §9.6).
+// RFC 9112 §9.3, §9.6: close after an HTTP/1.0 response and a Connection: close.
 func TestI1I2_ConnectionClosedAfterResponse(t *testing.T) {
 	tests := []struct {
 		name string
@@ -710,10 +614,7 @@ func TestI1I2_ConnectionClosedAfterResponse(t *testing.T) {
 				"\r\n",
 		},
 		{
-			// RFC 9112 §9.3: "A proxy server MUST NOT maintain a
-			// persistent connection with an HTTP/1.0 client." The
-			// legacy "Connection: Keep-Alive" token from the
-			// HTTP/1.0 era does not override this MUST NOT.
+			// RFC 9112 §9.3: Connection: Keep-Alive does not override the HTTP/1.0 close.
 			name: "HTTP/1.0 with Connection: Keep-Alive still closed (I1)",
 			raw: "GET http://example.com/ HTTP/1.0\r\n" +
 				"Host: example.com\r\n" +
@@ -755,7 +656,6 @@ func TestI1I2_ConnectionClosedAfterResponse(t *testing.T) {
 			assertStatusCode(t, resp, http.StatusOK)
 			_, _ = io.Copy(io.Discard, resp.Body)
 
-			// After the response the proxy must close the connection.
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			buf := make([]byte, 1)
 			n, readErr := conn.Read(buf)
@@ -769,16 +669,7 @@ func TestI1I2_ConnectionClosedAfterResponse(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// N2 — RFC 8470 §5.1: Early-Data header not removed
-// ---------------------------------------------------------------------------
-
-// TestN2_EarlyData_ForwardedToUpstream verifies that the proxy forwards the
-// Early-Data header to the upstream without modification.
-//
-// RFC 8470 §5.1: intermediaries MUST NOT remove the Early-Data header. The
-// proxy's hop-by-hop sanitization does not include Early-Data, so this is
-// already satisfied structurally.
+// RFC 8470 §5.1: intermediaries must not remove Early-Data.
 func TestN2_EarlyData_ForwardedToUpstream(t *testing.T) {
 	assertHeaderAbsent(t, proxyRoundTrip(t, http.Header{}).Header, "Early-Data")
 	upReq := proxyRoundTrip(t, http.Header{
@@ -788,13 +679,6 @@ func TestN2_EarlyData_ForwardedToUpstream(t *testing.T) {
 	assertHeaderPresent(t, upReq.Header, "Early-Data", "1")
 }
 
-// ---------------------------------------------------------------------------
-// I1/I2 concurrent safety: verify proxy is safe under concurrent connections
-// ---------------------------------------------------------------------------
-
-// TestI1I2_ConcurrentConnectionsClosed verifies that under concurrent load,
-// each connection is closed independently after its response, with no
-// persistent connections or connection sharing.
 func TestI1I2_ConcurrentConnectionsClosed(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	t.Cleanup(upstream.Close)
@@ -834,7 +718,6 @@ func TestI1I2_ConcurrentConnectionsClosed(t *testing.T) {
 				return
 			}
 
-			// Connection must close after HTTP/1.0 response.
 			_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 			buf := make([]byte, 1)
 			n, connErr := conn.Read(buf)

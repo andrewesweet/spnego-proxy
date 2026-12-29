@@ -1,30 +1,6 @@
 package proxy
 
-// proxy_status_test.go — acceptance tests for RFC 9209 Proxy-Status header
-// coverage across all remaining error scenarios, plus status-code and
-// response-framing requirements.
-//
-// Requirements covered:
-//
-//	A3 — Include Proxy-Status in error responses (RFC 9209 §2 MAY)
-//	J1 — Advertise HTTP/1.1 in all proxy-generated responses (RFC 9112 §2.1 MUST)
-//	L1 — 502 Bad Gateway for upstream connection/response failures
-//	     (RFC 9112 §6.1 MUST)
-//	L2 — 504 Gateway Timeout for upstream timeouts
-//	     (RFC 9110 §15.6.5 SHOULD)
-//
-// Error type mapping per RFC 9209 §2.3:
-//
-//	proxy_internal_error   — SPNEGO token acquisition failures (generic,
-//	                         circuit breaker open, credential failure,
-//	                         negotiation failure)
-//	http_request_error     — malformed / unreadable client request
-//	proxy_loop_detected    — Via header loop detection
-//	connection_terminated  — upstream closes connection while relaying
-//
-// The Proxy-Status header format is defined by RFC 8941 Structured Fields:
-//
-//	Proxy-Status: spnego-proxy; error=<error_type>
+// Acceptance tests for RFC 9209 Proxy-Status.
 
 import (
 	"github.com/jcmturner/gokrb5/v8/messages"
@@ -40,8 +16,6 @@ import (
 	"time"
 )
 
-// assertProxyStatus is a focused helper that asserts both the HTTP status
-// code and the exact Proxy-Status header value for an error response.
 func assertProxyStatus(t *testing.T, resp *http.Response, wantCode int, wantErrorType string) {
 	t.Helper()
 	assertStatusCode(t, resp, wantCode)
@@ -52,8 +26,6 @@ func assertProxyStatus(t *testing.T, resp *http.Response, wantCode int, wantErro
 	}
 }
 
-// sendRequest writes a minimal HTTP/1.1 GET request to conn in absolute-form,
-// as a forward-proxy client would.
 func sendRequest(t *testing.T, conn net.Conn, target string) {
 	t.Helper()
 	_, err := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: example.com\r\n\r\n", target)
@@ -62,27 +34,13 @@ func sendRequest(t *testing.T, conn net.Conn, target string) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// A3 — proxy_internal_error: all SPNEGO token acquisition failure variants
-// ---------------------------------------------------------------------------
-
-// TestA3_RFC9209_ProxyStatusOnProxyInternalError is a table-driven test that
-// verifies that unclassified token-acquisition failures produce a 503 Service Unavailable
-// response with the correct Proxy-Status header, proxy identifier prefix,
-// and error-specific body content.
 func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 	tests := []struct {
-		name string
-		// providerErr is the error the stubTokenProvider returns.
-		providerErr   error
-		configuration bool
-		// rawRequest, if non-empty, is sent instead of the default GET.
-		// This allows testing CONNECT and other method-specific paths.
-		rawRequest string
-		// wantBodyContains lists substrings that MUST appear in the body.
+		name             string
+		providerErr      error
+		configuration    bool
+		rawRequest       string
 		wantBodyContains []string
-		// wantBodyExcludes lists substrings that MUST NOT appear in the body
-		// (used to confirm each error type produces a distinct message).
 		wantBodyExcludes []string
 	}{
 		{
@@ -203,7 +161,6 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 				}
 			}
 
-			// Verify the proxy identifier prefix is exactly "spnego-proxy;".
 			ps := resp.Header.Get(headerProxyStatus)
 			if !strings.HasPrefix(ps, "spnego-proxy;") {
 				t.Errorf("Proxy-Status %q: identifier must start with %q", ps, "spnego-proxy;")
@@ -231,7 +188,6 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 				}
 			}
 
-			// Upstream must NOT have received the request — token failure occurs before the request is forwarded.
 			if n := len(upstream.Requests()); n != 0 {
 				t.Errorf("upstream received %d requests, want 0", n)
 			}
@@ -242,13 +198,6 @@ func TestA3_RFC9209_ProxyStatusOnProxyInternalError(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// A3 — http_request_error: malformed client request
-// ---------------------------------------------------------------------------
-
-// TestA3_RFC9209_ProxyStatusOnMalformedRequest verifies that when the client
-// sends malformed HTTP data that cannot be parsed, the proxy responds with
-// 400 Bad Request and Proxy-Status "http_request_error".
 func TestA3_RFC9209_ProxyStatusOnMalformedRequest(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	t.Cleanup(upstream.Close)
@@ -263,8 +212,6 @@ func TestA3_RFC9209_ProxyStatusOnMalformedRequest(t *testing.T) {
 		handleClient(server, defaultTestConfig(upstream.Addr(), provider))
 	}()
 
-	// Send data that is not a valid HTTP request — deliberately malformed
-	// to trigger an http.ReadRequest parse failure.
 	_, err := fmt.Fprint(client, "NOT-A-VALID-HTTP-REQUEST\r\n\r\n")
 	if err != nil {
 		t.Fatalf("write malformed data to proxy: %v", err)
@@ -276,7 +223,6 @@ func TestA3_RFC9209_ProxyStatusOnMalformedRequest(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 
-	// A3: 400 with http_request_error for unreadable/unparseable request.
 	assertProxyStatus(t, resp, http.StatusBadRequest, "http_request_error")
 
 	body, _ := io.ReadAll(resp.Body)
@@ -284,7 +230,6 @@ func TestA3_RFC9209_ProxyStatusOnMalformedRequest(t *testing.T) {
 		t.Errorf("body: want mention of http_request_error, got %q", body)
 	}
 
-	// Upstream must NOT have received the request — it was rejected pre-forward.
 	if n := len(upstream.Requests()); n != 0 {
 		t.Errorf("upstream received %d requests, want 0", n)
 	}
@@ -292,22 +237,12 @@ func TestA3_RFC9209_ProxyStatusOnMalformedRequest(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// ---------------------------------------------------------------------------
-// A3 — connection_terminated: writeHTTPError emits correct Proxy-Status
-// ---------------------------------------------------------------------------
-
-// TestA3_RFC9209_ProxyStatusOnConnectionTerminated verifies that
-// writeHTTPError sends a 502 Bad Gateway response with Proxy-Status header
-// carrying the "connection_terminated" error type.
 func TestA3_RFC9209_ProxyStatusOnConnectionTerminated(t *testing.T) {
-	// Use net.Pipe so the response can be read back synchronously without
-	// involving a listener. writeHTTPError writes directly to a net.Conn.
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 	t.Cleanup(func() { _ = server.Close() })
 
-	// Invoke writeHTTPError in a goroutine so the test can read the response
-	// on the client side without a deadlock.
+	// net.Pipe is synchronous, so writeHTTPError runs in a goroutine.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -320,7 +255,6 @@ func TestA3_RFC9209_ProxyStatusOnConnectionTerminated(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 
-	// A3: 502 with connection_terminated for upstream connection closure.
 	assertProxyStatus(t, resp, http.StatusBadGateway, "connection_terminated")
 
 	body, _ := io.ReadAll(resp.Body)
@@ -334,13 +268,7 @@ func TestA3_RFC9209_ProxyStatusOnConnectionTerminated(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// ---------------------------------------------------------------------------
-// L2 — RFC 9110 §15.6.5: 504 Gateway Timeout on upstream dial timeout
-// ---------------------------------------------------------------------------
-
-// TestL2_RFC9110_GatewayTimeoutOnDialTimeout verifies that when the upstream
-// proxy is unreachable and the dial times out, the proxy returns 504 with the
-// RFC 9209 Proxy-Status error token "connection_timeout".
+// RFC 9110 §15.6.5: 504 with Proxy-Status connection_timeout on dial timeout.
 func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 	// Expire the dial deadline before routing, so the result is independent
 	// of whether the machine has a default route.
@@ -361,7 +289,6 @@ func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 		handleClient(server, cfg)
 	}()
 
-	// Send a request so handleClient can read it before attempting to dial.
 	sendRequest(t, client, "http://example.com/timeout-test")
 
 	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
@@ -370,10 +297,8 @@ func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 
-	// L2: proxy MUST return 504 for upstream dial timeout.
 	assertStatusCode(t, resp, http.StatusGatewayTimeout)
 
-	// RFC 9209: Proxy-Status MUST carry the connection_timeout error token.
 	const wantPS = "spnego-proxy; error=connection_timeout"
 	if got := resp.Header.Get(headerProxyStatus); got != wantPS {
 		t.Errorf("Proxy-Status: want %q, got %q", wantPS, got)
@@ -394,13 +319,7 @@ func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// ---------------------------------------------------------------------------
-// L1 — RFC 9112 §6.1: 502 Bad Gateway on upstream connection failure
-// ---------------------------------------------------------------------------
-
-// TestL1_RFC9112_BadGatewayOnConnectionRefused verifies that when the upstream
-// proxy actively refuses the connection (non-timeout dial error), the proxy
-// returns 502 with the RFC 9209 Proxy-Status error token "connection_refused".
+// RFC 9112 §6.1: 502 with Proxy-Status connection_refused on connection failure.
 func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
 	// Bind then immediately close a listener to produce a free-then-closed
 	// port. Any subsequent connection attempt will be refused by the OS.
@@ -421,7 +340,6 @@ func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
 		handleClient(server, defaultTestConfig(refusedAddr, provider))
 	}()
 
-	// Send a request so handleClient can read it before attempting to dial.
 	sendRequest(t, client, "http://example.com/refused-test")
 
 	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
@@ -430,10 +348,8 @@ func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = resp.Body.Close() })
 
-	// L1: proxy MUST return 502 for upstream connection failure.
 	assertStatusCode(t, resp, http.StatusBadGateway)
 
-	// RFC 9209: Proxy-Status MUST carry the connection_refused error token.
 	const wantPS = "spnego-proxy; error=connection_refused"
 	if got := resp.Header.Get(headerProxyStatus); got != wantPS {
 		t.Errorf("Proxy-Status: want %q, got %q", wantPS, got)
@@ -448,12 +364,7 @@ func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// ---------------------------------------------------------------------------
-// J1 — RFC 9112 §2.1: HTTP/1.1 in all proxy-generated responses
-// ---------------------------------------------------------------------------
-
-// TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses verifies that all
-// error responses synthesised by the proxy carry "HTTP/1.1" in the status line.
+// RFC 9112 §2.1: all proxy-generated responses advertise HTTP/1.1.
 func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -507,7 +418,6 @@ func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 				handleClient(server, cfg)
 			}()
 
-			// Send a request so handleClient can read it before attempting to dial.
 			sendRequest(t, client, "http://example.com/j1-test")
 
 			resp, err := http.ReadResponse(bufio.NewReader(client), nil)
@@ -517,12 +427,10 @@ func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 
-			// J1: all proxy-generated responses MUST advertise HTTP/1.1.
 			if resp.Proto != "HTTP/1.1" {
 				t.Errorf("response Proto: want %q, got %q", "HTTP/1.1", resp.Proto)
 			}
 
-			// Sanity-check the expected status code for this error path.
 			assertStatusCode(t, resp, tc.wantStatus)
 
 			_ = client.Close()

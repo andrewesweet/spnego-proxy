@@ -10,8 +10,6 @@ import (
 	"github.com/jcmturner/gokrb5/v8/messages"
 )
 
-// Simulate the library failing after a proof has left the proxy. The
-// attempt must still settle, wake its waiters and charge both budgets.
 func TestKDCFailureSettlesAttempt(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	p := newLockoutProvider(t, kdc, writePasswordFile(t, "unused", 0o600))
@@ -36,8 +34,6 @@ func TestKDCFailureSettlesAttempt(t *testing.T) {
 	}
 }
 
-// A library failure becomes an ordinary error for the caller, and the next
-// request succeeds.
 func TestKDCFailureReturnsError(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	p := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
@@ -52,8 +48,7 @@ func TestKDCFailureReturnsError(t *testing.T) {
 	}
 }
 
-// Exercise the same error boundary with offline reply bytes. There is
-// no network or credential access in the fuzz target.
+// FuzzKDCReply has no network or credential access.
 func FuzzKDCReply(f *testing.F) {
 	f.Add([]byte{})
 	f.Add([]byte{0x30, 0})

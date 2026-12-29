@@ -12,7 +12,6 @@ import (
 	"time"
 )
 
-// oddPaths holds what net/http or net/url refuses, encodes or tidies up.
 func oddPaths() []string {
 	high := make([]byte, 0, 128)
 	for c := 0x80; c <= 0xff; c++ {
@@ -40,8 +39,7 @@ func readRequestLine(t *testing.T, heads <-chan string) string {
 	}
 }
 
-// TestPathAndQueryKeepTheirOctets checks HTTP-19 on both routes. Each request
-// goes out twice on a connection, because only the second can go the short way.
+// HTTP-19.
 func TestPathAndQueryKeepTheirOctets(t *testing.T) {
 	server, heads := startAnsweringServer(t, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 	for _, authority := range []string{"", "http://", "http://user:pass@"} {
@@ -79,7 +77,6 @@ func TestPathAndQueryKeepTheirOctets(t *testing.T) {
 	}
 }
 
-// TestTraceEchoKeepsTheTarget checks point 4 of HTTP-19.
 func TestTraceEchoKeepsTheTarget(t *testing.T) {
 	addr, _, _ := startServeForTest(t, defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"}), time.Second)
 	for _, path := range oddPaths() {
@@ -97,8 +94,6 @@ func TestTraceEchoKeepsTheTarget(t *testing.T) {
 	}
 }
 
-// TestInvalidTargetOctets checks that HTTP-19 admits no control character, and
-// nothing new in the authority.
 func TestInvalidTargetOctets(t *testing.T) {
 	var targets []string
 	for c := range 0x80 {
@@ -116,7 +111,6 @@ func TestInvalidTargetOctets(t *testing.T) {
 		for _, target := range targets {
 			client := dialRawClient(t, addr)
 			line := "GET " + strings.Replace(target, "HOST", server, 1) + " HTTP/1.1" + crlf
-			// A valid request comes first, so that this one could go the short way.
 			writeProxyGet(t, client, server, "/")
 			readRequestLine(t, heads)
 			if _, err := io.WriteString(client, line+"Host: "+server+crlf+crlf); err != nil {
@@ -142,8 +136,6 @@ func TestInvalidTargetOctets(t *testing.T) {
 	})
 }
 
-// FuzzPathOctets checks that the general path passes a path and query on
-// unchanged, or refuses a request whose line another reader could split.
 func FuzzPathOctets(f *testing.F) {
 	for _, path := range oddPaths()[:20] {
 		f.Add(path, true, true)
@@ -153,7 +145,7 @@ func FuzzPathOctets(f *testing.F) {
 	f.Add("/a\x7f", false, true)
 	f.Fuzz(func(t *testing.T, path string, absolute, toProxy bool) {
 		if strings.ContainsAny(path, " \n") || len(path) > maxRequestHead/2 {
-			return // another request line, or one that is too long
+			return
 		}
 		path = "/" + path
 		prefix, want := "", path
@@ -181,8 +173,6 @@ func FuzzPathOctets(f *testing.F) {
 	})
 }
 
-// TestOnlyTheRequestLineChanges sends a head larger than the buffer of net/http
-// and a body that looks like a request, and expects both unchanged.
 func TestOnlyTheRequestLineChanges(t *testing.T) {
 	field := "X-Large: " + strings.Repeat("a / HTTP/1.1 ", 1000) + "b" + crlf
 	body := strings.Repeat("GET / HTTP/1.1"+crlf+crlf, 1000)
@@ -214,8 +204,6 @@ func TestOnlyTheRequestLineChanges(t *testing.T) {
 	})
 }
 
-// TestSentRequestKeepsItsHost checks that a request that went the short way can
-// be named in the log whatever its path holds.
 func TestSentRequestKeepsItsHost(t *testing.T) {
 	head, _, _, ok := appendFastRequest(nil, []byte("HEAD http://host.example/%| HTTP/1.1\r\nHost: host.example\r\nX: y\r\n\r\n"), testPseudonym)
 	if !ok {

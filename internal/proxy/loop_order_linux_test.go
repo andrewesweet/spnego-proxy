@@ -11,19 +11,16 @@ import (
 	"time"
 )
 
-// heldLoop is an event loop that the test drives. So several things can have
-// happened before the loop looks.
 type heldLoop struct {
 	*tunnelLoop
 	ctx    context.Context
 	signal context.CancelFunc
 	client net.Conn
 	t      *tunnel
-	ends   int // calls of done
+	ends   int
 	ended  chan struct{}
 }
 
-// holdLoop has a new loop take one client.
 func holdLoop(t *testing.T, cfg Config) *heldLoop {
 	t.Helper()
 	l, err := newTunnelLoop()
@@ -67,10 +64,9 @@ func (h *heldLoop) send(t *testing.T, text string) {
 	if _, err := io.WriteString(h.client, text); err != nil {
 		t.Fatal(err)
 	}
-	time.Sleep(5 * time.Millisecond) // it is in the socket of the loop now
+	time.Sleep(5 * time.Millisecond)
 }
 
-// waitForForced waits until the loop knows of n contexts that are done.
 func (h *heldLoop) waitForForced(t *testing.T, n int) {
 	t.Helper()
 	for end := time.Now().Add(rawIOTimeout); ; time.Sleep(time.Millisecond) {
@@ -95,8 +91,6 @@ func expectNotReached(t *testing.T, reached <-chan struct{}) {
 	}
 }
 
-// With -drain-timeout 0 both contexts of a shutdown end at once. A client that
-// waits under both of them ends once.
 func TestLoopEndsAClientOnce(t *testing.T) {
 	cfg := defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "tok"})
 	force, cancel := context.WithCancel(t.Context())
@@ -111,7 +105,6 @@ func TestLoopEndsAClientOnce(t *testing.T) {
 	}
 }
 
-// One event can bring the CONNECT and the reset behind it, and none follows.
 func TestLoopSeesAResetBehindTheRequest(t *testing.T) {
 	addr, reached, ended := silentProxy(t)
 	h := holdLoop(t, defaultTestConfig(addr, &stubTokenProvider{token: "tok"}))
@@ -125,12 +118,11 @@ func TestLoopSeesAResetBehindTheRequest(t *testing.T) {
 	select {
 	case <-reached:
 		waitForDone(t, ended)
-	case <-time.After(50 * time.Millisecond): // it had no time to send the request
+	case <-time.After(50 * time.Millisecond):
 	}
 }
 
-// TUNNEL-17: no request is admitted after the signal, even if the loop has not
-// looked at the signal yet.
+// TUNNEL-17: no request is admitted after the signal.
 func TestLoopAdmitsNothingAfterTheSignal(t *testing.T) {
 	addr, reached, _ := silentProxy(t)
 	h := holdLoop(t, defaultTestConfig(addr, &stubTokenProvider{token: "tok"}))
@@ -143,8 +135,6 @@ func TestLoopAdmitsNothingAfterTheSignal(t *testing.T) {
 	expectNotReached(t, reached)
 }
 
-// A request that comes after -read-timeout is too late, even if the loop finds it
-// before it looks at its clocks.
 func TestLoopRefusesALateRequest(t *testing.T) {
 	addr, reached, _ := silentProxy(t)
 	cfg := defaultTestConfig(addr, &stubTokenProvider{token: "tok"})
@@ -159,8 +149,6 @@ func TestLoopRefusesALateRequest(t *testing.T) {
 	}
 }
 
-// longRequests is an upstream proxy that starts to read when told to. It agrees to
-// each whole request and reports how many request lines came with it.
 func longRequests(t *testing.T) (addr string, read chan struct{}, lines chan int) {
 	t.Helper()
 	read, lines = make(chan struct{}), make(chan int, 10)
@@ -179,7 +167,6 @@ func longRequests(t *testing.T) (addr string, read chan struct{}, lines chan int
 	return upstream.Addr(), read, lines
 }
 
-// response returns the status and the Proxy-Status of the answer.
 func (h *heldLoop) response(t *testing.T) (int, string) {
 	t.Helper()
 	resp, err := http.ReadResponse(bufio.NewReader(h.client), &http.Request{Method: http.MethodConnect})
@@ -190,14 +177,12 @@ func (h *heldLoop) response(t *testing.T) (int, string) {
 	return resp.StatusCode, resp.Header.Get(headerProxyStatus)
 }
 
-// If epoll does not take the upstream socket, the general path goes on. It must not
-// send the request again behind a part of it.
 func TestLoopHandsBackAPartOfTheRequest(t *testing.T) {
 	addr, read, lines := longRequests(t)
 	h := holdLoop(t, defaultTestConfig(addr, &stubTokenProvider{token: strings.Repeat("t", 12<<20)}))
 	h.send(t, scriptConnect)
 	ep := h.ep
-	h.ep = -1 // each epoll_ctl fails
+	h.ep = -1
 	h.setUp(h.t, 0, epollIn)
 	h.ep = ep
 	if u := h.t.loop.setup; !h.t.loop.left || u.sent || len(u.out) == 0 {
@@ -212,8 +197,6 @@ func TestLoopHandsBackAPartOfTheRequest(t *testing.T) {
 	}
 }
 
-// The rest of a request does not go out after -tunnel-setup-timeout, even if the
-// loop finds room for it before it looks at its clocks.
 func TestLoopStopsARequestAtTheLimit(t *testing.T) {
 	addr, read, lines := longRequests(t)
 	cfg := defaultTestConfig(addr, &stubTokenProvider{token: strings.Repeat("t", 12<<20)})
@@ -226,7 +209,7 @@ func TestLoopStopsARequestAtTheLimit(t *testing.T) {
 	}
 	time.Sleep(cfg.TunnelSetupTimeout)
 	close(read)
-	time.Sleep(20 * time.Millisecond) // there is room
+	time.Sleep(20 * time.Millisecond)
 	h.turn(0)
 	if status, _ := h.response(t); status != http.StatusGatewayTimeout {
 		t.Errorf("answer %d", status)
@@ -238,7 +221,6 @@ func TestLoopStopsARequestAtTheLimit(t *testing.T) {
 	}
 }
 
-// slowGrant takes its time for a token that is ready.
 type slowGrant struct {
 	stubTokenProvider
 	takes time.Duration
@@ -249,8 +231,6 @@ func (p *slowGrant) readyGrant() (tokenGrant, bool) {
 	return tokenGrant{token: p.token}, true
 }
 
-// If the limit passes during the token, the cause is in the proxy, and nothing
-// goes to the upstream proxy.
 func TestLoopEndsASetupAfterALateToken(t *testing.T) {
 	addr, reached, _ := silentProxy(t)
 	cfg := defaultTestConfig(addr, &slowGrant{stubTokenProvider{token: "tok"}, 40 * time.Millisecond})
@@ -264,8 +244,6 @@ func TestLoopEndsASetupAfterALateToken(t *testing.T) {
 	expectNotReached(t, reached)
 }
 
-// Without -dial-timeout only the limit for the set-up ends a dial, and not the
-// one for the request, which is over.
 func TestLoopDialsUntilTheSetupLimit(t *testing.T) {
 	cfg := defaultTestConfig(fullListener(t), &stubTokenProvider{token: "tok"})
 	cfg.UpstreamTLS.Dialer = NewTCPDialer(0)

@@ -9,16 +9,12 @@ import (
 	"time"
 )
 
-// rawIOTimeout bounds each exchange in tests built on rawTCPServer.
 const rawIOTimeout = 5 * time.Second
 
-// rawTCPServer accepts connections on a dynamic loopback port and runs handle
-// for each accepted connection. Cleanup closes the listener and every active
-// connection before waiting for the handlers.
 type rawTCPServer struct {
 	ln    net.Listener
 	mu    sync.Mutex
-	conns map[net.Conn]struct{} // nil once the cleanup has closed them
+	conns map[net.Conn]struct{}
 	wg    sync.WaitGroup
 }
 

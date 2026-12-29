@@ -872,3 +872,126 @@ measurement, and each fast client has sent only one request by then:
 - **What would find it.** The race on the laptop, with the time and the duration of each
   request. If the slow blocks have their slow requests in the first 10 ms, the start is
   the cause. If they are spread out, it is something that the VPS does not have.
+
+## Round five
+
+### What could still give 5 %
+
+With a delay of 500 µs to the upstream, Go's S1 took 21.5 ms of CPU for 1,000 requests
+on the laptop, Blood's 20.2. A count of system calls on the VPS showed five `epoll_pwait` for each
+request on average, and two would do. The request and its answer can cost three each: Go's
+poller waits for the epoll set of the loop, the loop asks that set, and the poller often
+looks once more before it waits again.
+
+An upper bound before any real code: a trial build waited up to 1 ms in the loop's own
+set and held its processor meanwhile. S1 CPU with the delay was 0.90 [0.76, 1.10] over 6 pairs
+on the VPS. Five more runs were invalid, because other work of the proxy had to wait. So 5 %
+is possible and not shown.
+
+The other places where Go is behind have no idea left:
+
+- **Upload in S3.** A body of 1 MiB takes 4.2 `splice`, and pieces of 512 KiB need 4. Larger
+  pieces gave nothing in round two.
+- **S1max.** Rust is ahead now, about 165,000 requests a second against 154,000 to 156,000. In a new
+  profile of round four's program 89 % of the CPU is in system calls. The two writes of a request
+  take 69 %, the reads 14 %, `epoll_pwait` 4 % and the look at the upstream connection 2 %. Each
+  request needs its writes and reads. The Go code itself takes about 11 %, and parsing and
+  rewriting are 4 of these. Nothing that could go comes to 5 %. `io_uring` would put several calls
+  into one, but it means a new loop, many containers forbid it, and no measurement here says that it
+  would pay.
+- **Memory in S5.** Of the 8.8 MiB in the control group, 6.0 MiB were kernel memory in round
+  four, about 3 KiB for each socket, and nothing in the program changes that. The control
+  group does not see the pages of the program file.
+
+### The loop waits in its own epoll set, dropped
+
+After a plain request the loop waited for the next event in its own set and held its
+processor meanwhile. That takes one call for an event in place of up to three. The loop
+began no such wait after a time limit or while a goroutine served a client. The figures are
+new over old in S1 on the laptop.
+
+The first form had a limit of 1 ms, and each wait ended after 200 µs (`0541543`, 24 blocks):
+
+| | CPU | p50 | p99 |
+| --- | --- | --- | --- |
+| One core | 0.926 [0.913, 0.948] | 0.983 [0.978, 0.984] | 0.964 [0.906, 1.125] |
+| Two cores | 0.725 [0.707, 0.751] | 1.869 [1.733, 1.934] | 4.858 [4.172, 7.074] |
+
+With the LAN delay its CPU was 0.861 [0.852, 0.903] over 6 blocks. The last form began no
+wait after 200 µs, ended each after 100 µs and only waited if there was a single loop
+(`1efe696`, 12 blocks):
+
+| | CPU | p50 | p99 |
+| --- | --- | --- | --- |
+| One core, LAN delay | 0.978 [0.962, 1.021] | 1.000 [1.000, 1.007] | 1.045 [1.003, 1.285] |
+| One core | 0.955 [0.923, 0.964] | 0.989 [0.981, 0.989] | 0.973 [0.735, 1.036] |
+| Two cores | 0.994 [0.958, 1.025] | 1.000 [0.995, 1.003] | 0.918 [0.706, 1.321] |
+
+The best CPU gain of the last form is 4.5 %, and with the delay it shows none. The rule asks for
+5 %, so the idea is out. For the last form a count of system calls had led to an estimate of 0.88
+to 0.89 with the delay. That was wrong: the CPU did not fall in step with the calls.
+
+**What went wrong on two cores.** Two loops share the work, and the wait of one held up the
+other. Trial builds on the VPS point to two ways:
+
+- **At a low load the program uses one processor.** Then the second loop has nowhere to run
+  while the first waits. A build that waited only with a single loop had the old p50 and p99.
+- **With both processors in use the p99 was still 6.0 [5.4, 7.0] times the old one.** A thread of
+  Go that comes back from the poller with work may run it while no other thread takes over
+  the poller. Then events for the other loop wait until some thread looks for work. A
+  build that woke another thread before each wait came to 1.16 [0.85, 15.9]. That is too
+  imprecise to prove this cause.
+
+So a goroutine that blocks in a raw system call can hold up others, also on another processor.
+It also delays the first answer of a new client. On one core of the VPS the median went from 0.39
+to 1.04 ms with the limit of 1 ms, and from 0.45 to 0.53 ms with 200 µs.
+
+The gain would also have been for few users. It needs a single loop, so Go must start with
+one processor: on a machine with one, for a process bound to one, or with `GOMAXPROCS=1`. A
+limit of one CPU for a container normally gives Go two.
+
+### The first answer of a connection, dropped
+
+The first request of a connection takes the general path, and its answer is copied. A trial
+sent a plain first answer the short way, which splices a long body. It passed all checks.
+It was meant for the p99 of S6, which needs no repair, and no scenario measures the first
+answer alone. S3 CPU did not move, 0.099 against 0.098 s for each GiB. So it is out.
+
+### Heads that change with each request
+
+The short way for plain requests does not need heads that repeat. It parses each head anew
+and keeps nothing of it. Only the `Date` line of an answer is kept, for a second.
+
+A benchmark built the upstream head for one request with a `Traceparent` field. The median of five
+runs was 141 ns with one constant value, 148 ns with a new value each time and 139 ns without
+the field. The ranges overlap, and nothing was allocated. That covers one step and one field.
+On the laptop S1max was 154,000 to 156,000 requests a second with and without a changing field.
+
+### Answers to the shared ideas
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Plain requests in the event loop | Had it | Go's own idea of round four |
+| A loop at 90 % of its CPU hands tunnels to a loop that sleeps | Had it in another form | Each new tunnel goes to the next loop in turn, and the program uses more processors as the load grows. S4 on two cores takes 3.64 s, against 3.61 s for Blood with this idea |
+| What only the exchange needs leaves the record when the tunnel opens | Had it | Round three: 640 to 320 bytes |
+| PBKDF2 and AES from OpenSSL | Not practical | The program is built without C. Start-up is already the shortest of the three, 18.6 ms |
+| An upload splices at once if 16 KiB or more are missing | Had it | `sendFastBody` splices from the first missing byte, for 32 KiB or more. The bodies of S3 have 1 MiB |
+| The table of resting tunnels passes messages on | Had it | The loop reads and writes for every tunnel, at rest or not |
+| One timer that rings before all limits | Had it | One timer for each loop. A new limit moves it only if it is earlier |
+| The four ideas dropped by Go and Blood: pages of the program file, the pause of a bulk loop, a buffer cleared once, waiting for a report of room | Not taken | The control group does not see the pages, the pause was tried here in round three without a gain, Go's reads clear nothing, and waiting for room breaks TUNNEL-12 |
+
+### Reasons that stood in comments
+
+The clean-up of the comments moved these here.
+
+- The closing log lines of the event loops go out in batches after 5 ms. A goroutine for each line
+  grew its small stack inside `slog`, and each single line woke a thread.
+- `getrandom` is called directly. The call of `crypto/rand` can wake Go's watcher thread, which
+  costs more than the call itself for a few bytes.
+- One goroutine watches the tunnel set-ups outside the event loops. Contexts of the standard
+  library with a timer, and a ticker for the client, cost more than the rest of a set-up that ends
+  within a millisecond.
+- The deadline of a loop moves only when it has to be earlier. Setting it anew for each byte costs
+  more.
+- Multipath TCP is off on the listener. A kernel without it looks for a module first, and one with
+  it does more work for each connection.

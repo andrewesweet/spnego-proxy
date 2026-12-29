@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// TestBareLFReplyIsNotWaitedFor checks that the short way hands a head that ends
-// with bare LF to the general path at once, although no more bytes come.
 func TestBareLFReplyIsNotWaitedFor(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodConnect} {
 		t.Run(method, func(t *testing.T) {
@@ -35,10 +33,8 @@ func TestBareLFReplyIsNotWaitedFor(t *testing.T) {
 			p := NewProxyUnderTest(t, upstream.Addr())
 			defer p.Close()
 			conn := dialRawClient(t, p.Addr())
-			defer func() { _ = conn.Close() }() // before p, which waits for the tunnel
+			defer func() { _ = conn.Close() }()
 			br := bufio.NewReader(conn)
-			// The first GET opens the upstream connection, the second goes the
-			// short way.
 			requests := []string{"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"}
 			if method == http.MethodConnect {
 				requests = []string{"CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\n\r\n"}
@@ -74,9 +70,6 @@ func TestShutdownDropsFastRequest(t *testing.T) {
 	}
 }
 
-// TestFastPathDropsConnectionWithUnreadBytes checks that a kept connection is
-// given up at the first check that finds an unread byte. On some systems this
-// check takes the byte, so a second one would find nothing.
 func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 	_, conn, peer, upstream := newTunnelTestConnections(t, "tcp")
 	if _, err := io.WriteString(peer, "x"); err != nil {
@@ -84,7 +77,6 @@ func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 	}
 	server := newResponseConn(upstream, 0)
 	s := &ClientSession{conn: conn, cfg: Config{Pseudonym: testPseudonym}, fast: true, proxyConn: server, upstreamReader: newHeadReader(server)}
-	// Until the byte arrives, a request is taken.
 	for deadline := time.Now().Add(rawIOTimeout); ; time.Sleep(time.Millisecond) {
 		s.reqReader = newHeadReader(strings.NewReader("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"))
 		if _, err := s.reqReader.Peek(1); err != nil {

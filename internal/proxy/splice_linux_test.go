@@ -7,7 +7,6 @@ import (
 	"testing"
 )
 
-// openPipeEnds counts the ends of p that are still open pipes.
 func openPipeEnds(p splicePipe) (open int) {
 	for _, fd := range []int{p.r, p.w} {
 		var stat syscall.Stat_t
@@ -18,8 +17,6 @@ func openPipeEnds(p splicePipe) (open int) {
 	return open
 }
 
-// TestSplicerClosesDirtyPipe checks that a pipe with bytes in it is closed at
-// once after a failure, and neither reused nor left to the garbage collector.
 func TestSplicerClosesDirtyPipe(t *testing.T) {
 	client, conn, _, upstream := newTunnelTestConnections(t, "tcp")
 	if _, err := io.WriteString(client, "bytes"); err != nil {
@@ -50,8 +47,6 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	}
 }
 
-// TestSparePipesAreFew checks that pipes beyond the spare ones are closed, so
-// that ended transfers give their file descriptors back.
 func TestSparePipesAreFew(t *testing.T) {
 	var pipes []splicePipe
 	for range 3 * cap(sparePipes) {

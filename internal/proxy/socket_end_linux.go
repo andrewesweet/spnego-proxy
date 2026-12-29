@@ -11,8 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// socketPeek reads without taking the bytes away. Like socketEndWrite, it does
-// not tell Go's scheduler, see socketRead.
 func socketPeek(fd uintptr, p []byte) (int, syscall.Errno) {
 	n, _, errno := syscall.RawSyscall6(syscall.SYS_RECVFROM, fd, uintptr(unsafe.Pointer(&p[0])), uintptr(len(p)), //nolint:gosec // p outlives the call
 		syscall.MSG_PEEK|syscall.MSG_DONTWAIT, 0, 0)
@@ -33,7 +31,6 @@ func socketOption(fd, level, name int, value int32) syscall.Errno {
 	return errno
 }
 
-// socketConnect begins a connection of a socket that does not block.
 func socketConnect(fd int, to netip.AddrPort) syscall.Errno {
 	var sa [28]byte // a sockaddr_in6, the larger one
 	size := 16
@@ -50,14 +47,12 @@ func socketConnect(fd int, to netip.AddrPort) syscall.Errno {
 	return errno
 }
 
-// socketPoll reports whether there is an event for set now.
 func socketPoll(set *unix.PollFd) bool {
 	var now syscall.Timespec
 	n, _, errno := syscall.RawSyscall6(syscall.SYS_PPOLL, uintptr(unsafe.Pointer(set)), 1, uintptr(unsafe.Pointer(&now)), 0, 0, 0) //nolint:gosec // both outlive the call
 	return errno == 0 && n > 0
 }
 
-// socketAccept takes a client from a listening socket that does not block.
 func socketAccept(fd int) (*loopSocket, syscall.Errno) {
 	var sa [28]byte // a sockaddr_in6, the larger one
 	size := uint32(len(sa))

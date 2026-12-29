@@ -15,9 +15,7 @@ const (
 	badRequestProxyStatus = "spnego-proxy; error=http_request_error"
 )
 
-// TestRequestFieldNameWithWhitespaceRejected checks that whitespace in a
-// request field name gets a 400 (RFC 9112 §5.1) on both routes, and that the
-// request goes nowhere. net/http accepts such a name and drops the field.
+// RFC 9112 §5.1: net/http accepts whitespace in a field name and drops the field.
 func TestRequestFieldNameWithWhitespaceRejected(t *testing.T) {
 	for _, field := range []string{"X-Test : v", "X-Test\t: v", "X Test: v", "Content-Length : 5", "Transfer-Encoding : chunked"} {
 		for _, direct := range []bool{false, true} {
@@ -44,8 +42,6 @@ func TestRequestFieldNameWithWhitespaceRejected(t *testing.T) {
 	}
 }
 
-// TestRequestFieldNameCheckOnKeptConnection checks that well-formed requests
-// pass, and that the check also covers a later request on the same connection.
 func TestRequestFieldNameCheckOnKeptConnection(t *testing.T) {
 	addr, _ := keepAliveUpstream(t, 2, func(int, *http.Request) string {
 		return "HTTP/1.1 204 No Content\r\n\r\n"

@@ -8,16 +8,8 @@ import (
 	"time"
 )
 
-// This file rewrites the head of a plain message without net/http. It accepts
-// only messages for which the general path (headReader, validateRequest,
-// readForwardableResponse) would change nothing but the hop-by-hop fields, Via
-// and Date. For everything else it reports false before a byte is consumed, and
-// the general path decides. TestFastHeadsMatchGeneralPath and
-// FuzzFastHeadsMatchGeneralPath hold the two together.
-
 const crlf = "\r\n"
 
-// byteSet holds one flag per byte value.
 type byteSet [256]bool
 
 func newByteSet(chars string) (s byteSet) {
@@ -61,8 +53,6 @@ var (
 	}()
 )
 
-// headEnd returns the length of the message head at the start of p, with its
-// empty line, or 0 if the head is not complete.
 func headEnd(p []byte) int {
 	if i := bytes.Index(p, []byte(crlf+crlf)); i >= 0 {
 		return i + len(crlf+crlf)
@@ -70,8 +60,6 @@ func headEnd(p []byte) int {
 	return 0
 }
 
-// nextLine cuts the first line off p. It reports false for a line that does not
-// end with CR LF or that has a CR inside.
 func nextLine(p []byte) (line, rest []byte, ok bool) {
 	i := bytes.IndexByte(p, '\n')
 	if i < 1 || p[i-1] != '\r' {
@@ -80,15 +68,10 @@ func nextLine(p []byte) (line, rest []byte, ok bool) {
 	return p[:i-1], p[i+1:], true
 }
 
-// allValueBytes is valueBytes.containsAll for longer texts. It looks at eight
-// bytes at once and asks the table only about those with one out of the range
-// from space to tilde.
 func allValueBytes(p []byte) bool {
 	const ones, tops = 0x0101010101010101, 0x8080808080808080
 	for ; len(p) >= 8; p = p[8:] {
 		w := binary.LittleEndian.Uint64(p)
-		// The top bit of a byte ends up set if it was set before, if the byte is
-		// DEL, or if it is below a space. A borrow from a neighbor only adds one.
 		if (w|(w+ones)|(w-0x20*ones))&tops != 0 && !valueBytes.containsAll(p[:8]) {
 			return false
 		}
@@ -96,7 +79,6 @@ func allValueBytes(p []byte) bool {
 	return valueBytes.containsAll(p)
 }
 
-// fieldSet has a bit for each field name that the rewriting knows.
 type fieldSet uint32
 
 const (
@@ -124,8 +106,6 @@ type knownField struct {
 	bit  fieldSet
 }
 
-// knownFields lists the names by their length. Most names of other fields have
-// a length without an entry, or differ in the first letter.
 var knownFields = func() (byLength [32][]knownField) {
 	for _, f := range []knownField{
 		{"TE", fieldTE},
@@ -151,7 +131,6 @@ var knownFields = func() (byLength [32][]knownField) {
 	return byLength
 }()
 
-// fieldBit returns the bit of a name, or 0 for one that is not known.
 func fieldBit(name []byte) fieldSet {
 	if len(name) >= len(knownFields) {
 		return 0
@@ -164,12 +143,10 @@ func fieldBit(name []byte) fieldSet {
 	return 0
 }
 
-// fieldRules says what happens to the known fields of a message. The others are
-// forwarded.
 type fieldRules struct {
 	drop   fieldSet
-	refuse fieldSet // the general path handles a message that has one
-	once   fieldSet // and one that has two of these
+	refuse fieldSet
+	once   fieldSet
 }
 
 const hopByHop = fieldTE | fieldUpgrade | fieldConnection | fieldKeepAlive | fieldProxyConnection
@@ -189,14 +166,9 @@ var (
 	}
 )
 
-// appendFields appends the field lines at the start of p, up to the empty line,
-// as the rules want them. It returns the known fields that it met and the value
-// of Content-Length. It reports false if the message needs a closer look.
-//
-// Most lines go out as they came in, so they are copied together.
 func (r *fieldRules) appendFields(dst, p []byte, pseudonym string) (out []byte, seen fieldSet, bodyLen int64, ok bool) {
 	out = dst
-	run := 0 // the start of the lines that are not copied yet
+	run := 0
 	for at := 0; ; {
 		line, _, ok := nextLine(p[at:])
 		if !ok {
@@ -214,7 +186,6 @@ func (r *fieldRules) appendFields(dst, p []byte, pseudonym string) (out []byte, 
 			return dst, 0, 0, false
 		}
 		name, value := line[:n], line[n+1:]
-		// Exactly one space before the value, and none behind it.
 		tidy := len(value) > 1 && value[0] == ' ' && !isBlank(value[1]) && !isBlank(value[len(value)-1])
 		if tidy {
 			value = value[1:]
@@ -279,7 +250,6 @@ func appendVia(dst []byte, pseudonym string) []byte {
 	return append(dst, crlf...)
 }
 
-// parseLength reads the value of a Content-Length field.
 func parseLength(value []byte) (int64, bool) {
 	if len(value) == 0 || len(value) > 18 {
 		return 0, false
@@ -294,9 +264,6 @@ func parseLength(value []byte) (int64, bool) {
 	return n, true
 }
 
-// appendFastRequest appends the head to forward for the request head to dst.
-// host is the authority of the target, a part of head. It reports false if the
-// general path has to handle the request; dst is then unchanged.
 func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bodyLen int64, ok bool) {
 	if len(head) > maxRequestHead {
 		return dst, nil, 0, false
@@ -347,8 +314,6 @@ func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bo
 	return append(appendVia(out, pseudonym), crlf...), authority, bodyLen, true
 }
 
-// isPlainAuthority reports whether p is a host name or IPv4 address with an
-// optional port.
 func isPlainAuthority(p []byte) bool {
 	name, port, _ := bytes.Cut(p, []byte(":"))
 	if !hostBytes.containsAll(name) {
@@ -362,9 +327,6 @@ func isPlainAuthority(p []byte) bool {
 	return true
 }
 
-// appendFastResponse appends the head to forward for the response head to dst,
-// without its empty line, and returns the length of the body. It reports false
-// if the general path has to handle the response; dst is then unchanged.
 func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen int64, ok bool) {
 	line, rest, ok := nextLine(head)
 	const version = "HTTP/1.1 "
@@ -391,7 +353,6 @@ func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen
 	return out, bodyLen, true
 }
 
-// dateLine is a Date field for one second.
 type dateLine struct {
 	second int64
 	line   []byte
@@ -399,7 +360,6 @@ type dateLine struct {
 
 var lastDate atomic.Pointer[dateLine]
 
-// appendDate appends a Date field. Its text is made once for each second.
 func appendDate(dst []byte) []byte {
 	now := time.Now()
 	d := lastDate.Load()
@@ -411,15 +371,11 @@ func appendDate(dst []byte) []byte {
 	return append(dst, d.line...)
 }
 
-// appendFastConnectReply appends the answer to the client for the upstream
-// proxy's answer to a CONNECT to dst. It reports false if the general path has
-// to handle the answer; dst is then unchanged.
 func appendFastConnectReply(dst, head []byte, pseudonym string) (out []byte, ok bool) {
 	line, rest, ok := nextLine(head)
 	if !ok || !bytes.HasPrefix(line, []byte("HTTP/1.1 200 ")) || !valueBytes.containsAll(line) {
 		return dst, false
 	}
-	// A response with fields needs the general hop-by-hop filter.
 	if !bytes.Equal(rest, []byte(crlf)) {
 		return dst, false
 	}
@@ -427,7 +383,7 @@ func appendFastConnectReply(dst, head []byte, pseudonym string) (out []byte, ok 
 	return append(appendVia(out, pseudonym), crlf...), true
 }
 
-// equalFold reports whether p is s in any case. s and p hold ASCII only.
+// equalFold reports whether p is s in any case; both hold ASCII only.
 func equalFold(p []byte, s string) bool {
 	if len(p) != len(s) {
 		return false

@@ -27,7 +27,6 @@ const (
 	relayPause   = 15 * time.Millisecond
 )
 
-// inLoop reports whether an event loop serves the client with the given address.
 func inLoop(client net.Addr) bool {
 	for _, l := range tunnelLoops.all {
 		l.mu.Lock()
@@ -51,18 +50,14 @@ func waitInLoop(t *testing.T, client net.Addr) {
 	}
 }
 
-// relayScript is what both sides send once an event loop has the client. An empty
-// part of a side is a pause.
 type relayScript struct {
 	name     string
 	requests []string
-	// answers has the parts of the answer to the n-th request, which are sent after
-	// so many octets of the request as early says, or all of them if that is 0.
-	answers [][]string
-	early   int
-	end     string // what the server does after its last answer: "close", "reset" or nothing
-	limits  func(cfg *Config)
-	stays   bool // the loop has to serve all of it by itself
+	answers  [][]string
+	early    int
+	end      string
+	limits   func(cfg *Config)
+	stays    bool
 }
 
 func get(fields ...string) string {
@@ -73,7 +68,6 @@ func post(length int, body string, fields ...string) string {
 	return fmt.Sprintf("POST http://a.example/x HTTP/1.1\r\nHost: a.example\r\nContent-Length: %d\r\n%s\r\n%s", length, strings.Join(fields, ""), body)
 }
 
-// answerHead returns an answer whose head has so many octets.
 func answerHead(size int) string {
 	const start, end = "HTTP/1.1 200 OK\r\nX-Z: ", "\r\nX-A: b\r\nContent-Length: 4\r\n\r\n"
 	return start + strings.Repeat("y", size-len(start)-len(end)) + end + "body"
@@ -135,10 +129,6 @@ var relayScripts = []relayScript{
 	{name: "the rest of an answer not in time", requests: []string{get()}, limits: func(cfg *Config) { cfg.ResponseTimeout = 60 * time.Millisecond }, answers: [][]string{{"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nfour", "", "", "", "", "", ""}}},
 }
 
-// TestLoopRelayMatchesGeneralPath sends the same requests and answers through an
-// event loop and through a goroutine. The client sees the same bytes, the server
-// gets the same ones, the log has the same lines, and the provider is asked and
-// told the same.
 func TestLoopRelayMatchesGeneralPath(t *testing.T) {
 	var logged lockedBuffer
 	before := slog.Default()
@@ -163,7 +153,6 @@ func TestLoopRelayMatchesGeneralPath(t *testing.T) {
 			})
 		}
 	})
-	// Each run has looked only at the lines with its client.
 	for line := range strings.Lines(testTime.ReplaceAllString(logged.String(), "")) {
 		if !strings.Contains(line, "127.1.") {
 			t.Errorf("a line without its client: %s", line)
@@ -176,7 +165,6 @@ func compareRelays(t *testing.T, script relayScript, logged *lockedBuffer) {
 	var seen [2]string
 	for i, loop := range []bool{true, false} {
 		got := runRelayScript(t, script, loop, logged)
-		// The general path sorts the fields if the answer beats the end of the upload.
 		got += fmt.Sprintf("with Date: %d", len(testDate.FindAllString(got, -1)))
 		got = testDate.ReplaceAllString(got, "")
 		seen[i] = testAddress.ReplaceAllString(testTime.ReplaceAllString(got, ""), "ADDRESS")
@@ -191,11 +179,9 @@ func compareRelays(t *testing.T, script relayScript, logged *lockedBuffer) {
 	}
 }
 
-// randomRelayScripts makes n scripts from the parts of the others.
 func randomRelayScripts(n int) (scripts []relayScript) {
 	r := rand.New(rand.NewPCG(4, 4)) //nolint:gosec // the same ones each time
 	for i := range n {
-		// An answer to HEAD may meet a GET, which then waits for the body.
 		s := relayScript{name: fmt.Sprintf("random %d", i), limits: func(cfg *Config) { cfg.ResponseTimeout = 300 * time.Millisecond }}
 		for range 1 + r.IntN(6) {
 			from := relayScripts[r.IntN(len(relayScripts))]
@@ -214,7 +200,6 @@ func randomRelayScripts(n int) (scripts []relayScript) {
 	return scripts
 }
 
-// relayServer is an upstream proxy that follows a script.
 type relayServer struct {
 	script   relayScript
 	mu       sync.Mutex
@@ -233,7 +218,7 @@ func (s *relayServer) serve(conn net.Conn) {
 			}
 		}
 		first := head[0]
-		slices.Sort(head) // the paths order the fields in their own ways
+		slices.Sort(head)
 		s.mu.Lock()
 		s.got.WriteString(first + strings.Join(head, ""))
 		n := s.answered
@@ -268,7 +253,6 @@ func (s *relayServer) serve(conn net.Conn) {
 	}
 }
 
-// body returns the body of the request with the given head.
 func (s *relayServer) body(r *bufio.Reader, first string, head []string) io.Reader {
 	length := 0
 	for _, line := range head {
@@ -297,7 +281,6 @@ func (s *relayServer) take(body io.Reader) {
 
 var relayClients atomic.Int32
 
-// testDate matches the field that the proxy adds to an answer without one.
 var testDate = regexp.MustCompile(`Date: [^\r\n]*\r\n`)
 
 func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedBuffer) string {
@@ -313,7 +296,6 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 		cfg.loopAfter = math.MaxInt
 	}
 	proxy, shutdown, served := startServeForTest(t, cfg, rawIOTimeout)
-	// Connections to different places may share a port, so each run has its own address.
 	n := relayClients.Add(1)
 	host := fmt.Sprintf("127.1.%d.%d", n>>8, n&0xff)
 	client, err := (&net.Dialer{LocalAddr: &net.TCPAddr{IP: net.ParseIP(host)}, Timeout: rawIOTimeout}).DialContext(t.Context(), "tcp", proxy)
@@ -323,7 +305,7 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	defer func() { _ = client.Close() }()
 	_ = client.SetDeadline(time.Now().Add(rawIOTimeout))
 	r := bufio.NewReader(client)
-	for range 2 { // the first one opens the connection, the second goes the short way
+	for range 2 {
 		if _, err := io.WriteString(client, plainRequest); err != nil {
 			t.Fatal(err)
 		}
@@ -340,7 +322,6 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	if loop {
 		waitInLoop(t, client.LocalAddr())
 	}
-	// Read all the time, because an answer may be longer than the buffers.
 	var got lockedBuffer
 	var last atomic.Int64
 	ended := make(chan string)
@@ -372,7 +353,7 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	}
 	_ = closeWrite(client)
 	end := <-ended
-	shutdown() // waits for the log lines
+	shutdown()
 	waitServe(t, served, rawIOTimeout)
 	lines := "log: "
 	for line := range strings.Lines(logged.String()) {
@@ -386,7 +367,6 @@ func runRelayScript(t *testing.T, script relayScript, loop bool, logged *lockedB
 	return got.String() + end + "\nserver: " + server.got.String() + provider.String() + lines
 }
 
-// awaitQuiet waits until the client gets no more bytes for three pauses.
 func awaitQuiet(got *atomic.Int64) {
 	for quiet, before := 0, got.Load(); quiet < 3; {
 		time.Sleep(relayPause)
@@ -398,7 +378,6 @@ func awaitQuiet(got *atomic.Int64) {
 	}
 }
 
-// watchedBreaker records what the proxy asks and tells the breaker.
 type watchedBreaker struct {
 	*CircuitBreakerTokenProvider
 	asked, refused atomic.Int32
@@ -422,19 +401,16 @@ func (p *watchedBreaker) String() string {
 	return fmt.Sprintf("breaker: asked %d, refused %d, %v, %+v\n", p.asked.Load(), p.refused.Load(), p.cb.State(), p.cb.Counts())
 }
 
-// joinedClient is a client that an event loop serves, or a goroutine if loop is
-// false. The upstream proxy answers its first two requests and gives the connection
-// to serve then.
 type joinedClient struct {
 	loop   bool
 	serve  func(net.Conn, *bufio.Reader)
 	limits func(*Config)
 	drain  time.Duration
-	narrow bool // the upstream proxy takes only little that it has not read
+	narrow bool
 
 	net.Conn
 	r        *bufio.Reader
-	asked    chan struct{} // closed when serve can read something
+	asked    chan struct{}
 	shutdown func()
 	served   <-chan struct{}
 }
@@ -498,7 +474,6 @@ func (c *joinedClient) join(t *testing.T) {
 
 func (c *joinedClient) send(s string) { _, _ = io.WriteString(c.Conn, s) }
 
-// answer reads one answer.
 func (c *joinedClient) answer(t *testing.T) (status int, body string) {
 	t.Helper()
 	resp, err := http.ReadResponse(c.r, nil)
@@ -513,7 +488,6 @@ func (c *joinedClient) answer(t *testing.T) (status int, body string) {
 	return resp.StatusCode, string(p)
 }
 
-// waitOut waits until the loop has given the client back.
 func (c *joinedClient) waitOut(t *testing.T) {
 	t.Helper()
 	for deadline := time.Now().Add(rawIOTimeout); inLoop(c.LocalAddr()); time.Sleep(time.Millisecond) {
@@ -525,8 +499,6 @@ func (c *joinedClient) waitOut(t *testing.T) {
 
 func answerNothing(net.Conn, *bufio.Reader) { time.Sleep(rawIOTimeout / 2) }
 
-// TestLoopRelayClocks checks each limit of a client with requests, in an event
-// loop and in a goroutine: what the client gets, and when.
 func TestLoopRelayClocks(t *testing.T) {
 	const limit = 400 * time.Millisecond
 	half := func(conn net.Conn, _ *bufio.Reader) {
@@ -544,13 +516,13 @@ func TestLoopRelayClocks(t *testing.T) {
 		name   string
 		serve  func(net.Conn, *bufio.Reader)
 		send   string
-		more   string // sent after a pause
+		more   string
 		limits func(*Config)
-		stop   bool // a shutdown begins when the server has the request, or at once
+		stop   bool
 		drain  time.Duration
-		want   string  // the start of what the client gets
-		end    string  // and the end
-		after  float64 // when it ends, in limits
+		want   string
+		end    string
+		after  float64
 	}{
 		{name: "idle", limits: func(cfg *Config) { cfg.ReadTimeout = limit }, after: 1},
 		{name: "idle with a part of a request", more: "GET http", limits: func(cfg *Config) { cfg.ReadTimeout = limit }, want: "HTTP/1.1 408 ", after: 1},
@@ -600,8 +572,6 @@ func TestLoopRelayClocks(t *testing.T) {
 	}
 }
 
-// TestLoopRelayShutdownInAnswer begins a shutdown when the client has a part of an
-// answer. It gets the rest, and nothing holds the process then.
 func TestLoopRelayShutdownInAnswer(t *testing.T) {
 	for _, loop := range []bool{true, false} {
 		t.Run(fmt.Sprintf("loop %t", loop), func(t *testing.T) {
@@ -625,7 +595,7 @@ func TestLoopRelayShutdownInAnswer(t *testing.T) {
 				t.Fatal(err)
 			}
 			client.shutdown()
-			time.Sleep(3 * relayPause) // the loop looks at its clients
+			time.Sleep(3 * relayPause)
 			close(finish)
 			if rest, err := io.ReadAll(resp.Body); err != nil || string(rest) != "b" {
 				t.Errorf("the rest is %q, %v", rest, err)
@@ -635,8 +605,6 @@ func TestLoopRelayShutdownInAnswer(t *testing.T) {
 	}
 }
 
-// TestLoopRelayShortRequest has an upstream proxy that takes only a part of a
-// request at first. It reads the rest later, or refuses the request and never does.
 func TestLoopRelayShortRequest(t *testing.T) {
 	body := strings.Repeat("0123456789abcdef", 1700)
 	for _, refuse := range []bool{false, true} {
@@ -664,7 +632,7 @@ func TestLoopRelayShortRequest(t *testing.T) {
 				client.send(post(len(body), body))
 				<-client.asked
 				if loop {
-					client.waitOut(t) // only a short write gives it back
+					client.waitOut(t)
 				}
 				close(goOn)
 				_ = client.SetReadDeadline(time.Now().Add(rawIOTimeout / 2))
@@ -677,8 +645,6 @@ func TestLoopRelayShortRequest(t *testing.T) {
 	}
 }
 
-// TestLoopRelayShortAnswer has a client that sends requests and does not read
-// before a part of an answer finds no room.
 func TestLoopRelayShortAnswer(t *testing.T) {
 	body := func(n int) string { return strings.Repeat(fmt.Sprintf("%016d", n), 1700) }
 	answered := make(chan struct{})
@@ -697,7 +663,7 @@ func TestLoopRelayShortAnswer(t *testing.T) {
 		client.send(get())
 		select {
 		case <-answered:
-		case <-time.After(10 * relayPause): // the request waits behind the answer
+		case <-time.After(10 * relayPause):
 		}
 	}
 	client.waitOut(t)
@@ -713,8 +679,6 @@ func TestLoopRelayShortAnswer(t *testing.T) {
 	_ = client.Close()
 }
 
-// TestLoopRelayNeedsNoGoroutine holds the reason for requests in the loop, and
-// that a client goes back to it after a request of another kind.
 func TestLoopRelayNeedsNoGoroutine(t *testing.T) {
 	client := &joinedClient{loop: true, serve: func(conn net.Conn, r *bufio.Reader) {
 		for {
@@ -731,7 +695,7 @@ func TestLoopRelayNeedsNoGoroutine(t *testing.T) {
 		client.answer(t)
 	}
 	exchange(get())
-	exchange(get("Pragma: x\r\n")) // a goroutine has to look at that
+	exchange(get("Pragma: x\r\n"))
 	if inLoop(client.LocalAddr()) {
 		t.Error("the loop kept a request that is not plain")
 	}

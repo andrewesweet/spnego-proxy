@@ -10,12 +10,10 @@ import (
 	"time"
 )
 
-// clientScript is what a client does with its connection to the proxy. An empty
-// part is a pause of its own.
 type clientScript struct {
 	name  string
 	parts []string
-	end   func(conn net.Conn) // before the client reads, or nil
+	end   func(conn net.Conn)
 }
 
 const (
@@ -43,9 +41,6 @@ var clientScripts = []clientScript{
 	{name: "a long head", parts: []string{"GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nX: " + strings.Repeat("x", 70000) + "\r\n\r\n"}},
 }
 
-// TestAcceptInLoopMatchesGeneralPath runs the scripts against a listener whose
-// clients begin in an event loop, and one whose clients have a goroutine each
-// from the start. A client sees the same bytes, at the same limits.
 func TestAcceptInLoopMatchesGeneralPath(t *testing.T) {
 	const limit = 300 * time.Millisecond
 	upstream := startRawTCPServer(t, func(conn net.Conn) {
@@ -71,7 +66,7 @@ func TestAcceptInLoopMatchesGeneralPath(t *testing.T) {
 		}
 		proxies[i] = l.Addr().String()
 		if i == 1 {
-			l = struct{ net.Listener }{l} // not one that the proxy knows
+			l = struct{ net.Listener }{l}
 		}
 		cfg := defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"})
 		cfg.ReadTimeout, cfg.ConnectPorts = limit, []string{"443"}
@@ -108,7 +103,6 @@ func runClientScript(t *testing.T, proxy string, script clientScript, limit time
 	if script.end != nil {
 		script.end(conn)
 	}
-	// An open tunnel says nothing more, so the client stops after a while.
 	_ = conn.SetReadDeadline(start.Add(3 * limit))
 	all, err := io.ReadAll(conn)
 	got := string(all)
@@ -117,7 +111,7 @@ func runClientScript(t *testing.T, proxy string, script clientScript, limit time
 		got += "\nstays open"
 	case err != nil:
 		got += "\n" + err.Error()[strings.LastIndex(err.Error(), ":")+1:]
-	case took < limit*3/4: // the proxy accepted the client a little before start
+	case took < limit*3/4:
 		got += "\nends before the limit"
 	default:
 		got += "\nends at the limit"
@@ -125,16 +119,14 @@ func runClientScript(t *testing.T, proxy string, script clientScript, limit time
 	return got
 }
 
-// TestAcceptInLoopKeepsPlaces has silent clients take all places of -max-conns.
-// The next one waits until one of them goes.
 func TestAcceptInLoopKeepsPlaces(t *testing.T) {
 	addr, reached, _ := silentProxy(t)
 	cfg := defaultTestConfig(addr, &stubTokenProvider{token: "tok"})
 	cfg.MaxConns = 2
 	proxy, _, _ := startServeForTest(t, cfg, 100*time.Millisecond)
 	first, second := dialRawClient(t, proxy), dialRawClient(t, proxy)
-	defer second.Close()              //nolint:errcheck // end of the test
-	time.Sleep(20 * time.Millisecond) // both have their place
+	defer second.Close() //nolint:errcheck // end of the test
+	time.Sleep(20 * time.Millisecond)
 	third := dialRawClient(t, proxy)
 	if _, err := io.WriteString(third, scriptConnect); err != nil {
 		t.Fatal(err)
@@ -152,8 +144,6 @@ func TestAcceptInLoopKeepsPlaces(t *testing.T) {
 	}
 }
 
-// TestAcceptInLoopLeavesNoDescriptor counts the open files before and after
-// clients of all kinds.
 func TestAcceptInLoopLeavesNoDescriptor(t *testing.T) {
 	count := func() int {
 		all, err := os.ReadDir("/proc/self/fd")
