@@ -326,3 +326,36 @@ func TestPasswordPauseWithoutTicket(t *testing.T) {
 		}
 	}
 }
+
+func TestOneReadOfThePasswordAtATime(t *testing.T) {
+	file := t.TempDir() + "/password"
+	pipe := holdPasswordRead(t, file)
+	p := &Gokrb5TokenProvider{passwordFile: file}
+	reading := func() chan struct{} {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return p.fileDone
+	}
+	first := make(chan string, 1)
+	go func() {
+		pass, _ := p.attemptPassword(t.Context())
+		first <- string(pass)
+	}()
+	for reading() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	running := reading()
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.attemptPassword(ctx); !isTimeoutError(err) {
+		t.Errorf("the second read gave %v", err)
+	}
+	if reading() != running {
+		t.Fatal("a second read began beside the first")
+	}
+	_, _ = pipe.WriteString("password")
+	_ = pipe.Close()
+	if pass := <-first; pass != "password" {
+		t.Errorf("the first read gave %q", pass)
+	}
+}

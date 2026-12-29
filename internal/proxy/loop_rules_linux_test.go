@@ -141,17 +141,23 @@ func TestLoopTriesOnceMoreBeforeAnIdleEnd(t *testing.T) {
 	}
 }
 
-func TestLoopTriesOnceMoreAtTheLimitOfAWrite(t *testing.T) {
-	l := newHeldLoop(t)
-	const timeout = 50 * time.Millisecond
+func (l *tunnelLoop) holdBlockedWrite(t *testing.T, timeout time.Duration) (server net.Conn, tun *tunnel) {
+	t.Helper()
 	client, server, tun := l.holdTunnel(t, timeout)
-	up := &tun.halves[0]
 	go func() { _, _ = client.Write(make([]byte, 64<<20)) }()
-	for end := time.Now().Add(rawIOTimeout); !up.blocked; l.turn(0) {
+	for end := time.Now().Add(rawIOTimeout); !tun.halves[0].blocked; l.turn(0) {
 		if time.Now().After(end) {
 			t.Fatal("the destination still takes everything")
 		}
 	}
+	return server, tun
+}
+
+func TestLoopTriesOnceMoreAtTheLimitOfAWrite(t *testing.T) {
+	l := newHeldLoop(t)
+	const timeout = 50 * time.Millisecond
+	server, tun := l.holdBlockedWrite(t, timeout)
+	up := &tun.halves[0]
 	until := up.blockedUntil
 	if _, err := io.CopyN(io.Discard, server, up.sent); err != nil {
 		t.Fatal(err)
@@ -160,5 +166,15 @@ func TestLoopTriesOnceMoreAtTheLimitOfAWrite(t *testing.T) {
 	l.look()
 	if tun.reason != "" {
 		t.Errorf("the tunnel ended with %s although there is room", tun.reason)
+	}
+}
+
+func TestLoopNamesTheLimitOfAWrite(t *testing.T) {
+	l := newHeldLoop(t)
+	_, tun := l.holdBlockedWrite(t, 20*time.Millisecond)
+	time.Sleep(time.Until(tun.halves[0].blockedUntil))
+	l.look()
+	if tun.reason != "write_timeout" {
+		t.Errorf("the tunnel ended with %q", tun.reason)
 	}
 }
