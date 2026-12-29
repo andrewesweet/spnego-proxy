@@ -15,6 +15,7 @@ const FOUND_SIZE: u64 = sized(std.mem.size_of<Found>(), 48)
 /// struct __res_state of resolv.h.
 const RESOLVER_SIZE: u64 = 568
 const MOST_MESSAGE: u64 = 65535
+const TIME_SIZE: u64 = sized(std.mem.size_of<TimeSpec>(), 16)
 
 const SOCK_STREAM: i32 = 1
 const AI_NUMERICHOST: i32 = 0x4
@@ -28,8 +29,11 @@ pub shareable extern service Resolver {
     fn free_found(found: u64) = "freeaddrinfo";
     fn store_lookup(to: u64, from: Lookup, n: u64) -> u64 = "memcpy";
     fn store_hints(to: u64, from: Found, n: u64) -> u64 = "memcpy";
+    fn store_time(to: u64, from: TimeSpec, n: u64) -> u64 = "memcpy";
     fn load_lookup(mut to: Lookup, from: u64, n: u64) -> u64 = "memcpy";
     fn load_found(mut to: Found, from: u64, n: u64) -> u64 = "memcpy";
+    fn load_time(mut to: TimeSpec, from: u64, n: u64) -> u64 = "memcpy";
+    fn clock(id: i32, mut now: TimeSpec) -> i32 = "clock_gettime";
     fn load_address(mut to: std.os.SockAddrIn, from: u64, n: u64) -> u64 = "memcpy";
     fn start(mode: i32, @ptr lookups: [Address], count: i32, notify: u64) -> i32 = "getaddrinfo_a";
     fn wait(@ptr lookups: [Address], count: i32, limit: TimeSpec) -> i32 = "gai_suspend";
@@ -49,8 +53,13 @@ pub shareable extern service Resolver {
 
 fn time_spec(ns: u64) -> TimeSpec { TimeSpec { seconds: (ns / SECOND).to_i64(), nanos: (ns % SECOND).to_i64() } }
 
+fn TimeSpec.is_before(a: TimeSpec, b: TimeSpec) -> bool {
+    a.seconds < b.seconds || (a.seconds == b.seconds && a.nanos < b.nanos)
+}
+
 pub layer Directory.Live: Directory needs { Resolver, CMemory, std.sys.Clock } {
-    // Lookups that came too late for their caller. glibc still writes to them.
+    // Lookups that came too late for their caller. glibc still writes to them. Each later call frees
+    // those that have ended, so they cannot pile up.
     let late: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
     fn addresses(host: str, port: str, until: u64) -> Vec<std.sys.SocketAddr> {
         std.sync.Shared.with_mutex(late, { mut l => drop_finished(mut l) })
@@ -147,7 +156,8 @@ linear struct Question { memory: CBuffer }
 
 /// One byte says that the state is open.
 const OPENED_AT: u64 = RESOLVER_SIZE
-const NAME_AT: u64 = OPENED_AT + 1
+const UNTIL_AT: u64 = OPENED_AT + 1
+const NAME_AT: u64 = UNTIL_AT + TIME_SIZE
 const ANSWER_AT: u64 = NAME_AT + MOST_NAME + 1
 
 fn Question.new(owner: str) -> Question needs { CMemory } fails { KrbCode } {
@@ -161,6 +171,9 @@ fn Question.new(owner: str) -> Question needs { CMemory } fails { KrbCode } {
 fn ask_for_srv(question: u64) -> u64 needs { Resolver, CMemory } {
     if Resolver.open(question) != 0 { return 0 }
     let _ = CMemory.copy_in(question + OPENED_AT, [1], 1)
+    let (now, until) = (time_spec(0), time_spec(0))
+    let _ = Resolver.load_time(mut until, question + UNTIL_AT, TIME_SIZE)
+    if Resolver.clock(CLOCK_MONOTONIC, mut now) != 0 || !now.is_before(until) { return 0 }
     let n = Resolver.query(question, question + NAME_AT, CLASS_IN.to_i32(), TYPE_SRV.to_i32(), question + ANSWER_AT, MOST_MESSAGE.to_i32())
     std.num.max(n, 0).to_u64()
 }
@@ -169,6 +182,7 @@ fn Question.ask(move q: Question, until: u64) -> std.bytes.Bytes needs { Resolve
     let Question { memory } = move q
     defer CBuffer.free(move memory)
     let state = memory.place(0, RESOLVER_SIZE)
+    let _ = Resolver.store_time(memory.place(UNTIL_AT, TIME_SIZE), time_spec(until), TIME_SIZE)
     defer {
         // Closing a state that was never opened would close the standard input.
         if memory.bytes(OPENED_AT, 1).byte(0) == 1 { Resolver.close(state) }

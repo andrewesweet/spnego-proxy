@@ -207,10 +207,10 @@ fn KrbState.give_key(mut s: KrbState, login: LoginSteps, who: Principal, passwor
     needs { Krb5, CMemory, Ciphers } fails { KrbCode } {
     let .Some(advice) = key_advice(s.asked, answer) else { return false }
     let .Some(key) = aes_key(advice.enctype, password, advice.salt.view_of(), USUAL_ROUNDS) else { return false }
+    defer key.zeroize()
     let table = s.context.key_table()?
     s.keys = .Some(table)
     let held = CBuffer.of(key.view_of())?
-    key.zeroize()
     let block = KeyBlock { enctype: advice.enctype, length: held.room.to_u32(), at: held.place(0, held.room) }
     let rc = Krb5.add_key(s.context, table, KeyEntry { who: who.raw, key: block })
     held.free()

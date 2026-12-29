@@ -10,6 +10,7 @@
 #include <profile.h>
 #include <resolv.h>
 #include <stddef.h>
+#include <time.h>
 
 #define SIZE(type, size) _Static_assert(sizeof(type) == size, #type)
 #define AT(type, field, place) _Static_assert(offsetof(type, field) == place, #type "." #field)
@@ -64,6 +65,8 @@ AT(struct addrinfo, ai_addrlen, 16);
 AT(struct addrinfo, ai_addr, 24);
 AT(struct addrinfo, ai_next, 40);
 SIZE(struct __res_state, 568);
+SIZE(struct timespec, 16);
+AT(struct timespec, tv_nsec, 8);
 SIZE(struct pollfd, 8);
 AT(struct pollfd, events, 4);
 
