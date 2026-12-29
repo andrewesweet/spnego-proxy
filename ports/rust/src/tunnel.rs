@@ -17,6 +17,7 @@ use tokio::net::TcpStream;
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+use crate::receive::Receive;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const COPY_BUFFER: usize = 64 * 1024;
@@ -80,7 +81,7 @@ impl Activity {
 
     /// The tunnel begins. An ordinary exchange before that needs no times.
     fn start(&self) {
-        if self.last.load(Ordering::Relaxed) == ASLEEP {
+        if !self.started() {
             self.last.store(self.now(), Ordering::Relaxed);
         }
     }
@@ -95,8 +96,12 @@ impl Activity {
         writes.any(|since| since.load(Ordering::Relaxed) != NOT_STUCK)
     }
 
-    pub(crate) fn touch(&self) {
-        if self.last.load(Ordering::Relaxed) != ASLEEP {
+    fn started(&self) -> bool {
+        self.last.load(Ordering::Relaxed) != ASLEEP
+    }
+
+    fn touch(&self) {
+        if self.started() {
             self.last.store(self.now(), Ordering::Relaxed);
         }
     }
@@ -169,6 +174,7 @@ pub struct Tracked<S> {
     side: Side,
     /// Only below TLS, where not every byte belongs to the tunnel.
     records: Option<Records>,
+    receive: Receive,
     activity: Arc<Activity>,
 }
 
@@ -215,6 +221,7 @@ impl<S> Tracked<S> {
             inner,
             side,
             records: None,
+            receive: Receive::default(),
             activity,
         }
     }
@@ -241,14 +248,19 @@ impl<S> Tracked<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
+impl<S: AsyncRead + Unpin + Socket> AsyncRead for Tracked<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let result = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
+        let this = &mut *self;
+        // Heads and bodies outside a tunnel are read as usual.
+        let result = ready!(match this.inner.socket() {
+            Some(tcp) if this.activity.started() => this.receive.poll(cx, tcp, buf),
+            _ => Pin::new(&mut this.inner).poll_read(cx, buf),
+        });
         if let Some(records) = &mut self.records {
             let whole = records.follow(&buf.filled()[before..]);
             self.activity.received(whole);
@@ -699,25 +711,10 @@ pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &A
 }
 
 fn acknowledged(tcp: &TcpStream) -> bool {
-    // SAFETY: TIOCOUTQ writes one int.
-    unsafe { queued(tcp, libc::TIOCOUTQ) == Some(0) }
-}
-
-/// Whether bytes have arrived that nobody has read. A look at the bytes themselves would also take an
-/// error from the socket, which reports it only once.
-pub(crate) fn unread(tcp: &TcpStream) -> bool {
-    // SAFETY: FIONREAD writes one int.
-    unsafe { queued(tcp, libc::FIONREAD).is_some_and(|count| count > 0) }
-}
-
-/// # Safety
-///
-/// `queue` must be a request that writes one int.
-unsafe fn queued(tcp: &TcpStream, queue: libc::Ioctl) -> Option<libc::c_int> {
-    let mut count = 0;
-    // SAFETY: the caller vouches for the request, and tcp is borrowed for the call.
-    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), queue, &raw mut count) };
-    (result == 0).then_some(count)
+    let mut pending: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
+    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), libc::TIOCOUTQ, &raw mut pending) };
+    result == 0 && pending == 0
 }
 
 /// The side whose TCP reports its connection as dead, and why.

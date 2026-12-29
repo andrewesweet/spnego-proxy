@@ -1016,3 +1016,98 @@ async fn tls12_reset_before_close_notify_fails_the_tunnel() {
         .expect("the relay task does not panic");
     assert!(matches!(end, End::Failed(_)));
 }
+
+/// TUNNEL-12: a read ends at an urgent mark, so a short read does not mean that nothing is left. A
+/// tunnel over TLS never rests, so nothing else would look again.
+#[tokio::test]
+async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
+    let (client_config, server_config) = tls_configs(&rustls::version::TLS13);
+    let ((client, client_inner), (far, near)) = (pair().await, pair().await);
+    let activity = Arc::new(Activity::new());
+    let connect = TlsConnector::from(Arc::new(client_config)).connect(
+        ServerName::try_from("proxy.test").unwrap(),
+        Tracked::below_tls(near, Side::Server, Arc::clone(&activity)),
+    );
+    let accept = TlsAcceptor::from(Arc::new(server_config)).accept(far);
+    let (near, server) = tokio::join!(connect, accept);
+    let (near, mut server) = (near.unwrap(), server.unwrap());
+    tokio::spawn(async move {
+        let client = Tracked::new(client_inner, Side::Client, Arc::clone(&activity));
+        // As if this byte had come together with the CONNECT.
+        let client = Prefixed::new(BytesMut::from(&b"-"[..]), client);
+        relay(
+            client,
+            Stream::Tls(Box::new(near)),
+            &activity,
+            Some(IDLE * 4),
+        )
+        .await
+    });
+    assert_eq!(server.read_u8().await.unwrap(), b'-');
+    // All of it is there before the proxy looks.
+    let socket = socket2::SockRef::from(&client);
+    socket.send(b"a").unwrap();
+    socket.send_out_of_band(b"!").unwrap();
+    socket.send(b"b").unwrap();
+    let start = Instant::now();
+    let mut got = [0; 2];
+    let read = server.read_exact(&mut got).await;
+    assert!(
+        read.is_ok(),
+        "{read:?}, got {got:?} after {:?}",
+        start.elapsed()
+    );
+    assert_eq!(&got, b"ab");
+    assert!(start.elapsed() < IDLE);
+}
+
+/// Splicing never gets past the mark.
+#[tokio::test]
+async fn bytes_behind_an_urgent_mark_do_not_wait_after_a_lot_of_data() {
+    let ((mut client, near), (mut server, far)) = (pair().await, pair().await);
+    let activity = Arc::new(Activity::new());
+    tokio::spawn(async move {
+        let client = Tracked::new(near, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(far, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, None).await
+    });
+    let data = pattern(3 << 20, 5);
+    let sent = data.clone();
+    tokio::spawn(async move {
+        client.write_all(&sent).await.unwrap();
+        // The proxy has not seen the end of the data yet.
+        let socket = socket2::SockRef::from(&client);
+        socket.send_out_of_band(b"!").unwrap();
+        socket.send(b"behind").unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut got = vec![0; data.len() + 6];
+    let read = tokio::time::timeout(IDLE * 20, server.read_exact(&mut got));
+    read.await.expect("all of it arrives").unwrap();
+    assert!(got[..data.len()] == data && &got[data.len()..] == b"behind");
+}
+
+/// The mark is behind the head of the CONNECT, so tokio has already seen the only event.
+#[tokio::test]
+async fn bytes_behind_an_early_urgent_mark_do_not_wait() {
+    let ((client, mut near), (mut server, far)) = (pair().await, pair().await);
+    let data = pattern(40_000, 5);
+    let socket = socket2::SockRef::from(&client);
+    socket.send(b"head").unwrap();
+    socket.send_out_of_band(b"!").unwrap();
+    assert_eq!(socket.send(&data).unwrap(), data.len());
+    // tokio sees the event, and this read ends its effect.
+    sleep(IDLE / 10).await;
+    let mut head = [0; 8192];
+    assert_eq!(near.read(&mut head).await.unwrap(), 4);
+    let activity = Arc::new(Activity::new());
+    tokio::spawn(async move {
+        let client = Tracked::new(near, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(far, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, None).await
+    });
+    let mut got = vec![0; data.len()];
+    let read = tokio::time::timeout(IDLE * 20, server.read_exact(&mut got));
+    read.await.expect("all of it arrives").unwrap();
+    assert!(got == data);
+}

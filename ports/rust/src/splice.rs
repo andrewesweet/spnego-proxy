@@ -11,6 +11,8 @@ use tokio::io::{DuplexStream, Interest};
 use tokio::net::{TcpStream, tcp};
 use tokio_rustls::client::TlsStream;
 
+use crate::receive::at_mark;
+
 /// A flow that brings less than this each time is cheaper to copy than to splice.
 pub const WORTH_SPLICING: usize = 16 * 1024;
 /// How much to ask for at once, and the size of a pipe, which is the most that Linux allows a user
@@ -212,7 +214,14 @@ impl Splice {
                 },
             };
             match from.try_io(Interest::READABLE, || {
-                splice(from, &pipe.entry, most.min(MOST as usize))
+                let result = splice(from, &pipe.entry, most.min(MOST as usize));
+                match result {
+                    // This error keeps tokio from waiting for an event, and the caller copies on.
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && at_mark(from) => {
+                        Err(io::Error::from_raw_os_error(libc::EINVAL))
+                    }
+                    result => result,
+                }
             }) {
                 Ok(0) => {
                     pipe.give_back();

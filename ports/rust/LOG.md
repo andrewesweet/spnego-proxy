@@ -1137,20 +1137,42 @@ test that failed before.
 | Fault | Rule | Now |
 | --- | --- | --- |
 | A read ends at an urgent mark. The table took the short read for the last byte, and what was behind the mark waited for the next message | TUNNEL-12 | The table also watches for the mark, and the tunnel starts |
-| A client's end and a reply came before T, but the thread was late. The tunnel started for the end, saw its limit and dropped the reply | TUNNEL-16 | A tunnel that starts counts the bytes that wait on both sockets |
+| A client's end and a reply came before T, but the thread was late. The tunnel started for the end, saw its limit and dropped the reply | TUNNEL-16 | A tunnel that starts reads both sockets before it looks at its clock |
 | Between two batches the table passed a byte on although D was over | TUNNEL-17 | It looks for the cut before each batch |
 | The clock of a blocked write began when the task ran, and not when the table met it | TUNNEL-16 | It begins at once |
 | A reset that the table had read became `shutdown` in the record if D came before the task ran | TUNNEL-20 | The reason is set with the error |
 
-The count of waiting bytes asks the system for a number (`FIONREAD`). A look at the bytes themselves would take
-the error of a reset from the socket, and the tunnel would then end as if nothing had happened.
+One thing was there before this round, and is unchanged. If the thread is late, the proxy cannot know when a waiting
+byte came. It then counts, also if it came just after T.
 
-Two things were there before this round, and are unchanged:
+### An older fault: urgent marks in a running tunnel
 
-- tokio also takes a short read for the last byte. In a running tunnel, bytes behind an urgent mark wait
-  for the next event on that socket, or until the tunnel comes to rest after 500 ms. A tunnel through a TLS
-  upstream never rests, so there they can wait until T.
-- If the thread is late, the proxy cannot know when a waiting byte came. It then counts, also if it came just after T.
+**Cause.** A read ends at a TCP urgent mark, although more bytes have arrived behind it. tokio takes a short read for the
+last byte: `poll_read` of its sockets clears the readiness and waits for the next event of an edge-triggered epoll.
+Nothing comes, so the bytes stayed in the socket, against TUNNEL-12. A plain tunnel found them when it came to rest
+after 500 ms. A tunnel through a TLS upstream never rests, and lost them at T. The case `rule-tunnel-12-urgent` of
+the lab failed in all six tunnels.
+
+**Repair.** The reads of a tunnel are now the proxy's own (`src/receive.rs`), below TLS too. Linux tells with each read how
+much is left (`TCP_INQ`), and tokio is only asked to wait if that is nothing. Four things follow from it:
+
+- The first read of a tunnel does not wait for an event, because an earlier read may have ended at a mark. So a
+  tunnel that starts from the table sees at once what is there, and its old wait of up to 10 ms for tokio is gone.
+- While a signal is pending, Linux answers a read at a mark as if the socket were empty. So a read that expected bytes
+  and got none is made once more.
+- `splice` never gets past a mark. When it finds nothing, the proxy asks whether it stands at one (`SIOCATMARK`), and
+  then copies.
+- Heads and bodies outside a tunnel are read as before.
+
+**Cost.** No further system call for a message, and about 100 ns for each read. In S2 a tunnel makes four short calls more: a
+`setsockopt` and an early `recv` for each socket. In S3 and S4 one short `ioctl` follows each splice that finds nothing.
+
+**What the counts caught.** The first version could read without an event and then had to splice, which waits for one. So
+it went back to copying after each short burst, and S4 copied 78 instead of 7 MiB in a run. Now a read without an
+event is too small to begin a splice, and it waits when the task has used up its turn.
+
+**Other ways.** tokio fixes the events of a socket when it registers it, and an urgent mark is not among them. A
+registration of our own with `EPOLLPRI` would need a second epoll or a second descriptor for each running tunnel.
 
 ### Ideas without code
 
