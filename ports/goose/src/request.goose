@@ -26,17 +26,17 @@ fn field(name: const u8[:], value: const u8[:]) {
 }
 
 // Writes all values of a list field in one line, with the proxy's own after them.
-fn listed(name: const u8[:], own: const u8[:]) {
+fn listed(kind: http::Name, name: const u8[:], own: const u8[:]) {
     out.append(name);
     out.append(": ");
     for f in http::fields {
-        if f.dropped || f.value.to == f.value.from || !http::same(http::of(text, f.name), name) { continue; }
+        if f.dropped || f.value.to == f.value.from || f.kind != kind { continue; }
         out.append(http::of(text, f.value));
         out.append(", ");
     }
     out.append(own);
     out.append("\r\n");
-    http::drop_named(text, name);
+    http::drop_named(kind);
 }
 
 fn rest() {
@@ -48,13 +48,13 @@ fn rest() {
 fn via(minor: u8) {
     var own: u8[..48] = [];
     format(own, "1.", minor, " ", pseudonym);
-    listed("Via", own);
+    listed(http::Name.Via, "Via", own);
 }
 
 // The Via field that already names this proxy, -1 for none.
 fn loop_at() -> i64 {
     return find_index(http::fields) {
-        http::same(http::of(text, it.name), "via") && find(http::of(text, it.value), pseudonym) >= 0
+        it.kind == http::Name.Via && find(http::of(text, it.value), pseudonym) >= 0
     };
 }
 
@@ -135,7 +135,7 @@ fn read() -> Next, answer::Cause {
     }
     var hops: u8[>..] = [];
     let limited = r.method == http::Method.Options || r.method == http::Method.Trace;
-    let at = if limited { http::first_named(text, "max-forwards") } else { -1 };
+    let at = if limited { http::first_named(http::Name.MaxForwards) } else { -1 };
     if at >= 0 {
         let value = http::of(text, http::fields[at].value);
         let signed = value.len > 0 && (value[0] == '-' || value[0] == '+');
@@ -221,10 +221,10 @@ fn write(r: const http::Request&, hops: const u8[:]) {
     out.append(" HTTP/1.1\r\n");
     field("Host", authority);
     http::drop_hop(text);
-    http::drop_named(text, "host");
-    http::drop_named(text, "proxy-authorization");
+    http::drop_named(http::Name.Host);
+    http::drop_named(http::Name.ProxyAuthorization);
     if hops.len > 0 {
-        http::drop_named(text, "max-forwards");
+        http::drop_named(http::Name.MaxForwards);
         field("Max-Forwards", hops);
     }
     via(r.minor);
@@ -238,9 +238,9 @@ fn forwarding(r: const http::Request&, authority: const u8[:]) {
     if config::v.x_forwarded {
         var client: u8[..64] = [];
         sys::host_text(conn::cur.from, client);
-        listed("X-Forwarded-For", client);
-        http::drop_named(text, "x-forwarded-proto");
-        http::drop_named(text, "x-forwarded-host");
+        listed(http::Name.ForwardedFor, "X-Forwarded-For", client);
+        http::drop_named(http::Name.ForwardedProto);
+        http::drop_named(http::Name.ForwardedHost);
         field("X-Forwarded-Proto", "http");
         field("X-Forwarded-Host", authority);
     }
@@ -249,6 +249,6 @@ fn forwarding(r: const http::Request&, authority: const u8[:]) {
         format(own, "for=_");
         format_uint(own, random_seed() & 0xffffffff, 16, 8, '0');
         format(own, ";proto=http");
-        listed("Forwarded", own);
+        listed(http::Name.Forwarded, "Forwarded", own);
     }
 }

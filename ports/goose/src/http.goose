@@ -5,6 +5,19 @@ namespace http;
 
 const HEAD_LIMIT = 1048576 + 8192;
 
+extern "libc.so.6" {
+    fn memchr(p: const u8&, c: i32, n: u64) -> u64;
+    // memmove returns its first argument: with n = 0, the address of a Goose value.
+    fn move_none(p: const u8&, from: u64, n: u64) -> u64 = "memmove";
+}
+
+// The first line feed, -1 without one.
+fn line_feed(s: const u8[:]) -> i64 {
+    if s.len == 0 { return -1; }
+    let p = memchr(s[0], '\n', s.len as u64);
+    return if p == 0 { -1 } else { (p - move_none(s[0], 0, 0)) as i64 };
+}
+
 // ---- the end of a head
 
 // Carries what is known about the line that is still open.
@@ -23,7 +36,7 @@ enum Seen { Part, Whole, BareLf, TooLong }
 fn scan(s: Scan&, bytes: const u8[:], strict: bool) -> Seen, i64 {
     var at = 0;
     while at < bytes.len {
-        let k = position(bytes[at..], '\n');
+        let k = line_feed(bytes[at..]);
         let more = if k < 0 { bytes.len - at } else { k };
         let before = if more > 0 { bytes[at + more - 1] } else { s.last };
         if more > 0 { s.last = before; }
@@ -54,7 +67,40 @@ fn scan(s: Scan&, bytes: const u8[:], strict: bool) -> Seen, i64 {
 // ---- the parts of a head
 
 struct Range { from: i64, to: i64 }
-struct Field { line: i64, name: Range, value: Range, dropped: bool }
+struct Field { line: i64, name: Range, value: Range, kind: Name, dropped: bool }
+
+// The field names that mean something to the proxy.
+enum Name {
+    Other, Connection, KeepAlive, ProxyConnection, Te, Trailer, Upgrade, TransferEncoding, ContentLength, Host, Expect, Date,
+    Via, MaxForwards, ProxyAuthorization, ProxyAuthenticate, ProxyAuthenticationInfo, ProxyStatus, Forwarded, ForwardedFor,
+    ForwardedProto, ForwardedHost,
+}
+
+fn known(name: const u8[:], text: const u8[:], kind: Name) -> Name { if same(name, text) { kind } else { Name.Other } }
+
+// The length and one letter leave at most one name to compare with.
+fn name_of(s: const u8[:]) -> Name {
+    match s.len {
+        2 => known(s, "te", Name.Te),
+        3 => known(s, "via", Name.Via),
+        4 => if lower(s[0]) == 'h' { known(s, "host", Name.Host) } else { known(s, "date", Name.Date) },
+        6 => known(s, "expect", Name.Expect),
+        7 => if lower(s[0]) == 't' { known(s, "trailer", Name.Trailer) } else { known(s, "upgrade", Name.Upgrade) },
+        9 => known(s, "forwarded", Name.Forwarded),
+        10 => if lower(s[0]) == 'c' { known(s, "connection", Name.Connection) } else { known(s, "keep-alive", Name.KeepAlive) },
+        12 => if lower(s[0]) == 'm' { known(s, "max-forwards", Name.MaxForwards) } else { known(s, "proxy-status", Name.ProxyStatus) },
+        14 => known(s, "content-length", Name.ContentLength),
+        15 => known(s, "x-forwarded-for", Name.ForwardedFor),
+        16 => if lower(s[0]) == 'x' { known(s, "x-forwarded-host", Name.ForwardedHost) }
+            else { known(s, "proxy-connection", Name.ProxyConnection) },
+        17 => if lower(s[0]) == 'x' { known(s, "x-forwarded-proto", Name.ForwardedProto) }
+            else { known(s, "transfer-encoding", Name.TransferEncoding) },
+        18 => known(s, "proxy-authenticate", Name.ProxyAuthenticate),
+        19 => known(s, "proxy-authorization", Name.ProxyAuthorization),
+        25 => known(s, "proxy-authentication-info", Name.ProxyAuthenticationInfo),
+        _ => Name.Other,
+    }
+}
 
 fn of(text: const u8[:], r: Range) -> const u8[:] { text[r.from..r.to] }
 
@@ -71,7 +117,20 @@ fn tchars() -> bool[256] {
 
 fn is_token(s: const u8[:]) -> bool { s.len > 0 && all(s) { TCHAR[it] } }
 // HTAB, visible ASCII, space and octets above 0x7F.
-fn is_text(s: const u8[:]) -> bool { all(s) { it == 9 || (it >= 32 && it != 127) } }
+let VISIBLE = visible_octets();
+fn visible_octets() -> bool[256] {
+    var set: bool[256] = [false; 256];
+    for i in 256 { set[i] = i > 32 && i != 127; }
+    return set;
+}
+let TEXT = text_octets();
+fn text_octets() -> bool[256] {
+    var set: bool[256] = [false; 256];
+    for i in 256 { set[i] = i == 9 || (i >= 32 && i != 127); }
+    return set;
+}
+
+fn is_text(s: const u8[:]) -> bool { all(s) { TEXT[it] } }
 
 fn is_digits(s: const u8[:]) -> bool { s.len > 0 && all(s) { ascii::is_digit(it) } }
 
@@ -99,7 +158,7 @@ fn trimmed(text: const u8[:], r: Range) -> Range {
 
 // The line that begins at from, without its end, and the start of the next one.
 fn line_at(text: const u8[:], from: i64) -> Range, i64 {
-    let k = position(text[from..], '\n');
+    let k = line_feed(text[from..]);
     let end = if k < 0 { text.len } else { from + k };
     let next = if k < 0 { text.len } else { end + 1 };
     if end > from && text[end - 1] == '\r' { return Range { from, end - 1 }, next; }
@@ -108,31 +167,64 @@ fn line_at(text: const u8[:], from: i64) -> Range, i64 {
 
 enum Fault { None, Syntax, Octet, Length }
 
+fn is_blank(c: u8) -> bool { c == ' ' || c == 9 }
+
+// Reads an ordinary field line in one pass. Gives the start of the next line, and -1
+// for a line that needs a closer look.
+fn quick_field(text: const u8[:], from: i64, f: Field&) -> i64 {
+    var i = from;
+    while i < text.len && TCHAR[text[i]] { i += 1; }
+    if i == from || i >= text.len || text[i] != ':' { return -1; }
+    let colon = i;
+    i += 1;
+    while i < text.len && is_blank(text[i]) { i += 1; }
+    let start = i;
+    while i < text.len && TEXT[text[i]] { i += 1; }
+    if i + 1 >= text.len || text[i] != '\r' || text[i + 1] != '\n' { return -1; }
+    var end = i;
+    while end > start && is_blank(text[end - 1]) { end -= 1; }
+    f = Field {
+        line: from, name: Range { from, colon }, value: Range { start, end }, kind: name_of(text[from..colon]), dropped: false,
+    };
+    return i + 2;
+}
+
+fn field_at(text: const u8[:], from: i64, request: bool, f: Field&) -> Fault, i64 {
+    let line, next = line_at(text, from);
+    if line.from == line.to || is_blank(text[line.from]) { return Fault.Syntax, next; }
+    let colon = position(of(text, line), ':');
+    if colon < 0 { return Fault.Syntax, next; }
+    var name = Range { line.from, line.from + colon };
+    if !request { name = trimmed(text, name); }
+    if !is_token(of(text, name)) { return if request { Fault.Syntax } else { Fault.Octet }, next; }
+    let value = trimmed(text, Range { line.from + colon + 1, line.to });
+    if !is_text(of(text, value)) { return Fault.Octet, next; }
+    f = Field { line: line.from, name: name, value: value, kind: name_of(of(text, name)), dropped: false };
+    return Fault.None, next;
+}
+
 // Reads the field lines from the offset to the empty line into fields. A response
 // may have white space before the colon (RFC 9112 5.1). Folded lines are refused.
 fn read_fields(text: const u8[:], start: i64, request: bool) -> Fault {
     fields.clear();
     var from = start;
+    var f = Field { .. };
     while from < text.len {
-        let line, next = line_at(text, from);
+        let quick = quick_field(text, from, f);
+        if quick >= 0 { fields.push(f); from = quick; continue; }
+        let line, after = line_at(text, from);
         if line.from == line.to { return Fault.None; }
-        if text[line.from] == ' ' || text[line.from] == 9 { return Fault.Syntax; }
-        let colon = position(of(text, line), ':');
-        if colon < 0 { return Fault.Syntax; }
-        var name = Range { line.from, line.from + colon };
-        if !request { name = trimmed(text, name); }
-        if !is_token(of(text, name)) { return if request { Fault.Syntax } else { Fault.Octet }; }
-        let value = trimmed(text, Range { line.from + colon + 1, line.to });
-        if !is_text(of(text, value)) { return Fault.Octet; }
-        fields.push(Field { line: line.from, name: name, value: value, dropped: false });
+        let fault, next = field_at(text, from, request, f);
+        if fault != Fault.None { return fault; }
+        fields.push(f);
         from = next;
     }
     return Fault.Syntax;
 }
 
-fn count_named(text: const u8[:], name: const u8[:]) -> i64 { count(fields) { same(of(text, it.name), name) } }
+fn count_named(name: Name) -> i64 { count(fields) { it.kind == name } }
 
-fn first_named(text: const u8[:], name: const u8[:]) -> i64 { find_index(fields) { !it.dropped && same(of(text, it.name), name) } }
+fn first_named(name: Name) -> i64 { find_index(fields) { it.kind == name && !it.dropped } }
 
 // The next element of a comma-separated list, trimmed, and where the search goes on.
 fn element(text: const u8[:], r: Range) -> Range, i64 {
@@ -142,9 +234,9 @@ fn element(text: const u8[:], r: Range) -> Range, i64 {
 }
 
 // True if a list field of that name has the option, whatever its case.
-fn lists(text: const u8[:], name: const u8[:], option: const u8[:]) -> bool {
+fn lists(text: const u8[:], name: Name, option: const u8[:]) -> bool {
     for f in fields {
-        if !same(of(text, f.name), name) { continue; }
+        if f.kind != name { continue; }
         var at = f.value.from;
         while at < f.value.to {
             let e, next = element(text, Range { at, f.value.to });
@@ -155,23 +247,21 @@ fn lists(text: const u8[:], name: const u8[:], option: const u8[:]) -> bool {
     return false;
 }
 
-let HOP = ["connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade", "transfer-encoding",
-           "content-length"];
-
-fn is_hop(name: const u8[:]) -> bool { any(HOP) { same(it, name) } }
-
-fn drop_named(text: const u8[:], name: const u8[:]) {
-    for i in fields.len {
-        if same(of(text, fields[i].name), name) { fields[i].dropped = true; }
+fn is_hop(name: Name) -> bool {
+    match name {
+        Connection, KeepAlive, ProxyConnection, Te, Trailer, Upgrade, TransferEncoding, ContentLength => true,
+        _ => false,
     }
 }
+
+fn drop_named(name: Name) { for i in fields.len { if fields[i].kind == name { fields[i].dropped = true; } } }
 
 // Marks what belongs to this hop alone: the fixed names, the framing, which is
 // written anew, and every field that Connection names.
 fn drop_hop(text: const u8[:]) {
     options.clear();
     for f in fields {
-        if !same(of(text, f.name), "connection") { continue; }
+        if f.kind != Name.Connection { continue; }
         var at = f.value.from;
         while at < f.value.to {
             let e, next = element(text, Range { at, f.value.to });
@@ -181,9 +271,8 @@ fn drop_hop(text: const u8[:]) {
     }
     sort(options);
     for i in fields.len {
-        let name = of(text, fields[i].name);
-        let named = if options.len == 0 { false } else { listed(name_hash(name)) };
-        if named || is_hop(name) { fields[i].dropped = true; }
+        let named = if options.len == 0 { false } else { listed(name_hash(of(text, fields[i].name))) };
+        if named || is_hop(fields[i].kind) { fields[i].dropped = true; }
     }
 }
 
@@ -198,7 +287,7 @@ enum Framing { None, Length, Chunked, Close }
 fn content_length(text: const u8[:]) -> i64 {
     var known = -1;
     for f in fields {
-        if !same(of(text, f.name), "content-length") { continue; }
+        if f.kind != Name.ContentLength { continue; }
         if f.value.from == f.value.to { return -2; }
         var at = f.value.from;
         loop {
@@ -227,7 +316,7 @@ fn transfer_coding(text: const u8[:]) -> Coding {
     var present = false;
     var last = false;
     for f in fields {
-        if !same(of(text, f.name), "transfer-encoding") { continue; }
+        if f.kind != Name.TransferEncoding { continue; }
         present = true;
         var at = f.value.from;
         while at < f.value.to {
@@ -321,7 +410,10 @@ fn read_request(text: const u8[:], r: Request&) -> Fault {
     let line, rest = line_at(text, 0);
     let whole = of(text, line);
     let a = position(whole, ' ');
-    let b = if a < 0 { -1 } else { position(whole[a + 1..], ' ') };
+    // Whatever ends the target besides a space is not allowed in it.
+    var end = a + 1;
+    while end < whole.len && VISIBLE[whole[end]] { end += 1; }
+    let b = if a < 0 || end == whole.len || whole[end] != ' ' { -1 } else { end - a - 1 };
     if a <= 0 || b <= 0 { return Fault.Syntax; }
     r.name = Range { 0, a };
     r.target = Range { a + 1, a + 1 + b };
@@ -329,8 +421,6 @@ fn read_request(text: const u8[:], r: Request&) -> Fault {
     let name = of(text, r.name);
     let target = of(text, r.target);
     if minor < 0 || !is_token(name) { return Fault.Syntax; }
-    let printed = all(target) { it > 32 && it != 127 };
-    if !printed || target.len == 0 { return Fault.Syntax; }
     r.minor = minor as! u8;
     r.method = if name == "CONNECT" { Method.Connect } else if name == "HEAD" { Method.Head }
         else if name == "OPTIONS" { Method.Options } else if name == "TRACE" { Method.Trace }
@@ -338,11 +428,11 @@ fn read_request(text: const u8[:], r: Request&) -> Fault {
 
     let fault = read_fields(text, rest, true);
     if fault != Fault.None { return fault; }
-    let hosts = count_named(text, "host");
+    let hosts = count_named(Name.Host);
     if hosts > 1 || (hosts == 0 && minor > 0) { return Fault.Syntax; }
     var host = Range { 0, 0 };
     if hosts == 1 {
-        host = fields[first_named(text, "host")].value;
+        host = fields[first_named(Name.Host)].value;
         if host.to > host.from && !is_authority(of(text, host)) { return Fault.Syntax; }
     }
     if !read_target(text, r, host) { return Fault.Syntax; }
@@ -350,15 +440,15 @@ fn read_request(text: const u8[:], r: Request&) -> Fault {
     let coding = transfer_coding(text);
     let length = content_length(text);
     if length == -2 || (coding != Coding.None && (length >= 0 || minor == 0)) { return Fault.Syntax; }
-    if r.method == Method.Connect && (coding != Coding.None || length > 0 || count_named(text, "content-length") > 1) {
+    if r.method == Method.Connect && (coding != Coding.None || length > 0 || count_named(Name.ContentLength) > 1) {
         return Fault.Syntax;
     }
     if coding == Coding.ChunkedLast { r.unknown_coding = true; }
     if coding != Coding.None && coding != Coding.Chunked { return Fault.Syntax; }
     r.body = if coding == Coding.Chunked { Framing.Chunked } else if length > 0 { Framing.Length } else { Framing.None };
     r.length = length;
-    r.close = minor == 0 || lists(text, "connection", "close");
-    r.expects = lists(text, "expect", "100-continue");
+    r.close = minor == 0 || lists(text, Name.Connection, "close");
+    r.expects = lists(text, Name.Expect, "100-continue");
     return Fault.None;
 }
 
@@ -421,7 +511,7 @@ fn read_response(text: const u8[:], head_only: bool, connected: bool, r: Respons
     if fault != Fault.None { return fault; }
     let coding = transfer_coding(text);
     if minor == 0 && coding != Coding.None { return Fault.Syntax; }
-    r.close = minor == 0 || lists(text, "connection", "close");
+    r.close = minor == 0 || lists(text, Name.Connection, "close");
     if connected && status / 100 == 2 { return Fault.None; }
     let length = content_length(text);
     if length == -2 { return Fault.Length; }

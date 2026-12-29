@@ -167,12 +167,58 @@ fn agree(text: const u8[:]) -> bool {
     return true;
 }
 
+// The reader in one pass gives up a line, or agrees with the careful one.
+fn quick_agrees(text: const u8[:]) -> i64 {
+    var n = 0;
+    var from = 0;
+    while from < text.len {
+        let line, next = http::line_at(text, from);
+        for request in [true, false] {
+            var a = http::Field { .. };
+            var b = http::Field { .. };
+            let end = http::quick_field(text, from, a);
+            if end < 0 { continue; }
+            let fault, after = http::field_at(text, from, request, b);
+            let same = fault == http::Fault.None && end == after && a.line == b.line && a.name.from == b.name.from
+                && a.name.to == b.name.to && a.value.from == b.value.from && a.value.to == b.value.to && a.kind == b.kind;
+            if !same { show(text[line.from..next]); abort("the quick reader differs"); }
+            n += 1;
+        }
+        from = next;
+    }
+    return n;
+}
+
+let KNOWN: u8[..64][>..] = ["Connection", "Keep-Alive", "Proxy-Connection", "TE", "Trailer", "Upgrade", "Transfer-Encoding",
+                            "Content-Length", "Host", "Expect", "Date", "Via", "Max-Forwards", "Proxy-Authorization",
+                            "Proxy-Authenticate", "Proxy-Authentication-Info", "Proxy-Status", "Forwarded", "X-Forwarded-For",
+                            "X-Forwarded-Proto", "X-Forwarded-Host"];
+
+// Each name has a kind of its own, in any case of its letters, and no other name has one.
+fn test_names() {
+    var seen: http::Name[>..] = [];
+    for name in KNOWN {
+        let kind = http::name_of(name);
+        assert(kind != http::Name.Other && !any(seen) { it == kind });
+        seen.push(kind);
+        assert(http::name_of(small(name)) == kind);
+        for i in name.len {
+            var other: u8[>..] = str(name);
+            other[i] = if other[i] == 'x' { 'y' } else { 'x' };
+            if small(other) != small(name) && http::name_of(other) != http::Name.Other { abort(str("a kind for ", other)); }
+            assert(http::name_of(name[..i]) == http::Name.Other || i == 0);
+        }
+    }
+}
+
 fn test_heads() {
     var text: u8[>..] = [];
     var whole = 0;
     var good = 0;
+    var quick = 0;
     for k in ROUNDS {
         make_head(text);
+        quick += quick_agrees(text);
         let seen, lead = whole_and_cut(text, true);
         whole_and_cut(text, false);
         if seen != http::Seen.Whole { continue; }
@@ -180,8 +226,8 @@ fn test_heads() {
         if agree(text[lead..]) { good += 1; }
     }
     // The generator has to reach both sides.
-    assert(good > ROUNDS / 50 && whole - good > ROUNDS / 50);
-    print("heads: ", ROUNDS, ", whole ", whole, ", accepted ", good);
+    assert(good > ROUNDS / 50 && whole - good > ROUNDS / 50 && quick > ROUNDS);
+    print("heads: ", ROUNDS, ", whole ", whole, ", accepted ", good, ", lines read in one pass ", quick);
 }
 
 // ---- the chunked coding
@@ -274,6 +320,7 @@ fn test_round_trip() {
 }
 
 fn main() {
+    test_names();
     test_heads();
     test_chunks();
     test_round_trip();

@@ -51,6 +51,9 @@ static_assert(!match(&SSL_read, 4, 4, 0, 4) && !match(&ERR_get_error, 4) && !mat
 static_assert(!match(&getsockopt, 4, 4, 4, 4, 0, -8) && match(&getsockopt, 4, 4, 4, 4, 0, -4));
 """
 
+# string.h of C++ has two of some functions, for const and not. The library has one.
+OVERLOADED = {"memchr": "static_cast<const void *(*)(const void *, int, size_t) noexcept>(&memchr)"}
+
 
 def size(kind):
     kind = kind.replace("const ", "").strip()
@@ -73,8 +76,7 @@ def main():
             for name, args, result, symbol in re.findall(r'\bfn (\w+)\((.*?)\)(?: -> (\w+))?(?: = "(\w+)")?;', line) if inside else ():
                 sizes = [size(a.split(":", 1)[1]) for a in args.split(",") if a.strip()]
                 c = symbol or name
-                # string.h of C++ has two of some functions, for const and not. The library has one.
-                print(f'static_assert(match(&{c}, {", ".join(map(str, [size(result) if result else 100, *sizes]))}), "{path}: {name}");')
+                print(f'static_assert(match({OVERLOADED.get(c, "&" + c)}, {", ".join(map(str, [size(result) if result else 100, *sizes]))}), "{path}: {name}");')
                 n += 1
             if inside and line.rstrip().endswith("}"):
                 inside = False
