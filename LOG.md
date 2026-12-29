@@ -1074,12 +1074,15 @@ A client that reads 32 KiB a second made the proxy hold 2 MiB: 1 MiB in the send
 and up to 1 MiB in the receive buffer from the server. Blood bounds the first with `TCP_NOTSENT_LOWAT`.
 Go does it now too, with a rule of its own:
 
-- After the first 256 KiB of an answer Go asks the socket once how much is unsent. Up to 64 KiB, the
-  client keeps up and has no bound. Shorter answers pay nothing.
-- Otherwise the socket takes new bytes only while less than 64 KiB is unsent.
+- After the first part of an answer, 256 to about 768 KiB, Go asks the socket once how much is unsent.
+  Up to 64 KiB, the client keeps up and has no bound. Answers below 256 KiB pay nothing.
+- Otherwise the socket takes new bytes only while less than 64 KiB is unsent. What it holds already
+  stays there until the client reads it.
 - A client that then takes 256 KiB within 0.1 s has no bound any more. A part of 512 KiB that takes
   more than 0.4 s brings the bound back.
-- After the answer the bound goes.
+- After the answer the socket gets the limit back that it had before.
+- An answer to a request with a body has no bound. The client may still send that body and read nothing
+  until it is done, and then only a deep socket keeps both sides going.
 
 The first form set the bound on every large answer and took it away from quick clients. For the
 downloads of S3, which are 1 MiB long, that made 10.3 calls of `splice` for each one in place of 4.9,
@@ -1137,8 +1140,9 @@ for S1max and 1.002 for S2 CPU, so none had to go.
 | A filled pipe goes back only empty, `7d07455` | Safer. Only the splicer |
 | A server connection with its own reader, `0b8dfbb` | Simpler. By hand, without the parts of the event loop |
 
-The bound for slow clients (`d36fef1`) would also apply there, with a conflict in the splicer. It is a
-change in behaviour, so it needs a decision of its own.
+The bound for slow clients (`d36fef1` and its fix) could follow. It conflicts in the splicer and needs
+`socketOption` and `tcpPair`, which `master` lacks. It is a change in behaviour, so it needs a decision
+of its own.
 
 Not for `master`: state behind its lock (`a645615`), because only the upload would use the type there,
 and all that concerns the event loop.
