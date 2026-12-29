@@ -1,11 +1,5 @@
 # expected: STD-D4 FEAT-ERRORS-13 STD-D5 STD-K4 FEAT-NOPROXY-4
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -60,7 +60,6 @@ func (s *ClientSession) validateRequest(req *http.Request) (proceed bool, pe *pr
- 		// D4 (RFC 9110 §9.3.6): restrict CONNECT to allowed ports.
- 		if !connectPortAllowed(port, s.cfg.ConnectPorts) {
- 			slog.Warn("CONNECT port not allowed", "host", req.Host, "port", port, "client_addr", s.clientAddr)
+@@ -51,1 +50,0 @@
 -			return false, errForbiddenPort
- 		}
- 	}
- 

@@ -1,10 +1,12 @@
 --- a/internal/proxy/forward.go
 +++ b/internal/proxy/forward.go
-@@ -71,0 +72,2 @@
+@@ -61,1 +61,2 @@
+-	sanitizeHopByHop(req)
 +	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
-+
-@@ -412 +413,0 @@
++	sanitizeHopByHop(req)
+@@ -357,1 +357,0 @@
 -	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
-@@ -492,2 +492,0 @@
--	injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)
--
+--- a/internal/proxy/setup.go
++++ b/internal/proxy/setup.go
+@@ -33,1 +32,0 @@
+-		injectForwardingHeaders(req, s.clientAddr, s.cfg.Forwarding)

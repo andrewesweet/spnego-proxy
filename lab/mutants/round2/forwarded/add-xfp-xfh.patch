@@ -1,7 +1,8 @@
 --- a/internal/proxy/headers.go
 +++ b/internal/proxy/headers.go
-@@ -65,2 +65,2 @@
+@@ -50,1 +50,1 @@
 -		req.Header.Set(headerXForwardedProto, schemeHTTP)
--		req.Header.Set(headerXForwardedHost, req.Host)
 +		req.Header.Add(headerXForwardedProto, schemeHTTP)
+@@ -51,1 +51,1 @@
+-		req.Header.Set(headerXForwardedHost, req.Host)
 +		req.Header.Add(headerXForwardedHost, req.Host)

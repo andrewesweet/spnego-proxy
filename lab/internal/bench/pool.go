@@ -28,6 +28,7 @@ type sessionPlan struct {
 	Blocks      int               `json:"blocks"`
 	Scenarios   []string          `json:"scenarios"`
 	Contestants []string          `json:"contestants"`
+	Pairs       [][2]string       `json:"pairs,omitempty"`
 }
 
 func writePlan(opts Options) error {
@@ -35,7 +36,7 @@ func writePlan(opts Options) error {
 	if err != nil {
 		return err
 	}
-	plan := sessionPlan{Blocks: opts.Blocks, Scenarios: opts.Scenarios, Contestants: contestantNames(opts.Contestants),
+	plan := sessionPlan{Blocks: opts.Blocks, Scenarios: opts.Scenarios, Contestants: contestantNames(opts.Contestants), Pairs: opts.Pairs,
 		RTT: opts.RTT, Quick: opts.Quick, Seed: opts.OrderSeed, Workload: fmt.Sprintf("%x", sha256.Sum256(shape)), Binaries: map[string]string{}, Helpers: map[string]string{}}
 	for _, c := range opts.Contestants {
 		hash := fileHash(c.Bin)
@@ -158,6 +159,7 @@ func readPool(dirs []string, config ReportOptions) (*pool, error) {
 		p.sessions = append(p.sessions, note)
 		if i == 0 {
 			p.revision, p.versions, opts.Budget = session[0].GitRevision, session[0].ToolVersions, session[0].Budget
+			opts.Pairs = plan.Pairs
 		}
 		for _, name := range plan.Contestants {
 			if !slices.Contains(names, name) {
@@ -294,6 +296,11 @@ func (p *pool) blockIDs(scenario string) []string {
 }
 
 func (p *pool) compare() (*stats.Comparison, error) {
+	for _, plan := range p.plans {
+		if !slices.Equal(plan.Pairs, p.opts.Pairs) {
+			return nil, fmt.Errorf("sessions name different pairs: %v and %v", p.opts.Pairs, plan.Pairs)
+		}
+	}
 	input := comparisonInput{}
 	if err := input.add("", p, claimMetrics); err != nil {
 		return nil, err

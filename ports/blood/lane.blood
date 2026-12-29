@@ -9,7 +9,11 @@ const READ_SIZE: u64 = 65536
 const HEAD_READ: u64 = WORTH_A_PIPE
 const NEVER: u64 = 18_446_744_073_709_551_615
 const SLOT_BITS: u64 = 24
-const RETRY_FIRST: u64 = 5_000_000
+const RETRY_FIRST: u64 = 5 * MILLISECOND
+/// Clients above -max-conns that wait for a place.
+const QUEUE_PLACES: u64 = 64
+const CUT_RECHECK: u64 = 10 * MILLISECOND
+const KERNEL_CLOCK_SLACK: u64 = 50 * MILLISECOND
 
 @repr(C) @derive(Copy)
 struct IntOption { value: i32 }
@@ -512,7 +516,7 @@ fn Pipes.fill(mut p: Pipes, mut from: Wire, mut to: Wire, ends: Pipe, most: u64,
     n.to_u64()
 }
 
-const LOOK: u64 = 10_000_000
+const LOOK: u64 = 10 * MILLISECOND
 const WORTH_A_MOVE: u64 = 262_144
 
 @derive(Copy)
@@ -550,6 +554,11 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     }
 }
 
+/// A new exchange waits for one round over all ready sockets at each step, and the listener is one
+/// of them. A loop with little to do still takes one client at a time, so that the other loops get
+/// their part of a burst.
+const READY_FOR_ONE_MORE: u64 = 64
+
 pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
@@ -581,7 +590,9 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     let now = std.sys.Clock.now()
     for ev in ready {
         match ev.token.raw {
-            LISTENER => l.accept(hub, now),
+            LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
+                if !l.accept(hub, now) { break }
+            },
             WAKE => l.wake(hub, now),
             _ => l.on_event(hub, ev, now),
         }
@@ -743,7 +754,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
         }
     }
     let free = hub.config.max_conns == 0 || hub.active.load(.SeqCst) < hub.config.max_conns
-    if !l.stopping && l.accept_at == NEVER && (free || hub.extra.load(.SeqCst) < 64) { l.watch_listener(hub, true) }
+    if !l.stopping && l.accept_at == NEVER && (free || hub.extra.load(.SeqCst) < QUEUE_PLACES) { l.watch_listener(hub, true) }
     while hub.boxes[l.id].letters.try_recv() is .Ok(mail) {
         match move mail {
             .Token { slot, serial, result, generation, joined, retry_at } => {
@@ -780,20 +791,22 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
     l.slots[slot].live && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
 }
 
-fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
+/// Whether another client may wait.
+fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return }
+    if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return false }
     let max = hub.config.max_conns
     let above = max > 0 && hub.active.load(.SeqCst) >= max
-    if above && hub.extra.load(.SeqCst) >= 64 {
+    if above && hub.extra.load(.SeqCst) >= QUEUE_PLACES {
         l.watch_listener(hub, false)
-        if hub.extra.load(.SeqCst) < 64 || hub.active.load(.SeqCst) < max { l.watch_listener(hub, true) }
-        return
+        if hub.extra.load(.SeqCst) < QUEUE_PLACES || hub.active.load(.SeqCst) < max { l.watch_listener(hub, true) }
+        return false
     }
     let took = hub.take_place()
-    if !took && !reserve(hub.extra, 64) { return }
+    if !took && !reserve(hub.extra, QUEUE_PLACES) { return false }
     let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
-    if !(outcome is .Client { .. }) {
+    let more = outcome is .Client { .. }
+    if !more {
         if took { l.give_back(hub) } else { hub.free_extra() }
     }
     match outcome {
@@ -805,6 +818,7 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
             l.pause_accepting(hub, now + delay)
         },
     }
+    more
 }
 
 fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {
@@ -833,7 +847,7 @@ fn reserve(counter: Atomic<u64>, limit: u64) -> bool {
 fn Hub.take_place(h: Hub) -> bool { reserve(h.active, h.config.max_conns) }
 
 fn Hub.free_extra(h: Hub) {
-    if h.extra.fetch_sub(1, .SeqCst) == 64 {
+    if h.extra.fetch_sub(1, .SeqCst) == QUEUE_PLACES {
         for b in h.boxes {
             b.waker.wake()
         }
@@ -1108,7 +1122,7 @@ fn Lane.finish_cut(mut l: Lane, i: u64, now: u64) -> bool needs { Sockets, OpenS
     let discard = l.slots[i].session.ending is .IdleTimeout | .WriteTimeout
     let client = l.pipes.finish_side(mut l.slots[i].session.client, discard, now >= until)
     let server = l.pipes.finish_side(mut l.slots[i].session.server, discard, now >= until)
-    l.slots[i].session.check_at = now + 10_000_000
+    l.slots[i].session.check_at = now + CUT_RECHECK
     client && server
 }
 
@@ -1390,7 +1404,7 @@ fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
         return
     } else if !l.slots[i].session.hang_up(hub.config, now) {
         if l.slots[i].session.phase is .Tunnel {
-// After the end of TLS 1.2 no more of the upload may go.
+            // After the end of TLS 1.2 no more of the upload may go.
             let need = l.slots[i].session.drive(hub.config, l.stopping, now)
             l.meet(hub, i, move need, now)
             if !l.slots[i].live { return }
@@ -1450,7 +1464,7 @@ fn read_some(mut w: Wire, most: u64) -> bool needs { std.sys.Net, OpenSsl } {
 fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     if w.eof || w.broken || !w.rx.is_empty() { return false }
     if w.tls == 0 {
-// std would ask for the descriptor mode after peek; one octet shows silence.
+        // std would ask for the descriptor mode after peek; one octet shows silence.
         let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
         let seen = try Sockets.peek(w.fd, mut one.slice_mut(0, 1), PEEK_FLAGS)
         return seen is .Err(e) && e.code == EAGAIN
@@ -1601,9 +1615,8 @@ fn Session.still_sending(mut s: Session, now: u64) -> bool needs { Sockets } {
     let left = count.value.to_u64()
     if left > 0 && s.work[0].look.mark == s.mark && left >= s.work[0].look.left { return false }
     let .Some(ago) = tcp_info(s.server.fd, TCPI_LAST_DATA_SENT_MS) else { return false }
-    let sent = now - std.num.min(now, ago * 1_000_000)
-    // The kernel's clock is coarse.
-    if sent < s.mark + 50_000_000 { return false }
+    let sent = now - std.num.min(now, ago * MILLISECOND)
+    if sent < s.mark + KERNEL_CLOCK_SLACK { return false }
     s.mark = sent
     s.work[0].look = Look { mark: sent, left }
     true

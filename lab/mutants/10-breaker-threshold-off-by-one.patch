@@ -1,12 +1,6 @@
 # expected: FEAT-BREAKER-1.wire FEAT-ERRORS-7
 --- a/internal/proxy/circuit_breaker.go
 +++ b/internal/proxy/circuit_breaker.go
-@@ -53,7 +53,7 @@
- 		MaxRequests: 1,
- 		Timeout:     timeout,
- 		ReadyToTrip: func(counts gobreaker.Counts) bool {
--			return counts.ConsecutiveFailures >= threshold
-+			return counts.ConsecutiveFailures > threshold
- 		},
- 		OnStateChange: func(name string, from gobreaker.State, to gobreaker.State) {
- 			slog.Warn("circuit breaker state change", "name", name, "from", from.String(), "to", to.String())
+@@ -43,1 +43,1 @@
+-		p.guard.threshold, p.guard.cooldown = threshold, timeout
++		p.guard.threshold, p.guard.cooldown = threshold+1, timeout

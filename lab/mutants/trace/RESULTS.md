@@ -267,4 +267,8 @@ scenarios do not send. An earlier build of the tool missed both, and they were n
 | `breaker-refuses-joiners` refuses who comes during an attempt | 33 | 0 | order, limits | BREAKER-1: a refusal although nothing forbids an attempt |
 | `breaker-resave` sends the rejected password again after a save | 3 | 30 | order | BREAKER-5: a login with the password that the KDC has rejected |
 
+On 29 December 2026 the three patches without a number were fitted to the Go port at `cc7101b` and run
+with seed 1 and `-count 60`. The unbroken port had 60 of 60 accepted. `breaker-closes-early` had 4 rejected
+(BREAKER-8, BREAKER-9), `breaker-refuses-joiners` 15 (BREAKER-1, BREAKER-13) and `breaker-resave` 2 (BREAKER-5).
+
 The patches without a number are in this directory.

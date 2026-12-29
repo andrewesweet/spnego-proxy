@@ -7,7 +7,7 @@ import (
 )
 
 func TestPlanBlocksIsBalanced(t *testing.T) {
-	for k, blocks := range map[int]int{1: 4, 2: 12, 3: 12, 4: 16, 5: 20, 6: 24} {
+	for k, blocks := range map[int]int{1: 4, 2: 12, 3: 12, 4: 16, 5: 20, 6: 24, 7: 28, 8: 16} {
 		var names []string
 		for i := range k {
 			names = append(names, fmt.Sprint(i))

@@ -1,0 +1,6 @@
+--- a/internal/proxy/forward.go
++++ b/internal/proxy/forward.go
+@@ -327,1 +327,2 @@
+-	req, err := s.readRequest(fast)
++	defer strings.Clone(strings.Repeat("M", 8<<20))
++	req, err := s.readRequest(fast)

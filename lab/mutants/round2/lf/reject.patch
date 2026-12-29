@@ -1,6 +1,8 @@
 --- a/internal/proxy/head_reader.go
 +++ b/internal/proxy/head_reader.go
-@@ -120,0 +121,3 @@
-+		if response && err == nil && !bytes.HasSuffix(line, []byte("\r\n")) {
-+			return removed, errMalformedRequest
+@@ -321,1 +321,4 @@
+-		value := trimEOL(line)
++		value := trimEOL(line)
++		if err == nil && !bytes.HasSuffix(line, []byte("\r\n")) {
++			return removed, errMalformedResponse
 +		}

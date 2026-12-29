@@ -123,8 +123,8 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	plan := maps.Clone(cmp.Options.Plan)
 	extended := false
 	for _, r := range cmp.Results {
-		if r.Expected == 24 && r.Blocks == 24 {
-			plan[r.Metric] = plan[r.Metric][:12]
+		if first := firstBlocks(r.Expected); r.Blocks == r.Expected && first < r.Expected {
+			plan[r.Metric] = plan[r.Metric][:first]
 			extended = true
 		}
 	}
@@ -140,11 +140,21 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	return renderRound(gains, cmp, pair, unranked) + limits.String() + details.String(), nil
 }
 
+// firstBlocks is the part of a round that tests a gain, or all blocks if their number is exploratory.
+func firstBlocks(blocks int) int {
+	switch blocks {
+	case 24, 32:
+		return blocks / 2
+	}
+	return blocks
+}
+
 func roundDecision(r stats.Result, higher bool, blocks int) (gain, safe string) {
 	if r.Blocks != blocks {
 		return "not measured", "not measured"
 	}
-	if blocks != 12 && blocks != 24 {
+	first := firstBlocks(blocks)
+	if first != 12 && first != 16 {
 		return "exploratory", "exploratory"
 	}
 	// The ratio passed through log, exp and a reciprocal; allow for their rounding at the boundaries.
@@ -171,8 +181,8 @@ func roundDecision(r stats.Result, higher bool, blocks int) (gain, safe string) 
 		if overlaps {
 			safe = "not established"
 		}
-		if blocks == 12 && overlaps {
-			safe = "12 more blocks"
+		if blocks == first && overlaps {
+			safe = fmt.Sprintf("%d more blocks", first)
 		}
 	}
 	return gain, safe
@@ -188,7 +198,7 @@ func orient(r stats.Result, candidate string) stats.Result {
 func renderRound(gains, cmp *stats.Comparison, pair [2]string, unranked map[string]bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Optimisation round\n\nRatios are %s/%s. Holm correction covers %s. Other improvements are unplanned.\n\n", pair[0], pair[1], strings.Join(cmp.Options.NamedMetrics, ", "))
-	b.WriteString("Gain uses the first 12 planned blocks. A second row at 24 tests only for harm. Other counts are exploratory.\n\n")
+	b.WriteString("Gain uses the first 12 or 16 planned blocks. A second row with twice as many tests only for harm. Other counts are exploratory.\n\n")
 	b.WriteString("| Metric | Better | Blocks | Median ratio | 95% CI | raw p | Holm p | Gain | No harm |\n|---|---|---:|---:|---|---:|---:|---|---|\n")
 	for i, r := range gains.Results {
 		n := r.Expected
@@ -208,7 +218,7 @@ func renderRound(gains, cmp *stats.Comparison, pair [2]string, unranked map[stri
 		}
 		full := cmp.Results[i]
 		if full.Expected != n {
-			safe = "see 24 blocks"
+			safe = fmt.Sprintf("see %d blocks", full.Expected)
 		}
 		holm := "-"
 		if !math.IsNaN(r.HolmP) {
@@ -219,8 +229,8 @@ func renderRound(gains, cmp *stats.Comparison, pair [2]string, unranked map[stri
 		if full.Expected != n {
 			full = orient(full, pair[0])
 			_, safe = roundDecision(full, higher, full.Expected)
-			fmt.Fprintf(&b, "| %s | %s | 24 | %.5g (%+.2f%%) | [%.5g, %.5g] | - | - | - | %s |\n",
-				full.Metric, direction, full.MedianRatio, stats.Percent(full.MedianRatio), full.CILow, full.CIHigh, safe)
+			fmt.Fprintf(&b, "| %s | %s | %d | %.5g (%+.2f%%) | [%.5g, %.5g] | - | - | - | %s |\n",
+				full.Metric, direction, full.Expected, full.MedianRatio, stats.Percent(full.MedianRatio), full.CILow, full.CIHigh, safe)
 		}
 	}
 	b.WriteString("\n")

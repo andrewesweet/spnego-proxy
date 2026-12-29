@@ -1,5 +1,7 @@
---- a/internal/proxy/headers.go
-+++ b/internal/proxy/headers.go
-@@ -237 +237 @@
--			if !skipping {
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -431,2 +431,2 @@
+-		case content[0] == ' ' || content[0] == '\t':
+-			if keepField {
++		case content[0] == ' ' || content[0] == '\t':
 +			if true {

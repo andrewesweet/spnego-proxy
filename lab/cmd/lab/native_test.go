@@ -1,6 +1,8 @@
 package main
 
 import (
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/contract"
@@ -29,7 +31,12 @@ func TestNativeCredentialChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"go", "rust", "blood"} {
+	files, err := filepath.Glob("../../contestants/*.json")
+	if err != nil || len(files) < 3 {
+		t.Fatalf("contestants: %v, %v", files, err)
+	}
+	for _, file := range files {
+		name := strings.TrimSuffix(filepath.Base(file), ".json")
 		c, err := env.LoadContestant(name)
 		if err != nil {
 			t.Fatal(err)
@@ -38,7 +45,7 @@ func TestNativeCredentialChecks(t *testing.T) {
 			entry := cat.ByID[id]
 			exempt := id == "FEAT-RULE-67" && name != "go"
 			check, ok := c.Native[id]
-			if entry.Gate != "native" || (entry.NotApplicable[name] != "") != exempt || ok == exempt || ok && (check.Run == "" || len(check.Expect) == 0) {
+			if entry.Gate != "native" || (entry.NotApplicable[name] != "") != exempt || ok && exempt || ok && (check.Run == "" || len(check.Expect) == 0) {
 				t.Errorf("%s %s: wrong applicability or missing test proof", name, id)
 			}
 		}

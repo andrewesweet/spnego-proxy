@@ -1,0 +1,5 @@
+--- a/cli.go
++++ b/cli.go
+@@ -209,1 +209,1 @@
+-		ReadTimeout:        c.ReadTimeout,
++		ReadTimeout:        c.ReadTimeout * 9 / 10,

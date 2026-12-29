@@ -1,0 +1,5 @@
+--- a/internal/proxy/head_reader.go
++++ b/internal/proxy/head_reader.go
+@@ -20,1 +20,1 @@
+-const maxRequestHead = 1 << 20
++const maxRequestHead = 1 << 19
