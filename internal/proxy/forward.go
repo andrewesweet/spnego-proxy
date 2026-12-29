@@ -463,6 +463,19 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
 	slog.Debug("proxy request", "method", req.Method, "uri", targetWithoutUserinfo(req.Method, req.RequestURI), "proto", req.Proto, "headers", len(req.Header), "client_addr", s.clientAddr, "upstream_addr", s.cfg.Upstream, "via", req.Header.Get(headerVia), "iter", iter)
+	if s.fast && consumed(req) && req.Method != http.MethodHead && req.ProtoAtLeast(1, 1) && !req.Close {
+		// This is the first request of most connections. A plain answer goes the
+		// short way, which splices a long body: copying one keeps other clients
+		// waiting.
+		if err := writeRequest(s.proxyConn, req, true); err != nil {
+			s.rejectUnsent(req, err)
+			return false
+		}
+		if more, relayed := s.relayPlainReply(s.upstreamReader.peekHead()); relayed {
+			return more
+		}
+		return s.relayReply(req, nil)
+	}
 	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
 		return writeRequest(s.proxyConn, req, true)
 	}, func() (*http.Response, error) {

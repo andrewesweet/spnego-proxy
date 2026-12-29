@@ -342,7 +342,11 @@ func TestResponseViaKeepsEveryFieldLine(t *testing.T) {
 				}
 				return
 			}
-			assertHeaderPresent(t, resp.Header, headerVia, "1.1 a, 1.1 b, 1.1 "+testPseudonym)
+			// One line with a list means the same as several lines (RFC 9110 §5.3).
+			want := "1.1 a, 1.1 b, 1.1 " + testPseudonym
+			if got := strings.Join(resp.Header.Values(headerVia), ", "); got != want {
+				t.Errorf("Via = %q, want %q", got, want)
+			}
 		})
 	}
 }

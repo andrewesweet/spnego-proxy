@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -101,5 +102,50 @@ func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 	}
 	if s.proxyConn != nil {
 		t.Error("kept the connection")
+	}
+}
+
+// TestFirstLongAnswerIsSpliced checks that the first request of a connection, which
+// goes the general way, does not have its long answer copied. The short way keeps
+// the order of the fields, and only it splices.
+func TestFirstLongAnswerIsSpliced(t *testing.T) {
+	body := strings.Repeat("0123456789abcdef", 1<<16)
+	upstream := startRawTCPServer(t, func(conn net.Conn) {
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+			return
+		}
+		_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nX-Second: 2\r\nX-First: 1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+	})
+	p := NewProxyUnderTest(t, upstream.Addr())
+	defer p.Close()
+	for _, tc := range []struct {
+		name, request string
+		short         bool
+	}{
+		{"plain", "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n", true},
+		{"close", "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nConnection: close\r\n\r\n", false},
+		{"HTTP/1.0", "GET http://example.test/ HTTP/1.0\r\nHost: example.test\r\n\r\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := dialRawClient(t, p.Addr())
+			defer func() { _ = conn.Close() }()
+			_, _ = io.WriteString(conn, tc.request)
+			br := bufio.NewReader(conn)
+			var head strings.Builder
+			for !strings.HasSuffix(head.String(), "\r\n\r\n") {
+				line, err := br.ReadString('\n')
+				if err != nil {
+					t.Fatal(err)
+				}
+				head.WriteString(line)
+			}
+			if short := strings.Index(head.String(), "X-Second") < strings.Index(head.String(), "X-First"); short != tc.short {
+				t.Errorf("answer went the short way: %v, want %v", short, tc.short)
+			}
+			got := make([]byte, len(body))
+			if _, err := io.ReadFull(br, got); err != nil || string(got) != body {
+				t.Fatalf("body differs, error %v", err)
+			}
+		})
 	}
 }

@@ -143,19 +143,14 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 // relayFastReply relays the response to the request with the given rewritten
 // head. up is nil if all of the request has been sent.
 func (s *ClientSession) relayFastReply(sent []byte, up *upload, body *uploadBody) bool {
-	r := s.upstreamReader
-	head := r.peekHead()
-	isHEAD := isHeadRequest(sent)
+	head := s.upstreamReader.peekHead()
 	// Only the general path relays an answer that beat the upload.
 	if up != nil && up.finished() && up.err == nil {
 		up = nil
 	}
-	if len(head) > 0 && !isHEAD && up == nil {
-		reply := relayBufferPool.Get().(*[]byte)
-		defer relayBufferPool.Put(reply)
-		if rewritten, bodyLen, ok := appendFastResponse((*reply)[:0], head, s.cfg.Pseudonym); ok {
-			_, _ = r.Discard(len(head))
-			return s.sendFastResponse(rewritten, bodyLen)
+	if !isHeadRequest(sent) && up == nil {
+		if more, relayed := s.relayPlainReply(head); relayed {
+			return more
 		}
 	}
 	req := parseSentRequest(sent)
@@ -164,6 +159,23 @@ func (s *ClientSession) relayFastReply(sent []byte, up *upload, body *uploadBody
 		req.Body = body
 	}
 	return s.relayReply(req, up)
+}
+
+// relayPlainReply relays the response with the given head, from peekHead, if it is
+// plain. Otherwise it takes nothing and relayed is false. more reports whether the
+// client connection may carry a further request.
+func (s *ClientSession) relayPlainReply(head []byte) (more, relayed bool) {
+	if len(head) == 0 {
+		return false, false
+	}
+	reply := relayBufferPool.Get().(*[]byte)
+	defer relayBufferPool.Put(reply)
+	rewritten, bodyLen, ok := appendFastResponse((*reply)[:0], head, s.cfg.Pseudonym)
+	if !ok {
+		return false, false
+	}
+	_, _ = s.upstreamReader.Discard(len(head))
+	return s.sendFastResponse(rewritten, bodyLen), true
 }
 
 func isHeadRequest(head []byte) bool { return bytes.HasPrefix(head, []byte(http.MethodHead+" ")) }
