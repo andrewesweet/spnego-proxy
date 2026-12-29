@@ -32,7 +32,7 @@ use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
-use crate::tunnel::{Activity, End, Paused, Prefixed, Relay, Side, Tracked, committed};
+use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, committed};
 
 /// Everything the sessions share.
 pub struct Config {
@@ -940,6 +940,15 @@ impl Tunnel {
         Some([client.socket()?.as_raw_fd(), server.socket()?.as_raw_fd()])
     }
 
+    /// Bytes that have arrived count from now on, before anything reads them.
+    pub(crate) fn count_waiting(&self) {
+        let client = self.client.as_ref().and_then(Socket::tcp);
+        let server = self.server.as_ref().and_then(Socket::tcp);
+        if client.into_iter().chain(server).any(crate::tunnel::unread) {
+            self.activity.touch();
+        }
+    }
+
     /// Waits until tokio has seen something on a socket.
     pub(crate) async fn has_news(&self) {
         let client = self.client.as_ref().and_then(Socket::tcp);
@@ -965,6 +974,7 @@ impl Tunnel {
             server: server.into_inner().into_std()?,
             last: self.activity.last(),
             idle: self.idle,
+            messages: 0,
             relay: self.relay.pause(),
         })
     }
@@ -976,8 +986,13 @@ pub(crate) struct Resting {
     server: std::net::TcpStream,
     last: Instant,
     idle: Option<Duration>,
+    /// How many messages it has passed on without a pause.
+    messages: u8,
     relay: Paused,
 }
+
+/// A tunnel that passes on more messages than this without a pause does better with a task.
+const FEW: u8 = 8;
 
 impl Resting {
     #[cfg(test)]
@@ -988,6 +1003,7 @@ impl Resting {
             server: server.into_std().unwrap(),
             last: Instant::now(),
             idle,
+            messages: 0,
             relay: Relay::new(&[], None).pause(),
         }
     }
@@ -996,15 +1012,41 @@ impl Resting {
         [self.client.as_raw_fd(), self.server.as_raw_fd()]
     }
 
+    /// When the last byte came.
+    pub(crate) fn last(&self) -> Instant {
+        self.last
+    }
+
     /// When the idle limit ends.
     pub(crate) fn due(&self) -> Option<Instant> {
         self.idle.map(|idle| self.last + idle)
     }
 
-    pub(crate) fn wake(self) -> io::Result<Box<Tunnel>> {
+    /// Passes on what came from `side`. Returns what is left to do if the tunnel has to run. After a
+    /// pause of `quiet` it may pass on a few messages again.
+    pub(crate) fn pass(&mut self, side: Side, quiet: Duration) -> Option<Left> {
+        let (from, to) = match side {
+            Side::Client => (&self.client, &self.server),
+            Side::Server => (&self.server, &self.client),
+        };
+        let (count, left) = self.relay.pass(side, from, to);
+        // An end is no progress, and sets no clock back.
+        if count > 0 {
+            let before = std::mem::replace(&mut self.last, Instant::now());
+            if self.last - before >= quiet {
+                self.messages = 0;
+            }
+            self.messages += 1;
+        }
+        left.or_else(|| (self.messages > FEW).then(Left::default))
+    }
+
+    /// `left` is what it could not do at rest.
+    pub(crate) fn wake(self, left: Left) -> io::Result<Box<Tunnel>> {
         // First, so that a tunnel whose sockets fail still writes its last record.
-        let relay = Relay::resume(self.relay);
+        let mut relay = Relay::resume(self.relay);
         let activity = Arc::new(Activity::resumed(self.last));
+        relay.finish(left, &activity);
         let track = |socket, side| {
             let stream = TcpStream::from_std(socket)?;
             io::Result::Ok(Tracked::new(stream, side, Arc::clone(&activity)))
@@ -1090,7 +1132,8 @@ mod tests {
         let size = size_of_output(Tunnel::run);
         assert!(size <= 480, "{size} bytes for the future");
         let size = size_of::<Tunnel>();
-        assert!(size <= 464, "{size} bytes for the tunnel");
+        // glibc takes 480 for it, with its own 8.
+        assert!(size <= 472, "{size} bytes for the tunnel");
     }
 
     #[tokio::test]
