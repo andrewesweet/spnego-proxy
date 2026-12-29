@@ -6,7 +6,7 @@ use socket2::SockRef;
 use tokio::net::TcpStream;
 
 /// Linux enlarges the receive buffer of the writer for good when it sees 64 KiB read at once.
-const LEAST: u32 = 32 * 1024;
+const LEAST: u32 = 128 * 1024;
 const MOST: u32 = 256 * 1024;
 const OPEN: u32 = 1 << 30;
 const QUICK: Duration = Duration::from_millis(100);
@@ -40,6 +40,11 @@ impl<'a> Room<'a> {
 
     pub(crate) fn is_open(&self) -> bool {
         self.size == OPEN
+    }
+
+    /// A tunnel has no bound, whatever the requests before it left behind.
+    pub(crate) fn forget(reader: &TcpStream) {
+        let _ = SockRef::from(reader).set_tcp_notsent_lowat(0);
     }
 
     /// As much as may be read for it at once.
@@ -89,24 +94,20 @@ mod tests {
         let ms = Duration::from_millis;
         let mut room = Room::new(&reader);
         for (count, waited, size) in [
-            (0, 0, 32 * K),
-            (32 * K, 0, 32 * K),
-            (32 * K, 100, 64 * K),
-            (128 * K, 101, 64 * K),
-            (128 * K, 399, 64 * K),
+            (0, 0, 128 * K),
             (128 * K, 0, 128 * K),
-            (256 * K, 0, 256 * K),
-            (K, 200, 256 * K),
-            (K, 200, 128 * K),
-            (K, 400, 64 * K),
-            (K, 400, 32 * K),
-            (K, 400, 32 * K),
-            (64 * K, 0, 64 * K),
-            (128 * K, 0, 128 * K),
-            (256 * K, 0, 256 * K),
+            (128 * K, 100, 256 * K),
+            (512 * K, 101, 256 * K),
+            (512 * K, 399, 256 * K),
             (512 * K, 0, ALL),
             (512 * K, 399, ALL),
             (512 * K, 399, ALL),
+            (K, 400, 256 * K),
+            (K, 400, 128 * K),
+            (K, 200, 128 * K),
+            (K, 200, 128 * K),
+            (256 * K, 0, 256 * K),
+            (512 * K, 0, ALL),
         ] {
             room.passed(count, ms(waited));
             assert_eq!(room.size(), size, "after {count} bytes in {waited} ms");
