@@ -1788,7 +1788,7 @@ No metric of any of the three was harmed.
 | | S5 memory | 1.014, from 7.61 to 7.73 MiB |
 | `pattern` against that | S1max, equal heads | 1.092 [1.089, 1.097], Holm p 0.00003, 151,600 to 165,900 requests a second |
 | | S1max, a changing field | 1.125 [1.114, 1.131], 145,900 to 164,300 requests a second |
-| | S1 CPU | 0.959 on one core, 0.962 on two, 0.921 over the slow network |
+| | S1 CPU | 0.959 on one core, 0.962 on two, 0.921 over the network with a delay |
 | | S5 memory | 0.998 |
 | The types against that | S1max | 0.995 [0.990, 0.999] |
 | | All others | Within 1 % |
