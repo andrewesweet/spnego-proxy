@@ -1648,7 +1648,9 @@ the library asked for. Else the library gets the password as before. Nothing is 
 the library still checks each answer, and a wrong key fails like a wrong password.
 
 A test compares the keys with those of the library for random passwords and salts, and another
-one changes bytes in the KDC's error. `check_srv.sh` uses the short way in each login.
+one changes bytes in the KDC's error. `check_srv.sh` uses the short way in each
+login in which the KDC asks for a proof. Without one there is no error to read the kind of key from,
+and the library gets the password.
 
 | Start-up on the VPS, pairs in turns, with the lab | Old | New |
 | --- | --- | --- |
@@ -1796,3 +1798,22 @@ No metric of any of the three was harmed.
 S2 p99 had been open since the repair for busy tunnels, and is settled with this. The larger
 idle connection of `pattern` does not show in S5. The three small costs, S1max twice and S5 once,
 are far below the limit of 3 %.
+
+### The review of round six
+
+One review of the whole round against round five, eight findings. The meeting of `verdict` and
+the pattern in `read_answer` was new and had none.
+
+| Finding | Answer |
+| --- | --- |
+| The key of the password stays in memory if the key table or its copy cannot be made | Repaired. It is wiped on every way out |
+| A question for SRV records can start after its deadline, which the C code did not allow | Repaired. The thread looks at the clock before it asks |
+| A lookup of an address that ends too late stays in memory until the next one | True, and left. Each lookup frees all that have ended, so what stays is less than 1 KiB from the last attempt and does not grow |
+| The tests of the pattern counted heads that fit, not heads that took the short way. The one for the date passed without it | Repaired, and they count answers now too |
+| The test with any bytes answered a report, which the loop never does, and ran only at the level `debug`, where no request makes a pattern | Repaired. It runs at both levels, and half of the sessions have patterns when it begins |
+| No test showed that a login goes by the new key | A new one does, and it shows that a login without a proof goes by the password |
+| The test with spoiled answers of the KDC passed without any answer | Repaired. It asks for spoiled answers and for whole ones |
+| The check of the forced end could wait for ever | Repaired |
+
+Seven planted faults, among them no short way for answers, none for requests, no login by key and
+no relay. All fail a test now.
