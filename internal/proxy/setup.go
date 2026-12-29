@@ -17,8 +17,6 @@ func (s *ClientSession) forceContext() context.Context {
 	return context.Background()
 }
 
-// A FIN can be followed by a long download. Watch only for an abort,
-// without taking any of the early tunnel bytes from the client.
 func watchAbort(ctx context.Context, client net.Conn, cancel context.CancelFunc) {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
@@ -167,8 +165,6 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		closePeer := context.AfterFunc(life, func() { _ = peer.Close() })
 		resp.Close = true
 		appendHeaderValue(resp.Header, headerProxyStatus, "spnego-proxy; received-status="+strconv.Itoa(resp.StatusCode))
-		// Chunk a close-delimited refusal where possible. A cut during
-		// shutdown then cannot be mistaken for a complete response.
 		if resp.ContentLength < 0 && req.ProtoAtLeast(1, 1) && !endsAtHead(resp) {
 			resp.TransferEncoding = []string{"chunked"}
 		}
@@ -184,8 +180,6 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 	}
 }
 
-// endsFirst reports whether ctx has a deadline that comes no later than a limit
-// which starts now. A limit of 0 never ends.
 func endsFirst(ctx context.Context, limit time.Duration) bool {
 	deadline, ok := ctx.Deadline()
 	return ok && (limit <= 0 || time.Until(deadline) <= limit)
@@ -210,8 +204,6 @@ func (s *ClientSession) setupTimeout(ctx context.Context, req *http.Request, kin
 
 func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *headReader, resp *http.Response, reply []byte, direct bool) {
 	if s.cfg.tunnels != nil {
-		// Join before writing the 2xx. At D even a blocked write must
-		// leave a reset on both sides and a final log line.
 		s.cfg.tunnels.RLock()
 		if !s.stopForce() || s.cfg.force.Err() != nil {
 			s.cfg.tunnels.RUnlock()
@@ -228,9 +220,6 @@ func (s *ClientSession) commitTunnel(req *http.Request, peer net.Conn, reader *h
 	}
 	t.force = s.forceContext()
 	s.tunnel = t
-	// The agreement is the first write towards the client. It must
-	// share the tunnel's progress clocks and abort handling, without
-	// blocking the upload or counting the head as tunnel payload.
 	t.halves[1].agreement = func(client net.Conn) error {
 		if reply != nil {
 			_, err := client.Write(reply)

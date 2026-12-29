@@ -9,8 +9,6 @@ import (
 	"testing"
 )
 
-// TestDirectDialErrorLogHasErrorType checks that a failed direct dial is logged
-// with the error type the client gets, as a failed upstream dial is.
 func TestDirectDialErrorLogHasErrorType(t *testing.T) {
 	tests := []struct {
 		name string

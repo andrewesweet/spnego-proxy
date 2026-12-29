@@ -10,9 +10,6 @@ import (
 	"sync"
 )
 
-// relayBufferSize is the space for one message head and the start of its body.
-// A head that has not arrived in full or that does not fit a headReader's buffer
-// goes to the general path.
 const relayBufferSize = 16 << 10
 
 var relayBufferPool = sync.Pool{New: func() any {
@@ -20,15 +17,12 @@ var relayBufferPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-// fastRequest is a request that relayFast can forward. out holds the rewritten
-// head.
 type fastRequest struct {
 	out       *[]byte
 	bodyLen   int64
 	isConnect bool
 }
 
-// release gives up the request and its buffer.
 func (fr *fastRequest) release() {
 	if fr.out != nil {
 		relayBufferPool.Put(fr.out)
@@ -36,9 +30,6 @@ func (fr *fastRequest) release() {
 	*fr = fastRequest{}
 }
 
-// fastPathAllowed reports whether the settings of this session leave a plain
-// request to be forwarded as appendFastRequest rewrites it. Debug logging uses
-// the general path, which logs each step.
 func fastPathAllowed(cfg *Config) bool {
 	return !cfg.Forwarding.ForwardedEnabled && !cfg.Forwarding.XForwardedForEnabled &&
 		!debugLogging()
@@ -46,10 +37,6 @@ func fastPathAllowed(cfg *Config) bool {
 
 func debugLogging() bool { return slog.Default().Enabled(context.Background(), slog.LevelDebug) }
 
-// takeFastRequest takes the next request from the client's reader if it is
-// plain, has arrived in full up to its body, and either can go out on the
-// upstream connection that is already open or is a CONNECT, which needs a new
-// one. Otherwise it takes nothing.
 func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 	if !s.fast || len(s.reqReader.src.pushed) > 0 {
 		return false
@@ -83,8 +70,6 @@ func (s *ClientSession) takeFastRequest(fr *fastRequest) bool {
 	return true
 }
 
-// relayFast forwards a request from takeFastRequest and relays the response. It
-// reports whether the client connection may carry a further request.
 func (s *ClientSession) relayFast(fr fastRequest) bool {
 	defer relayBufferPool.Put(fr.out)
 	headLen := len(*fr.out)
@@ -111,7 +96,6 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	r := s.upstreamReader
 	head := r.peekHead()
 	isHEAD := bytes.HasPrefix(*fr.out, []byte(http.MethodHead+" "))
-	// Only the general path relays an answer that beat the upload.
 	if up != nil && up.finished() && up.err == nil {
 		up = nil
 	}
@@ -131,28 +115,21 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	return s.relayReply(req, up)
 }
 
-// peekHead waits for the next message and returns its head without taking it. It
-// returns nothing if the head did not arrive in one piece. It must not wait for
-// the rest: only the general path knows a head that ends with bare LF or that is
-// already wrong.
 func (r *headReader) peekHead() []byte {
 	if _, err := r.Peek(1); err != nil {
-		r.src.err = err // for the general path: a socket reports a reset only once
+		// A socket reports a reset only once, so keep the error for the general path.
+		r.src.err = err
 		return nil
 	}
 	buffered, _ := r.Peek(r.Reader.Buffered())
 	return buffered[:headEnd(buffered)]
 }
 
-// Reuse the rewritten head for either transmission. Both paths use one
-// setup clock and the same decision on whether a challenge permits retry.
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
 	defer relayBufferPool.Put(fr.out)
 	s.connect(parseSentRequest(*fr.out), false, fr.out)
 }
 
-// sendFastRequest writes the head and what has arrived of the body to the
-// upstream proxy. It returns the length of the rest.
 func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
 	out := *fr.out
 	part, _ := s.reqReader.Peek(int(min(fr.bodyLen, int64(s.reqReader.Reader.Buffered()))))
@@ -163,8 +140,6 @@ func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
 	return fr.bodyLen - int64(len(part)), err
 }
 
-// sendFastBody copies the last rest bytes of the body to the upstream proxy. It
-// returns how many of them it did not take from the client.
 func (s *ClientSession) sendFastBody(rest int64) (int64, error) {
 	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0)
 	if err != nil {
@@ -173,11 +148,8 @@ func (s *ClientSession) sendFastBody(rest int64) (int64, error) {
 	return copyExactly(s.proxyConn.Conn, s.reqReader, rest)
 }
 
-// sendFastResponse writes the response whose rewritten head, without the empty
-// line, is in out. It reports whether the client connection may carry a further
-// request.
 func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
-	closing := s.ctx.Err() != nil // as in writeResponse
+	closing := s.ctx.Err() != nil
 	if closing {
 		out = append(out, headerConnection+": "+connectionClose+crlf...)
 	}
@@ -200,7 +172,6 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 	return !closing
 }
 
-// copyExactly copies n bytes. A shorter source is an error.
 func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 	if n <= 0 {
 		return 0, nil
@@ -225,12 +196,10 @@ func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 	return 0, nil
 }
 
-// parseSentRequest returns the request whose rewritten head is given, for the
-// general path to finish or to report. It overwrites the path in head.
 func parseSentRequest(head []byte) *http.Request {
 	method, rest, _ := bytes.Cut(head, []byte(" "))
 	if string(method) != http.MethodConnect {
-		// The target may hold octets that net/http refuses. Nobody needs it here.
+		// The target may hold octets that net/http refuses (HTTP-19).
 		target, _, _ := bytes.Cut(rest, []byte(" "))
 		head = hideTargetPath(head, string(method), string(target))
 	}

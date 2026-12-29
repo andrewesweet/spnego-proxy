@@ -12,9 +12,6 @@ import (
 	"time"
 )
 
-// slowTimer is a context whose deadline comes but whose own timer never fires.
-// It forces the order in which others that watch the deadline are first. A
-// context derived from it with a later deadline behaves the same way.
 type slowTimer struct {
 	context.Context
 	deadline time.Time
@@ -22,15 +19,11 @@ type slowTimer struct {
 
 func (c slowTimer) Deadline() (time.Time, bool) { return c.deadline, true }
 
-// TestSlowPasswordFileInEitherOrder checks that an open breaker says "wait"
-// about a file that gives no answer, whichever clock shows the limit first, and
-// "act" about a file that is gone.
 func TestSlowPasswordFileInEitherOrder(t *testing.T) {
 	slow, gone := t.TempDir()+"/password", t.TempDir()+"/password"
 	holdPasswordRead(t, slow)
 	expired, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
 	defer cancel()
-	// No timer runs below late, because its deadline is the earliest.
 	late := slowTimer{t.Context(), time.Now().Add(-time.Second)}
 	for _, tc := range []struct {
 		name, file string
@@ -53,8 +46,6 @@ func TestSlowPasswordFileInEitherOrder(t *testing.T) {
 	}
 }
 
-// TestPasswordInTimeIsNotMissing checks that an attempt which ends right after
-// it got its password does not blame the password, also with no login try left.
 func TestPasswordInTimeIsNotMissing(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	for _, spent := range []bool{false, true} {
@@ -74,8 +65,6 @@ func TestPasswordInTimeIsNotMissing(t *testing.T) {
 	}
 }
 
-// TestSetupLimitNamedWhenTheDialIsFirst checks that a dial which ends at the
-// limit for the tunnel setup names that limit, even if the dial sees it first.
 func TestSetupLimitNamedWhenTheDialIsFirst(t *testing.T) {
 	cfg := defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"})
 	cfg.NoProxy = NewNoProxyMatcher("127.0.0.1")
@@ -94,9 +83,6 @@ func TestSetupLimitNamedWhenTheDialIsFirst(t *testing.T) {
 	}
 }
 
-// TestSetupLimitNamedOnlyIfItEndsFirst checks that the 504 advises raising the
-// setup limit only if that one ended the dial, even if both have passed before
-// the dial returns.
 func TestSetupLimitNamedOnlyIfItEndsFirst(t *testing.T) {
 	const early, late = 50 * time.Millisecond, time.Second
 	for _, tc := range []struct {
@@ -113,7 +99,7 @@ func TestSetupLimitNamedOnlyIfItEndsFirst(t *testing.T) {
 			cfg.DialTimeout, cfg.TunnelSetupTimeout = tc.dial, tc.setup
 			cfg.UpstreamTLS.Dialer = NewTCPDialer(tc.dial)
 			cfg.UpstreamTLS.Dialer.Control = func(string, string, syscall.RawConn) error {
-				time.Sleep(late + early) // both limits pass here
+				time.Sleep(late + early)
 				return nil
 			}
 			addr, _, _ := startServeForTest(t, cfg, time.Second)

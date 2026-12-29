@@ -1,19 +1,4 @@
 #!/bin/sh
-# Run the TLA+ model checks of spnego-proxy's state machines, and compare each
-# config's verdict with formal/expected.txt.
-#
-#   formal/run-model.sh [MODEL|all] [OUT_ROOT]
-#
-# MODEL is an exact model folder name under formal/ (m1-relay-keepalive and
-# so on). With no argument, or "all", every folder named m* under formal/
-# runs. OUT_ROOT selects the output directory; see
-# .agents/skills/verify-state-machines/SKILL.md for defaults and output layout.
-#
-# The check runs through the pstack /statechart command. Set STATECHART to that
-# command's executable path, or put statechart on PATH. See the skill above
-# for toolchain prerequisites.
-#
-# See the skill above for exit statuses and verdict handling.
 set -u
 here=$(cd "$(dirname "$0")" && pwd -P)
 
@@ -78,7 +63,6 @@ for dir in "$@"; do
         continue
         ;;
     esac
-    # A run that reported no verdict checked nothing, whatever its exit status.
     if [ ! -s "$out/$name/report.md" ] ||
       ! grep -qE '^## (Rules that hold|Rules not checked|.+ breaks)$' "$out/$name.log"; then
       echo "  $name: no verdict in $out/$name.log (missing or empty report.md); treating as a checker error"
@@ -106,8 +90,6 @@ for dir in "$@"; do
   done
 done
 
-# Every record for a model this run selected must describe a config it actually
-# checked, so a deleted config cannot leave a stale expectation behind.
 for key in $records; do
   model=${key%%/*}
   if [ "$arg" != all ] && [ "$model" != "$arg" ]; then

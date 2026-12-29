@@ -6,16 +6,8 @@ import (
 	"time"
 )
 
-// This file rewrites the head of a plain message without net/http. It accepts
-// only messages for which the general path (headReader, validateRequest,
-// readForwardableResponse) would change nothing but the hop-by-hop fields, Via
-// and Date. For everything else it reports false before a byte is consumed, and
-// the general path decides. TestFastHeadsMatchGeneralPath and
-// FuzzFastHeadsMatchGeneralPath hold the two together.
-
 const crlf = "\r\n"
 
-// byteSet holds one flag per byte value.
 type byteSet [256]bool
 
 func newByteSet(chars string) (s byteSet) {
@@ -59,8 +51,6 @@ var (
 	}()
 )
 
-// headEnd returns the length of the message head at the start of p, with its
-// empty line, or 0 if the head is not complete.
 func headEnd(p []byte) int {
 	if i := bytes.Index(p, []byte(crlf+crlf)); i >= 0 {
 		return i + len(crlf+crlf)
@@ -68,8 +58,6 @@ func headEnd(p []byte) int {
 	return 0
 }
 
-// nextLine cuts the first line off p. It reports false for a line that does not
-// end with CR LF or that has a CR inside.
 func nextLine(p []byte) (line, rest []byte, ok bool) {
 	i := bytes.IndexByte(p, '\n')
 	if i < 1 || p[i-1] != '\r' {
@@ -78,9 +66,6 @@ func nextLine(p []byte) (line, rest []byte, ok bool) {
 	return p[:i-1], p[i+1:], true
 }
 
-// cutField splits a field line into its name and its value without the
-// surrounding whitespace. It reports false for a name or value that needs a
-// closer look.
 func cutField(line []byte) (name, value []byte, ok bool) {
 	i := bytes.IndexByte(line, ':')
 	if i < 1 || !tokenBytes.containsAll(line[:i]) || !valueBytes.containsAll(line[i+1:]) {
@@ -102,7 +87,6 @@ func appendVia(dst []byte, pseudonym string) []byte {
 	return append(dst, crlf...)
 }
 
-// parseLength reads the value of a Content-Length field.
 func parseLength(value []byte) (int64, bool) {
 	if len(value) == 0 || len(value) > 18 {
 		return 0, false
@@ -117,9 +101,6 @@ func parseLength(value []byte) (int64, bool) {
 	return n, true
 }
 
-// appendFastRequest appends the head to forward for the request head to dst.
-// host is the authority of the target, a part of head. It reports false if the
-// general path has to handle the request; dst is then unchanged.
 func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bodyLen int64, ok bool) {
 	if len(head) > maxRequestHead {
 		return dst, nil, 0, false
@@ -218,8 +199,6 @@ func appendFastRequest(dst, head []byte, pseudonym string) (out, host []byte, bo
 	return append(appendVia(out, pseudonym), crlf...), authority, bodyLen, true
 }
 
-// isPlainAuthority reports whether p is a host name or IPv4 address with an
-// optional port.
 func isPlainAuthority(p []byte) bool {
 	name, port, _ := bytes.Cut(p, []byte(":"))
 	if !hostBytes.containsAll(name) {
@@ -233,9 +212,6 @@ func isPlainAuthority(p []byte) bool {
 	return true
 }
 
-// appendFastResponse appends the head to forward for the response head to dst,
-// without its empty line, and returns the length of the body. It reports false
-// if the general path has to handle the response; dst is then unchanged.
 func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen int64, ok bool) {
 	line, rest, ok := nextLine(head)
 	const version = "HTTP/1.1 "
@@ -307,15 +283,11 @@ func appendDate(dst []byte) []byte {
 	return append(dst, crlf...)
 }
 
-// appendFastConnectReply appends the answer to the client for the upstream
-// proxy's answer to a CONNECT to dst. It reports false if the general path has
-// to handle the answer; dst is then unchanged.
 func appendFastConnectReply(dst, head []byte, pseudonym string) (out []byte, ok bool) {
 	line, rest, ok := nextLine(head)
 	if !ok || !bytes.HasPrefix(line, []byte("HTTP/1.1 200 ")) || !valueBytes.containsAll(line) {
 		return dst, false
 	}
-	// A response with fields needs the general hop-by-hop filter.
 	if !bytes.Equal(rest, []byte(crlf)) {
 		return dst, false
 	}
@@ -323,7 +295,7 @@ func appendFastConnectReply(dst, head []byte, pseudonym string) (out []byte, ok 
 	return append(appendVia(out, pseudonym), crlf...), true
 }
 
-// equalFold reports whether p is s in any case. s and p hold ASCII only.
+// equalFold reports whether p is s in any case; both hold ASCII only.
 func equalFold(p []byte, s string) bool {
 	if len(p) != len(s) {
 		return false

@@ -12,10 +12,7 @@ import (
 	"time"
 )
 
-// TestBreakerTripsOnConnectionRefusedWithDueTGTAndMissingPassword pins
-// BREAKER-8: a due but still usable TGT with no service ticket attempts a TGS
-// exchange even when the password is missing. A refused KDC connection is a
-// KDC failure and must count toward opening the breaker.
+// BREAKER-8: a refused KDC connection counts toward opening the breaker.
 func TestBreakerTripsOnConnectionRefusedWithDueTGTAndMissingPassword(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	pwFile := writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600)
@@ -74,9 +71,6 @@ func closedLoopbackAddress(t *testing.T) string {
 	return addr
 }
 
-// TestSendKDCProofFreeFailsOverFromSilentServer pins that a proof-free KDC
-// request moves to the next server when the first accepts the connection and
-// then stays silent, and remembers the answering server for later requests.
 func TestSendKDCProofFreeFailsOverFromSilentServer(t *testing.T) {
 	silentAddr, silentRequests := startLoopbackKDCServer(t, nil)
 	healthyReply := []byte("healthy-kdc-reply")
@@ -109,7 +103,6 @@ func TestSendKDCProofFreeFailsOverFromSilentServer(t *testing.T) {
 		t.Error("proof-free sendKDC marked the attempt as a proof")
 	}
 
-	// The server that last answered should be tried first on the next request.
 	secondWire := []byte("second-proof-free-kdc-request")
 	secondCtx, cancelSecond := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelSecond()
@@ -138,8 +131,6 @@ func TestSendKDCProofFreeFailsOverFromSilentServer(t *testing.T) {
 	}
 }
 
-// startLoopbackKDCServer starts a TCP listener that reads one framed KDC
-// request per connection. A nil reply leaves the connection open and silent.
 func startLoopbackKDCServer(t *testing.T, reply []byte) (string, <-chan []byte) {
 	t.Helper()
 	requests := make(chan []byte, 8)

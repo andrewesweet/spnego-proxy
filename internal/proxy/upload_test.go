@@ -19,17 +19,12 @@ import (
 	"time"
 )
 
-// forEachUpload runs test for each way in which a body can travel. The first
-// request on a client connection takes the general path. A second one on the
-// upstream route can take the fast path, and splice.
 func forEachUpload(t *testing.T, timeout time.Duration, serve func(conn net.Conn, br *bufio.Reader, req *http.Request) bool, test func(t *testing.T, client net.Conn, br *bufio.Reader, host string)) {
 	t.Helper()
 	runUploads(t, timeout, false, serve, test)
 }
 
-// runUploads is forEachUpload for tests that may run at the same time. Each one
-// waits for its turn before it opens a connection, because the time limits of
-// all connections begin there.
+// Each test waits for its turn: the time limits of all connections begin at open.
 func runUploads(t *testing.T, timeout time.Duration, parallel bool, serve func(conn net.Conn, br *bufio.Reader, req *http.Request) bool, test func(t *testing.T, client net.Conn, br *bufio.Reader, host string)) {
 	t.Helper()
 	certPEM, keyPEM := generateTestCert(t)
@@ -95,16 +90,15 @@ func writePostHead(t *testing.T, client net.Conn, host string, length int64) {
 	}
 }
 
-// A server that refuses a body it does not read must not leave the client
-// without the answer, or without the time to read it (HTTP-18).
+// HTTP-18: a server that refuses a body it does not read must not leave the client without the answer.
 func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	const size = 16 << 20
 	upload := make(chan int64)
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
-		stalled := <-upload // the client's writer has stalled, so ours has too
+		stalled := <-upload
 		_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nrefused")
 		time.Sleep(200 * time.Millisecond)
-		n, _ := io.Copy(io.Discard, br) // ends when the proxy closes
+		n, _ := io.Copy(io.Discard, br)
 		if n > stalled {
 			t.Errorf("the server got %d octets, but the client had sent only %d before the answer", n, stalled)
 		}
@@ -143,9 +137,6 @@ func TestUploadStopsAtAnEarlyError(t *testing.T) {
 	})
 }
 
-// A server may answer with success before it has read the body, and may need
-// its answer read to read on. An echo of a body larger than all the socket
-// buffers shows both. The connections stay usable.
 func TestUploadGoesOnBesideASuccessfulAnswer(t *testing.T) {
 	body := bytes.Repeat([]byte("0123456789abcdef"), 1<<20)
 	var requests atomic.Int64
@@ -172,7 +163,6 @@ func TestUploadGoesOnBesideASuccessfulAnswer(t *testing.T) {
 	})
 }
 
-// The whole answer can come first, and the body after it.
 func TestUploadFinishesAfterTheAnswer(t *testing.T) {
 	const body = "the rest of the body"
 	received := make(chan string, 1)
@@ -195,8 +185,6 @@ func TestUploadFinishesAfterTheAnswer(t *testing.T) {
 	})
 }
 
-// An error that answers a complete request is no reason to close, however
-// soon it comes.
 func TestUploadErrorAfterTheBodyKeepsConnections(t *testing.T) {
 	serve := func(conn net.Conn, _ *bufio.Reader, req *http.Request) bool {
 		if _, err := io.Copy(io.Discard, req.Body); err != nil {
@@ -215,8 +203,6 @@ func TestUploadErrorAfterTheBodyKeepsConnections(t *testing.T) {
 	})
 }
 
-// The end of the server stops the upload, even while the client is silent. An
-// answer that it sent before is still relayed.
 func TestUploadStopsWhenTheServerCloses(t *testing.T) {
 	for _, answered := range []bool{false, true} {
 		t.Run(fmt.Sprintf("answered=%t", answered), func(t *testing.T) {
@@ -239,8 +225,6 @@ func TestUploadStopsWhenTheServerCloses(t *testing.T) {
 	}
 }
 
-// -response-timeout limits the gaps in an early error, but not the time in
-// which the client sends its body.
 func TestUploadErrorBodyTimesOut(t *testing.T) {
 	const timeout = 200 * time.Millisecond
 	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
@@ -264,15 +248,10 @@ func TestUploadErrorBodyTimesOut(t *testing.T) {
 	})
 }
 
-// A server may end its own side after a success and still read. When it has
-// gone, the upload of a silent client ends too and gives its place back.
 func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 	const body = "the rest of the body"
 	for _, reads := range []bool{true, false} {
 		t.Run(fmt.Sprintf("reads=%t", reads), func(t *testing.T) {
-			// The routes run at the same time, so each server has a channel of its
-			// own. A route that took another one's result would end early and
-			// close its server in the middle of the body.
 			var servers sync.Map
 			received := func(addr string) chan string {
 				ch, _ := servers.LoadOrStore(addr, make(chan string, 1))
@@ -316,12 +295,10 @@ func TestUploadAfterTheServerEndsASuccess(t *testing.T) {
 	}
 }
 
-// A client may end its side in the middle of the body and still read. The
-// server must learn that no more will come, and the client gets all it sends.
 func TestUploadCutByTheClientKeepsTheAnswer(t *testing.T) {
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 		_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc")
-		_, _ = io.Copy(io.Discard, br) // ends with the upload
+		_, _ = io.Copy(io.Discard, br)
 		_, _ = io.WriteString(conn, "def")
 		return false
 	}
@@ -349,18 +326,14 @@ func TestUploadCutByTheClientKeepsTheAnswer(t *testing.T) {
 	})
 }
 
-// refuseSlowly starts a refusal during an upload, which the client or the
-// server holds up, and expects the whole of it.
 func refuseSlowly(t *testing.T, timeout, limit time.Duration, finish func(conn net.Conn, br *bufio.Reader)) {
 	t.Helper()
-	// No proxy sends this much before it sees the answer, however late it runs.
-	// After the whole request there would be nothing to stop or to end.
 	const size = 1 << 40
 	for _, stalled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
 			serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 				if stalled {
-					time.Sleep(500 * time.Millisecond) // the body fills all buffers
+					time.Sleep(500 * time.Millisecond)
 				}
 				_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nref")
 				finish(conn, br)
@@ -390,22 +363,20 @@ func refuseSlowly(t *testing.T, timeout, limit time.Duration, finish func(conn n
 	}
 }
 
-// A server may read to the end of the request before it completes a refusal. If
-// it falls silent, it must learn that no more of the body comes.
 func TestUploadRefusedByAServerThatReadsOn(t *testing.T) {
 	for _, timeout := range []time.Duration{0, 2 * time.Second} {
 		t.Run(fmt.Sprintf("timeout=%v", timeout), func(t *testing.T) {
 			t.Parallel()
 			refuseSlowly(t, timeout, lingerTimeout+3*time.Second, func(conn net.Conn, br *bufio.Reader) {
-				_, _ = io.Copy(io.Discard, br) // ends with the upload
+				_, _ = io.Copy(io.Discard, br)
 				_, _ = io.WriteString(conn, "used")
 			})
 		})
 	}
 }
 
-// Other servers take the end of the request for a client that has gone, and drop
-// the rest of the answer. A server that still sends must not see it.
+// Some servers take the end of the request for a client that has gone, and drop
+// the rest of the answer.
 func TestUploadRefusalIsNotCutOff(t *testing.T) {
 	refuseSlowly(t, 0, 5*time.Second, func(conn net.Conn, br *bufio.Reader) {
 		go func() {
@@ -419,8 +390,7 @@ func TestUploadRefusalIsNotCutOff(t *testing.T) {
 	})
 }
 
-// The client could not tell the end of such a refusal from a cut, so the server
-// does not see our end, however long it is silent.
+// RFC 9112 §8
 func TestUploadRefusalWithoutLengthIsNotCutOff(t *testing.T) {
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 		_, _ = io.WriteString(conn, "HTTP/1.1 413 Content Too Large\r\nConnection: close\r\n\r\nref")
@@ -446,7 +416,6 @@ func TestUploadRefusalWithoutLengthIsNotCutOff(t *testing.T) {
 	})
 }
 
-// A blocked end of the request must not hold back the answer.
 func TestReadGoesOnBesideABlockedEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		server, peer := net.Pipe()
@@ -465,9 +434,6 @@ func TestReadGoesOnBesideABlockedEnd(t *testing.T) {
 	})
 }
 
-// A client that has gone ends the exchange, also if its upload is stuck on a
-// server that has stopped reading and the head of the answer is the first thing
-// that cannot be delivered.
 func TestUploadStuckWhenTheClientGoes(t *testing.T) {
 	begun, gone, ended := make(chan struct{}, 1), make(chan struct{}, 1), make(chan error, 1)
 	head := "HTTP/1.1 200 OK\r\nX-Pad: " + strings.Repeat("p", 2*responseBufferSize) + "\r\nContent-Length: 1000000\r\n\r\n"
@@ -509,10 +475,7 @@ func TestUploadStuckWhenTheClientGoes(t *testing.T) {
 	})
 }
 
-// A 407 decides the outcome even if the server closed during the upload.
 func TestUploadCutByA407(t *testing.T) {
-	// The head must fit the first window of a connection with small packets. The
-	// reset that follows it would drop the rest.
 	serve := func(conn net.Conn, _ *bufio.Reader, _ *http.Request) bool {
 		_, _ = io.WriteString(conn, "HTTP/1.1 407 Proxy Authentication Required\r\nX-Pad: "+strings.Repeat("p", 8<<10)+"\r\nContent-Length: 0\r\n\r\n")
 		return false
@@ -538,8 +501,6 @@ func TestUploadCutByA407(t *testing.T) {
 	}
 }
 
-// A final answer before the first octet of the body ends an exchange with an
-// expectation, whether or not the server has asked for the body.
 func TestUploadNotBegunAfterContinue(t *testing.T) {
 	serve := func(conn net.Conn, br *bufio.Reader, _ *http.Request) bool {
 		_, _ = io.WriteString(conn, "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 5\r\n\r\nmoved")
@@ -559,8 +520,7 @@ func TestUploadNotBegunAfterContinue(t *testing.T) {
 	})
 }
 
-// HTTP-14 asks what the proxy has taken from the client, whether or not the
-// server took it too.
+// HTTP-14: the body count is what the client sent, whether or not the server took it.
 func TestFastBodyCountsWhatTheClientSent(t *testing.T) {
 	pair := func() (net.Conn, net.Conn) {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -579,7 +539,7 @@ func TestFastBodyCountsWhatTheClientSent(t *testing.T) {
 		t.Cleanup(func() { _, _ = a.Close(), b.Close() })
 		return a, b
 	}
-	for _, size := range []int{5, 32 << 20} { // the larger one is spliced
+	for _, size := range []int{5, 32 << 20} {
 		client, clientSide := pair()
 		_, serverSide := pair()
 		server := newResponseConn(serverSide, 0)

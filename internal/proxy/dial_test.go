@@ -46,8 +46,6 @@ func TestFallbackUsesRemainingSetupTime(t *testing.T) {
 	})
 }
 
-// Both listeners can accept the first connection immediately. The other
-// family should see no unused connection, even when the name has both records.
 func TestDialOneConnectionWhenBothFamiliesReady(t *testing.T) {
 	v4, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {

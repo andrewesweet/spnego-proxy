@@ -17,8 +17,6 @@ const (
 	upstream407ProxyStatus  = "spnego-proxy; error=proxy_internal_error; received-status=407"
 )
 
-// start407Server starts an upstream that answers every request with the
-// contract's 407 response and counts requests across all connections.
 func start407Server(t *testing.T, requests *atomic.Int64) *rawTCPServer {
 	t.Helper()
 	return startRawTCPServer(t, func(conn net.Conn) {
@@ -48,9 +46,6 @@ func assertUpstream407Response(t *testing.T, raw []byte, closeConn bool) {
 	}
 }
 
-// TestUpstream407Get checks that an upstream 407, which rejects this proxy's
-// own credentials, reaches the client as a 502, is not retried, and leaves a
-// complete HTTP/1.1 GET connection reusable under HTTP-14.
 func TestUpstream407Get(t *testing.T) {
 	var requests atomic.Int64
 	upstream := start407Server(t, &requests)
@@ -69,15 +64,11 @@ func TestUpstream407Get(t *testing.T) {
 	}
 }
 
-// TestUpstream407RefreshesOnlyAfterAToken checks that a 407 makes the proxy
-// fetch a new service ticket only if the request carried a token. Later requests
-// on a kept connection carry none, so their 407 says nothing about the ticket
-// (BREAKER-16).
 func TestUpstream407RefreshesOnlyAfterAToken(t *testing.T) {
 	const get = "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
 	for _, tc := range []struct {
 		name     string
-		accepted int // requests that get a 200 before the 407
+		accepted int
 		last     string
 		tickets  int
 	}{
@@ -90,7 +81,6 @@ func TestUpstream407RefreshesOnlyAfterAToken(t *testing.T) {
 			tgs := &asExchangeCounter{re: regexp.MustCompile(`TGS_REQ from=[^ ]+: selected enctype`)}
 			kdc.Logger.SetOutput(io.MultiWriter(as, tgs))
 			provider := newLockoutProvider(t, kdc, writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600))
-			// The first token of a new ticket never causes a refresh.
 			if _, err := provider.GetToken(); err != nil {
 				t.Fatal(err)
 			}
@@ -133,7 +123,6 @@ func TestUpstream407RefreshesOnlyAfterAToken(t *testing.T) {
 			if carried := <-tokens; carried != (tc.accepted == 0) {
 				t.Fatalf("the refused request carried a token: %t", carried)
 			}
-			// A refresh starts before the answer and runs beside it.
 			provider.mu.Lock()
 			flight := provider.flight
 			provider.mu.Unlock()
@@ -147,7 +136,6 @@ func TestUpstream407RefreshesOnlyAfterAToken(t *testing.T) {
 	}
 }
 
-// TestUpstream407Connect requires one retry, then a local 502.
 func TestUpstream407Connect(t *testing.T) {
 	var requests atomic.Int64
 	upstream := start407Server(t, &requests)
@@ -166,9 +154,6 @@ func TestUpstream407Connect(t *testing.T) {
 	}
 }
 
-// TestUpstream407DirectOriginRelayed checks that a 407 from a direct
-// -noproxy origin is relayed as 407, because that origin never saw the proxy's
-// credentials.
 func TestUpstream407DirectOriginRelayed(t *testing.T) {
 	type originRequest struct {
 		proxyAuthorization string

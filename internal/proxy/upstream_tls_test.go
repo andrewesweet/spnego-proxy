@@ -23,10 +23,7 @@ import (
 	"time"
 )
 
-// observedWriteConn records the writes that reach the transport and whether any
-// of them ran after the tunnel marked its write side closed. It pins the order
-// of upstreamTLSConn.CloseWrite: the close_notify alert must be written while
-// the tunnel's write deadline still applies.
+// The close_notify alert must be written while the tunnel's write deadline applies.
 type observedWriteConn struct {
 	net.Conn
 	transport        *tunnelConn
@@ -300,8 +297,6 @@ func TestTunnelTLSRecordProgressAfterHalfClose(t *testing.T) {
 		if err := client.CloseWrite(); err != nil {
 			t.Fatal(err)
 		}
-		// No read deadline here: tunnelConn.Read arms the tunnel's idle-clock
-		// deadline on every read, so the clock alone bounds this test.
 		start := time.Now()
 		got, err := io.ReadAll(client)
 		if err != nil || string(got) != payload {
@@ -406,7 +401,6 @@ func TestUpstreamTLSConnection(t *testing.T) {
 
 	ctx := t.Context()
 
-	// Accept one connection and respond with 200 OK.
 	go func() {
 		conn, err := tlsListener.Accept()
 		if err != nil {
@@ -414,7 +408,6 @@ func TestUpstreamTLSConnection(t *testing.T) {
 		}
 		defer func() { _ = conn.Close() }()
 
-		// Unblock blocking I/O when the test context is cancelled.
 		go func() {
 			<-ctx.Done()
 			_ = conn.SetDeadline(time.Now())
@@ -437,7 +430,6 @@ func TestUpstreamTLSConnection(t *testing.T) {
 		_ = resp.Write(conn)
 	}()
 
-	// Write CA cert to temp file.
 	caFile := filepath.Join(t.TempDir(), "ca.pem")
 	if err := os.WriteFile(caFile, certPEM, 0o600); err != nil {
 		t.Fatal(err)
@@ -475,8 +467,6 @@ func TestUpstreamPlainTCPDefault(t *testing.T) {
 	assertStatusCode(t, resp, http.StatusOK)
 }
 
-// Only the issuing intermediate is trusted. Neither the root nor any
-// intermediate certificate is supplied alongside the leaf during verification.
 func TestUpstreamIssuingCAAndWildcard(t *testing.T) {
 	issue := func(name string, serial int64, isCA bool, parent *x509.Certificate, signer *ecdsa.PrivateKey) (*x509.Certificate, *ecdsa.PrivateKey) {
 		t.Helper()

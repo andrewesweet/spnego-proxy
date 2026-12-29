@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// sendThrough sends one request to a proxy in front of origin, on the upstream
-// route or the -noproxy direct route, and returns the client connection.
 func sendThrough(t *testing.T, origin, method string, direct bool) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp", startInterimProxy(t, origin, direct))

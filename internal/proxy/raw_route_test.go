@@ -6,8 +6,6 @@ import (
 	"time"
 )
 
-// forEachRoute runs test with a client connected to a proxy that sends
-// requests for server to it as the upstream proxy, and then directly.
 func forEachRoute(t *testing.T, server string, test func(t *testing.T, client net.Conn, direct bool)) {
 	t.Helper()
 	for _, route := range []string{"upstream", "direct"} {

@@ -15,9 +15,6 @@ const (
 	responseLostProxyStatus = "spnego-proxy; error=connection_terminated"
 )
 
-// TestResponseLostBeforeFirstByte checks that a server that closes or resets
-// the connection instead of answering is reported as a lost connection, and not
-// as a malformed response.
 func TestResponseLostBeforeFirstByte(t *testing.T) {
 	for _, reset := range []bool{false, true} {
 		for _, route := range []string{"via upstream", "direct noproxy", "CONNECT"} {

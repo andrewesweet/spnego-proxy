@@ -12,8 +12,6 @@ import (
 	"time"
 )
 
-// TestRequestBodyStreamed checks that the first part of a request body reaches
-// the server while the client still holds back the rest.
 func TestRequestBodyStreamed(t *testing.T) {
 	certPEM, keyPEM := generateTestCert(t)
 	cert, err := tls.X509KeyPair(certPEM, keyPEM)

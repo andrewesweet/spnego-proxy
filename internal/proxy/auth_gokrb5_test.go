@@ -7,8 +7,6 @@ import (
 	"testing"
 )
 
-// minimalKrb5Conf is a minimal krb5.conf sufficient to construct a client
-// without hitting the network.
 const minimalKrb5Conf = `[libdefaults]
   default_realm = TEST.REALM
 [realms]
@@ -17,9 +15,6 @@ const minimalKrb5Conf = `[libdefaults]
   }
 `
 
-// newTestGokrb5TokenProvider creates a Gokrb5TokenProvider configured against
-// a local-only krb5.conf with no reachable KDC, suitable for testing lifecycle
-// and error paths without a KDC.
 func newTestGokrb5TokenProvider(t *testing.T) *Gokrb5TokenProvider {
 	t.Helper()
 	p, err := NewGokrb5TokenProvider("user", "TEST.REALM", writeTempKrb5Conf(t), writePasswordFile(t, "pass", 0o600), "proxy.test:3128", "HTTP/proxy.test", false)
@@ -29,10 +24,7 @@ func newTestGokrb5TokenProvider(t *testing.T) *Gokrb5TokenProvider {
 	return p
 }
 
-// writePasswordFile creates a temporary file with the given content and
-// permissions, returning its path. It uses os.Chmod after writing to set
-// the exact permissions regardless of the process umask. The file is
-// automatically removed when the test finishes.
+// os.Chmod sets the exact mode regardless of umask.
 func writePasswordFile(t *testing.T, content string, perm os.FileMode) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -46,8 +38,6 @@ func writePasswordFile(t *testing.T, content string, perm os.FileMode) string {
 	return path
 }
 
-// writeTempKrb5Conf writes minimalKrb5Conf to a temporary file and returns
-// its path, cleaned up automatically when the test finishes.
 func writeTempKrb5Conf(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -57,10 +47,6 @@ func writeTempKrb5Conf(t *testing.T) string {
 	}
 	return path
 }
-
-// ---------------------------------------------------------------------------
-// getPassword tests
-// ---------------------------------------------------------------------------
 
 func TestGetPasswordReadsFile(t *testing.T) {
 	path := writePasswordFile(t, "s3cret", 0o600)
@@ -152,12 +138,11 @@ func TestGetPasswordAcceptsSecurePermissions(t *testing.T) {
 }
 
 func TestGetPasswordEnforcesSizeLimit(t *testing.T) {
-	// The limit counts the raw file, line ending included. A longer file is
-	// refused: a password cut to the limit would only fail at the KDC.
+	// The limit counts the raw file, line ending included.
 	const maxSize = 4096
 	for _, tt := range []struct {
 		name, content string
-		wantLen       int // 0: refused
+		wantLen       int
 	}{
 		{"at the limit", strings.Repeat("A", maxSize), maxSize},
 		{"at the limit with a line ending", strings.Repeat("A", maxSize-1) + "\n", maxSize - 1},
@@ -190,8 +175,6 @@ func TestGetPasswordReturnsErrorForMissingFile(t *testing.T) {
 }
 
 func TestGetPasswordReturnsErrorForNonTerminalStdin(t *testing.T) {
-	// With an empty passwordFile argument, getPassword falls back to reading
-	// from the terminal. In CI (and tests), stdin is not a terminal.
 	_, err := getPassword("")
 	if err == nil {
 		t.Fatal("expected error when stdin is not a terminal")
@@ -200,10 +183,6 @@ func TestGetPasswordReturnsErrorForNonTerminalStdin(t *testing.T) {
 		t.Errorf("error should mention non-terminal stdin, got: %v", err)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// NewGokrb5TokenProvider tests
-// ---------------------------------------------------------------------------
 
 func TestNewGokrb5TokenProviderRequiresConfigAndRealm(t *testing.T) {
 	tests := []struct {
@@ -273,8 +252,6 @@ func TestNewGokrb5TokenProviderInfersSPN(t *testing.T) {
 			}
 			defer func() { _ = p.Close() }()
 
-			// The provider should have been created successfully with the
-			// inferred SPN.
 			wantSPN := "HTTP/" + tt.wantHost
 			if p.spn != wantSPN {
 				t.Errorf("inferred SPN = %q, want %q", p.spn, wantSPN)
@@ -287,8 +264,6 @@ func TestNewGokrb5TokenProviderNormalizesExplicitSPN(t *testing.T) {
 	cfgFile := writeTempKrb5Conf(t)
 	pwFile := writePasswordFile(t, "pass", 0o600)
 
-	// Providing an SPN with '@' separator should still succeed — the
-	// constructor normalizes it to '/' for gokrb5.
 	p, err := NewGokrb5TokenProvider("user", "TEST.REALM", cfgFile, pwFile, "proxy:3128", "HTTP@proxy.example.com", false)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -318,13 +293,7 @@ func TestNewGokrb5TokenProviderSucceeds(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// GetToken error paths
-// ---------------------------------------------------------------------------
-
 func TestGetTokenReturnsErrorWithInvalidCredentials(t *testing.T) {
-	// A provider constructed with a local-only config and no real KDC
-	// will fail when trying to acquire credentials.
 	p := newTestGokrb5TokenProvider(t)
 	defer func() { _ = p.Close() }()
 
@@ -332,7 +301,6 @@ func TestGetTokenReturnsErrorWithInvalidCredentials(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error from GetToken with invalid credentials")
 	}
-	// The error should come from credential acquisition or context init.
 	if !strings.Contains(err.Error(), "could not") {
 		t.Errorf("unexpected error message: %v", err)
 	}
@@ -350,16 +318,11 @@ func TestGetPasswordBytesCanBeZeroed(t *testing.T) {
 	if string(pw) != "secret" {
 		t.Fatalf("want %q, got %q", "secret", pw)
 	}
-	// Zero it — must not panic.
 	clear(pw)
 	if string(pw) != "\x00\x00\x00\x00\x00\x00" {
 		t.Error("password bytes were not zeroed")
 	}
 }
-
-// ---------------------------------------------------------------------------
-// Close tests (pre-existing)
-// ---------------------------------------------------------------------------
 
 func TestGokrb5TokenProviderCloseStopsAcquisition(t *testing.T) {
 	p := newTestGokrb5TokenProvider(t)
@@ -374,19 +337,15 @@ func TestGokrb5TokenProviderCloseStopsAcquisition(t *testing.T) {
 func TestGokrb5TokenProviderCloseIsIdempotent(t *testing.T) {
 	p := newTestGokrb5TokenProvider(t)
 
-	// First close should succeed.
 	if err := p.Close(); err != nil {
 		t.Fatalf("first Close() returned error: %v", err)
 	}
 
-	// Second close must not panic or return an error.
 	if err := p.Close(); err != nil {
 		t.Fatalf("second Close() returned error: %v", err)
 	}
 }
 
-// TestGokrb5TokenProviderCloseZeroesTypedPassword pins that the password kept
-// for a rebuild from terminal input is cleared by Close.
 func TestGokrb5TokenProviderCloseZeroesTypedPassword(t *testing.T) {
 	p := newTestGokrb5TokenProvider(t)
 	p.passwordFile = ""

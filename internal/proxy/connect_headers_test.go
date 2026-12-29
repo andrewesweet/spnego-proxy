@@ -35,7 +35,6 @@ func TestConnectAgreementHeaders(t *testing.T) {
 			}
 			out = conn.written.Bytes()
 		}
-		// Inspect the wire fields before net/http processes any framing.
 		r := textproto.NewReader(bufio.NewReader(bytes.NewReader(out)))
 		status, err := r.ReadLine()
 		if err != nil || status != "HTTP/1.1 200 OK" {

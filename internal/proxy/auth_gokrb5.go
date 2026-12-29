@@ -24,55 +24,35 @@ import (
 	"golang.org/x/term"
 )
 
-// passwordRejectWarnInterval rate-limits the warning that logins are refused
-// after the KDC rejected the configured password. The rejection is terminal
-// until the password file changes, so a warning per request would only add log
-// noise while the condition persists.
 const passwordRejectWarnInterval = 5 * time.Minute
 
-// isPasswordRejection reports whether err is the KDC rejecting the configured
-// password, as opposed to a transient failure such as an unreachable KDC.
 func isPasswordRejection(err error) bool {
 	var problem messages.KRBError
 	return errors.As(err, &problem) && problem.ErrorCode == errorcode.KDC_ERR_PREAUTH_FAILED
 }
 
 // Gokrb5TokenProvider uses the pure-Go gokrb5 library for SPNEGO token acquisition.
-// This is the fallback path used on non-macOS platforms or when -user is specified.
-//
-// A single request-driven attempt obtains tickets for all waiting clients.
-// A usable service ticket remains available throughout a refresh. The client
-// used to verify a login holds password strings that Go cannot reliably erase.
 type Gokrb5TokenProvider struct {
-	// Construction inputs for replacing a missing or near-expiry cached TGT.
 	user         string
 	realm        string
 	cfg          *config.Config
-	resolver     *net.Resolver // nil uses Go's default resolver
+	resolver     *net.Resolver
 	spn          string
 	passwordFile string
 	settings     []func(*client.Settings)
 
-	mu         sync.Mutex
-	guard      ticketGuard
-	flight     *ticketAttempt
-	fileDone   chan struct{} // one file read shared by attempts and the warning timer
-	tgt        *heldTicket
-	service    *serviceTicket
-	generation uint64
-	// stamps numbers the authenticators across ticket replacements.
-	stamps stampSequence
-	clock  func() time.Time // nil uses the system clock
-	// stdinPassword holds the password when it was typed at a terminal
-	// (-password-file omitted): there is no file to re-read, so the provider
-	// keeps it for the lifetime of the process.
+	mu            sync.Mutex
+	guard         ticketGuard
+	flight        *ticketAttempt
+	fileDone      chan struct{}
+	tgt           *heldTicket
+	service       *serviceTicket
+	generation    uint64
+	stamps        stampSequence
+	clock         func() time.Time
 	stdinPassword []byte
 	closed        bool
 
-	// passwordRejected records that the KDC rejected the configured password.
-	// rejectedFingerprint is a keyed HMAC of the rejected password. A random
-	// per-provider key prevents offline guessing from the fingerprint alone;
-	// this is a transient change detector, not a stored password verifier.
 	passwordRejected    bool
 	correctionLogged    bool
 	fingerprintKey      [sha256.Size]byte
@@ -138,8 +118,7 @@ func readPasswordFile(passwordFile string, deadline time.Time) ([]byte, error) {
 	return bytes.TrimRight(password, "\r\n"), nil
 }
 
-// Keep the recovery boundary around the library parser alone. Startup
-// must fail before asking for a password if the configuration is invalid.
+// loadKerberosConfig recovers a panic from the library parser.
 func loadKerberosConfig(path string) (_ *config.Config, err error) {
 	defer func() {
 		if recover() != nil {
@@ -177,9 +156,6 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 		return nil, errors.New("default_tgs_enctypes has no supported encryption types (use space-separated names)")
 	}
 
-	// Read the password once at start-up so a missing file, insecure
-	// permissions, or a non-terminal stdin fail here rather than on the first
-	// request.
 	passwd, err := getPassword(passwordFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get password: %w", err)
@@ -206,11 +182,9 @@ func NewGokrb5TokenProvider(user, realm, cfgFile, passwordFile, proxy, explicitS
 	_, _ = rand.Read(start[:])
 	p.stamps.start = int(binary.BigEndian.Uint32(start[:]) % microsecondsPerSecond)
 	if passwordFile == "" {
-		// Nothing to re-read: keep the typed password for future logins.
 		p.stdinPassword = passwd
 	} else {
-		// Zeroing the start-up validation copy narrows the window in which
-		// plaintext credentials exist in process memory (CWE-316).
+		// CWE-316: drop the start-up validation copy early.
 		clear(passwd)
 	}
 	return p, nil
@@ -227,9 +201,7 @@ func (p *Gokrb5TokenProvider) GetToken() (string, error) {
 	return g.token, err
 }
 
-// tgtRefreshDeadline is when a cached TGT should be replaced: 5/6 through its
-// lifetime, the point gokrb5's own session logic treats as needing renewal, so
-// the cached client is replaced before its ticket stops being usable.
+// tgtRefreshDeadline is 5/6 through the TGT lifetime, where gokrb5 treats it as needing renewal.
 func tgtRefreshDeadline(part messages.EncKDCRepPart) time.Time {
 	lifetime := part.EndTime.Sub(part.AuthTime)
 	if part.AuthTime.IsZero() || lifetime <= 0 {
@@ -238,17 +210,12 @@ func tgtRefreshDeadline(part messages.EncKDCRepPart) time.Time {
 	return part.EndTime.Add(-lifetime / 6)
 }
 
-// passwordFingerprint detects password changes without keeping the password
-// or an unkeyed digest that could be tested against a password dictionary.
 func (p *Gokrb5TokenProvider) passwordFingerprint(passwd []byte) [sha256.Size]byte {
 	mac := hmac.New(sha256.New, p.fingerprintKey[:])
 	_, _ = mac.Write(passwd)
 	return [sha256.Size]byte(mac.Sum(nil))
 }
 
-// rejectPassword records that the KDC rejected the password whose HMAC is
-// fingerprint, starts periodic warnings, and stops further logins until the
-// effective password changes.
 func (p *Gokrb5TokenProvider) rejectPassword(fingerprint [sha256.Size]byte) {
 	p.passwordRejected = true
 	p.correctionLogged = false
@@ -263,7 +230,6 @@ func (p *Gokrb5TokenProvider) rejectPassword(fingerprint [sha256.Size]byte) {
 	go p.repeatPasswordRejectionWarnings(p.rejectWarnTicker, p.rejectWarnStop)
 }
 
-// warnPasswordRejected logs that logins are refused.
 func (p *Gokrb5TokenProvider) warnPasswordRejected() {
 	slog.Warn("KDC rejected the configured password; refusing Kerberos logins until the password changes",
 		"password_source", p.passwordSource(), "recheck_interval", passwordRejectWarnInterval.String())
@@ -275,8 +241,6 @@ func (p *Gokrb5TokenProvider) repeatPasswordRejectionWarnings(ticker *time.Ticke
 		case <-stop:
 			return
 		case <-ticker.C:
-			// The file can block. Recheck the mark under the lock once
-			// the read has finished, including after Close.
 			pass, _ := p.attemptPassword(context.Background())
 			p.mu.Lock()
 			if !p.closed && p.passwordRejected {
@@ -292,7 +256,6 @@ func (p *Gokrb5TokenProvider) repeatPasswordRejectionWarnings(ticker *time.Ticke
 	}
 }
 
-// A file edit does not erase the mark. The old value may return.
 func (p *Gokrb5TokenProvider) logCorrection() {
 	if !p.correctionLogged {
 		slog.Info("password changed; resuming Kerberos logins", "password_source", p.passwordSource())
@@ -300,7 +263,6 @@ func (p *Gokrb5TokenProvider) logCorrection() {
 	}
 }
 
-// passwordSource names where the password comes from, for logs and errors.
 func (p *Gokrb5TokenProvider) passwordSource() string {
 	if p.passwordFile == "" {
 		return "terminal input at start-up"
@@ -308,9 +270,7 @@ func (p *Gokrb5TokenProvider) passwordSource() string {
 	return "password file"
 }
 
-// Close stops further token acquisition, destroys the cached ticket client, and
-// zeroes any password typed at a terminal. It is idempotent and safe for
-// concurrent use.
+// Close stops further token acquisition and releases resources.
 func (p *Gokrb5TokenProvider) Close() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()

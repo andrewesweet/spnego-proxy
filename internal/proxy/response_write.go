@@ -24,9 +24,8 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 		resp.TransferEncoding = nil
 	}
 	endsWithConnection := resp.ContentLength < 0 && len(resp.TransferEncoding) == 0
-	// Arm the reset before sending a close-delimited CONNECT refusal.
-	// At the drain deadline even process exit can close the socket
-	// before this goroutine sees a read or write failure.
+	// If the process exits here, the kernel closes the socket: with a reset only if
+	// that was set before.
 	tc, tcp := transportOf(conn).(*net.TCPConn)
 	armed := tcp && endsWithConnection && resp.Request.Method == http.MethodConnect
 	if armed {
@@ -55,10 +54,8 @@ func endsAtHead(resp *http.Response) bool {
 		resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusNotModified
 }
 
-// writeResponseHead writes a response that has no body. Response.Write cannot
-// do it: it drops the Content-Length of a 304, sends a last chunk after a
-// chunked 204 or 304, and announces a close for a HEAD response without
-// Content-Length. The caller must have validated the header bytes.
+// writeResponseHead writes a response that has no body. Response.Write
+// mishandles 304, chunked 204 or 304, and HEAD without Content-Length.
 func writeResponseHead(w io.Writer, resp *http.Response, withLength bool) error {
 	code := strconv.Itoa(resp.StatusCode)
 	reason := strings.TrimPrefix(strings.TrimPrefix(resp.Status, code), " ")

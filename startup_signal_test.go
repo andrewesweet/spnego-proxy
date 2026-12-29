@@ -14,10 +14,7 @@ import (
 	"time"
 )
 
-// TestSignalDuringStartDrains sends SIGTERM as soon as the listener accepts
-// connections. The proxy's stderr is a full pipe, so the proxy waits in the
-// write of its "listening" line, however fast the machine is. That must be its
-// first line: without -spn it would log earlier, and never listen.
+// The full stderr pipe keeps the proxy in the write of its first line.
 func TestSignalDuringStartDrains(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows has no SIGTERM")
@@ -55,7 +52,7 @@ func TestSignalDuringStartDrains(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { // for a test that fails early
+	defer func() {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 	}()

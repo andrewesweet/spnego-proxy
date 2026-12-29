@@ -26,8 +26,6 @@ func holdPasswordRead(t *testing.T, file string) *os.File {
 	return pipe
 }
 
-// Hold a file read in the kernel, not the KDC. A refresh must leave the
-// held service usable and shutdown must not need the writer to finish.
 func TestBlockedPasswordRefresh(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	file := writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600)
@@ -104,8 +102,7 @@ func TestOpenBreakerDoesNotWaitForBlockedFile(t *testing.T) {
 	}
 }
 
-// An open breaker says "wait", but waiting does not bring a password. The
-// first row of BREAKER-13 comes first, unless a TGT is held.
+// BREAKER-13: an open breaker reports a missing password first, unless a TGT is held.
 func TestOpenBreakerNamesMissingPassword(t *testing.T) {
 	for _, tc := range []struct {
 		name, content string
@@ -221,8 +218,7 @@ func TestPasswordPipeDiscardsIncompleteRead(t *testing.T) {
 	}
 }
 
-// A shell password helper closes the pipe between writes. Login needs
-// one value for admission and another for the proof.
+// A shell password helper closes the pipe between writes; login reads it twice.
 func TestPasswordPipeBetweenWrites(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	password := kdc.Principals[testKDCUser].Password

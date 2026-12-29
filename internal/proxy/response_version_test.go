@@ -7,8 +7,7 @@ import (
 	"testing"
 )
 
-// TestResponseCarriesOwnVersion checks RFC 9112 §2.3: a proxy sends its own HTTP
-// version in a message it forwards, while Via names the version it received.
+// RFC 9112 §2.3: a proxy sends its own HTTP version; Via names the version received.
 func TestResponseCarriesOwnVersion(t *testing.T) {
 	for name, framing := range map[string]string{
 		"length":              "Content-Length: 5\r\n",

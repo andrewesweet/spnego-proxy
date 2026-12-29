@@ -12,13 +12,11 @@ import (
 	"time"
 )
 
-// readerFunc is a function that reads.
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// lateTickets delays the second write of a TLS 1.3 server, if there is a delay. That
-// one holds the session tickets.
+// lateTickets delays the second write of a TLS 1.3 server, which holds the session tickets.
 type lateTickets struct {
 	net.Conn
 	delay  time.Duration
@@ -37,8 +35,6 @@ func (c *lateTickets) Write(p []byte) (int, error) {
 	return c.Conn.Write(p)
 }
 
-// TUNNEL-16. Only bytes of the tunnel are progress. A TLS record that carries none
-// must not set the idle clock back, whoever sends it.
 func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 	const timeout, event = 5 * time.Second, 3 * time.Second
 	for _, tc := range []struct {
@@ -112,7 +108,6 @@ func TestTLSRecordsWithoutTunnelBytesAreNoProgress(t *testing.T) {
 	}
 }
 
-// The boundaries of the records are the same however the bytes arrive.
 func TestTLSRecordBoundaries(t *testing.T) {
 	var stream []byte
 	ends := map[int]bool{0: true}

@@ -18,10 +18,6 @@ import (
 	"time"
 )
 
-// startShutdownOrigin answers every request with 200 and a body naming the
-// request path, so keep-alive survives a response and the next request can be
-// observed. before, when non-nil, runs between reading a request and writing
-// its response.
 func startShutdownOrigin(t *testing.T, before func(*http.Request)) string {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -57,9 +53,6 @@ func startShutdownOrigin(t *testing.T, before func(*http.Request)) string {
 	return ln.Addr().String()
 }
 
-// startServeForTest runs the real Serve on a loopback listener with the given
-// drain timeout and returns its address, a shutdown function and a channel
-// closed when Serve returns.
 func startServeForTest(t *testing.T, cfg Config, drainTimeout time.Duration) (addr string, shutdown func(), served <-chan struct{}) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -81,7 +74,6 @@ func startServeForTest(t *testing.T, cfg Config, drainTimeout time.Duration) (ad
 	return ln.Addr().String(), shutdown, servedCh
 }
 
-// waitServe waits for Serve to return within d, reporting how long it took.
 func waitServe(t *testing.T, served <-chan struct{}, d time.Duration) time.Duration {
 	t.Helper()
 	start := time.Now()
@@ -94,7 +86,6 @@ func waitServe(t *testing.T, served <-chan struct{}, d time.Duration) time.Durat
 	}
 }
 
-// bodyRequest writes one absolute-form GET to the client connection.
 func bodyRequest(t *testing.T, conn net.Conn, path string) {
 	t.Helper()
 	if _, err := io.WriteString(conn, "GET http://example.test"+path+" HTTP/1.1\r\nHost: example.test\r\n\r\n"); err != nil {
@@ -102,14 +93,8 @@ func bodyRequest(t *testing.T, conn net.Conn, path string) {
 	}
 }
 
-// TestServeClosesIdleKeepAliveConnectionOnShutdown verifies that a connection
-// idle between requests does not hold shutdown until its read deadline
-// (defect D8): with a 30 s read timeout and a 20 s drain timeout, Serve
-// returns as soon as the connection is closed rather than waiting for either.
+// Defect D8: an idle connection must not hold shutdown.
 func TestServeClosesIdleKeepAliveConnectionOnShutdown(t *testing.T) {
-	// A bodyless response keeps this regression independent of D2: before
-	// that fix, a response with a body already closed the client connection
-	// and let this shutdown test pass without closing an idle connection.
 	origin, _ := keepAliveUpstream(t, 2, func(_ int, _ *http.Request) string {
 		return "HTTP/1.1 204 No Content\r\n\r\n"
 	})
@@ -133,17 +118,13 @@ func TestServeClosesIdleKeepAliveConnectionOnShutdown(t *testing.T) {
 		t.Fatalf("response status = %d, want 204", resp.StatusCode)
 	}
 
-	// The connection is now idle between requests: no request in flight.
 	shutdown()
 	if elapsed := waitServe(t, served, 5*time.Second); elapsed > time.Second {
 		t.Errorf("Serve returned %v after shutdown with only an idle connection; want it to close the idle connection at once", elapsed)
 	}
 }
 
-// TestServeEndsBusyConnectionWithConnectionClose verifies that a connection
-// with a request in flight when shutdown starts is ended after that
-// response, and that the response tells the client so with Connection: close
-// (defect D8), instead of serving further requests until the drain timeout.
+// Defect D8: a busy connection ends with Connection: close after its response.
 func TestServeEndsBusyConnectionWithConnectionClose(t *testing.T) {
 	seen := make(chan struct{})
 	release := make(chan struct{})
@@ -168,8 +149,6 @@ func TestServeEndsBusyConnectionWithConnectionClose(t *testing.T) {
 		t.Fatal("origin did not receive the request")
 	}
 
-	// The request is in flight at the origin, so the session is busy when
-	// shutdown starts.
 	shutdown()
 	close(release)
 
@@ -190,10 +169,7 @@ func TestServeEndsBusyConnectionWithConnectionClose(t *testing.T) {
 		t.Errorf("the response sent during shutdown does not end the connection: want Connection: close")
 	}
 
-	// The connection must end after that response, and a later request on it
-	// must not be served. Writing it may fail with EPIPE or ECONNRESET once the
-	// proxy has closed the connection, which is the expected end of the
-	// exchange; ReadResponse alone decides whether a late response was served.
+	// The write may fail once the proxy closes; ReadResponse decides if a late response came.
 	_, _ = io.WriteString(conn, "GET http://example.test/after HTTP/1.1\r\nHost: example.test\r\n\r\n")
 	if late, err := http.ReadResponse(br, nil); err == nil {
 		_ = late.Body.Close()
@@ -204,9 +180,6 @@ func TestServeEndsBusyConnectionWithConnectionClose(t *testing.T) {
 	}
 }
 
-// failingListener fails every Accept with EMFILE, as accept(2) does when the
-// process has run out of file descriptors. It records the time of every call
-// so a test can measure the delay between retries.
 type failingListener struct {
 	net.Listener
 	stamps chan time.Time
@@ -230,11 +203,7 @@ func (f *failingListener) Accept() (net.Conn, error) {
 	return nil, &net.OpError{Op: "accept", Net: "tcp", Err: syscall.EMFILE}
 }
 
-// TestAcceptBackoffDoublesToMaxAndResets pins the retry schedule: an Accept
-// error is followed by a 5 ms wait, doubling up to a 1 s ceiling, and a
-// successful Accept resets the wait to 5 ms. This is the schedule
-// net/http.Server.Serve uses, and it is what stops a persistent error (EMFILE)
-// from spinning the loop at full speed.
+// 5 ms wait doubling to a 1 s ceiling, as net/http.Server.Serve does.
 func TestAcceptBackoffDoublesToMaxAndResets(t *testing.T) {
 	var b acceptBackoff
 	want := []time.Duration{
@@ -261,12 +230,6 @@ func TestAcceptBackoffDoublesToMaxAndResets(t *testing.T) {
 	}
 }
 
-// TestServeBacksOffOnPersistentAcceptError is the regression test for the
-// accept-loop spin: with a listener that always fails, the loop must keep
-// retrying on the specified doubling schedule. Before the fix the loop retried
-// with no wait at all and managed ~160,000 Accept calls and log lines per 100 ms.
-// Cancellation must also interrupt the capped 1 s wait. Virtual time makes both
-// assertions independent of scheduler load.
 func TestServeBacksOffOnPersistentAcceptError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newFailingListener(t)
@@ -295,8 +258,7 @@ func TestServeBacksOffOnPersistentAcceptError(t *testing.T) {
 			}
 		}
 
-		// Ensure the accept loop is blocked in its capped retry wait before
-		// cancelling; cancellation at the next Accept would miss this path.
+		// Ensure the loop is blocked in the capped wait before cancelling.
 		synctest.Wait()
 		cancel()
 		select {
@@ -307,9 +269,6 @@ func TestServeBacksOffOnPersistentAcceptError(t *testing.T) {
 	})
 }
 
-// TestServeResetsAcceptBackoffAfterSuccess pins the reset half of the
-// schedule through Serve itself: after a successful Accept the next error must
-// wait 5 ms again, not continue the doubled delay.
 func TestServeResetsAcceptBackoffAfterSuccess(t *testing.T) {
 	inner, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -326,9 +285,6 @@ func TestServeResetsAcceptBackoffAfterSuccess(t *testing.T) {
 		<-done
 	}()
 
-	// Six failures, one success, then two more failures. With the wait doubling
-	// from 5 ms the seventh call arrives after 5+10+20+40+80+160 = 315 ms, and
-	// without the reset the next wait would be 320 ms rather than 5 ms.
 	var stamps []time.Time
 	deadline := time.After(5 * time.Second)
 	for len(stamps) < 9 {
@@ -350,8 +306,6 @@ func TestServeResetsAcceptBackoffAfterSuccess(t *testing.T) {
 	}
 }
 
-// scriptedListener fails every Accept except the successAt-th call, which
-// returns an already-closed connection so the accepted handler exits at once.
 type scriptedListener struct {
 	net.Listener
 	calls     atomic.Int64
@@ -484,9 +438,6 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 	}
 }
 
-// gatedConn is a net.Conn whose first Write blocks until the test releases it
-// and records everything written, so a test can start shutdown while a
-// response is being serialized.
 type gatedConn struct {
 	net.Conn // never used: the response write needs only Write
 	started  chan struct{}
@@ -569,7 +520,6 @@ func TestWriteResponseObservesCancellation(t *testing.T) {
 	})
 }
 
-// testResponse is a small response with a body for the write tests.
 func testResponse() *http.Response {
 	const body = "ok"
 	return &http.Response{
@@ -583,9 +533,6 @@ func testResponse() *http.Response {
 	}
 }
 
-// TestServeMaxConnsKeepsTunnelHalfClose verifies that a connection limit does
-// not hide the client connection's CloseWrite: when the upstream ends the
-// tunnel, a client that keeps its own side open must still read EOF.
 func TestServeMaxConnsKeepsTunnelHalfClose(t *testing.T) {
 	const payload = "tunnel data"
 	upstream := newMockConnectUpstream(t, func(_ context.Context, conn net.Conn) {
@@ -613,8 +560,6 @@ func TestServeMaxConnsKeepsTunnelHalfClose(t *testing.T) {
 	}
 }
 
-// TestServeMaxConnsBlocksAtCapacity verifies that a client beyond the limit
-// waits, and is served as soon as a session ends.
 func TestServeMaxConnsBlocksAtCapacity(t *testing.T) {
 	origin := startShutdownOrigin(t, nil)
 	cfg := defaultTestConfig(origin, &stubTokenProvider{token: "tok"})
@@ -655,8 +600,6 @@ func TestServeMaxConnsBlocksAtCapacity(t *testing.T) {
 	_ = resp.Body.Close()
 }
 
-// TestServeStopsAtCapacity verifies that shutdown ends an accept loop that is
-// waiting for a free slot.
 func TestServeStopsAtCapacity(t *testing.T) {
 	origin := startShutdownOrigin(t, nil)
 	cfg := defaultTestConfig(origin, &stubTokenProvider{token: "tok"})

@@ -13,7 +13,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/internal/proxy"
 )
 
-// closingProvider is an authentication source that counts its Close calls.
 type closingProvider struct {
 	closes   int
 	closeErr error
@@ -26,7 +25,6 @@ func (p *closingProvider) Close() error {
 	return p.closeErr
 }
 
-// staticListener exposes a fixed net.Addr for listener classification tests.
 type staticListener struct {
 	addr net.Addr
 }
@@ -35,9 +33,7 @@ func (l staticListener) Accept() (net.Conn, error) { return nil, errors.New("not
 func (l staticListener) Close() error              { return nil }
 func (l staticListener) Addr() net.Addr            { return l.addr }
 
-// TestListenerNeedsRestrictionWarning pins HTTP-11 address classification:
-// loopback listeners never warn, wildcard and other non-loopback bound
-// addresses warn unless an allowlist is configured.
+// HTTP-11: loopback listeners never warn; other addresses warn unless an allowlist is configured.
 func TestListenerNeedsRestrictionWarning(t *testing.T) {
 	allowed := []*net.IPNet{{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(32, 32)}}
 	tests := []struct {
@@ -65,9 +61,6 @@ func TestListenerNeedsRestrictionWarning(t *testing.T) {
 	}
 }
 
-// TestWarnUnrestrictedListenerLogsOnce pins that an unrestricted non-loopback
-// listener emits exactly one JSON WARN line mentioning -allowed-ips, and that
-// loopback or an explicit allowlist emits none.
 func TestWarnUnrestrictedListenerLogsOnce(t *testing.T) {
 	var log bytes.Buffer
 	previous := slog.Default()
@@ -88,8 +81,6 @@ func TestWarnUnrestrictedListenerLogsOnce(t *testing.T) {
 	}
 }
 
-// TestShutdownClosesProvider checks that shutdown closes the authentication
-// source once through the circuit breaker and logs an error of that call.
 func TestShutdownClosesProvider(t *testing.T) {
 	for name, closeErr := range map[string]error{"closed": nil, "close fails": errors.New("credential cache is gone")} {
 		t.Run(name, func(t *testing.T) {
