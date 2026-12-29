@@ -595,7 +595,9 @@ async fn a_client_that_reads_nothing_leaves_most_of_a_body_with_the_server() {
     let copying = tokio::spawn(async move {
         let mut buf = BytesMut::new();
         let mut out = Gather::new(far);
-        let mut source = Source::new(&mut near, &mut buf);
+        let patience = Patience::new(None);
+        let mut alarm = Alarm::default();
+        let mut source = Source::with_patience(&mut near, &mut buf, &patience, &mut alarm);
         let framing = Framing::Length(SIZE as u64);
         copy_body(&mut source, framing, &mut out, Coding::Identity).await
     });
