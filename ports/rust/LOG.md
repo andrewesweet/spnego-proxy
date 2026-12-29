@@ -1310,6 +1310,18 @@ when the old one has closed.
 The version before the review gave 0.850 [0.834, 0.885] and 0.887 [0.865, 0.920], so two runs differ by more than their intervals say.
 The program's own instructions for each request fell from 15,600 to about 6,000.
 
+**The limit: a client that changes a field with each request.** A trace id, a counter or a new cookie makes the head differ from
+the pattern, so the request goes the general way, with the same bytes, limits and log lines as before. The gain is gone, and a
+compare, a copy and up to eight patterns for each connection are lost. After eight patterns in a row that no request
+matched the connection learns no new one. CPU for each request against `2b23a5e`, one core, 64 connections, development machine:
+
+| Head of the client | Always the same | Plus a new `X-Trace-Id` in each request |
+| --- | --- | --- |
+| Only `Host` | 0.900 [0.881, 0.914] | 1.013 [1.001, 1.022] |
+| `Host` and seven fields as from a browser | 0.904 [0.894, 0.920] | 1.031 [1.012, 1.042] |
+
+So such a client pays 1 to 3 %. The load of the lab repeats its fields exactly, and its figures show only the good case.
+
 ### Idea 2: the login key from the library for TLS
 
 `libk5crypto` counts the 4096 rounds with SHA-1 in plain C. `aws-lc` is linked for TLS already and uses the instructions of the
@@ -1326,6 +1338,21 @@ proof, and gives MIT the key in a keytab in memory. MIT wipes it at the end of t
 
 **Result.** The first answer of a new process came after 6.81 ms instead of 10.22, a ratio of 0.688 (medians of 880 starts each). This is
 more than the 1.0 ms that a trial with OpenSSL had promised. The private memory after the login did not change.
+
+### The filter race of round five
+
+`bb86abb` against `2b23a5e` on the laptop, 12 blocks, 95 % intervals. Everything stays.
+
+| Metric | One core | Two cores | One core, LAN delay |
+| --- | --- | --- | --- |
+| S1max, requests/s | 1.242 [1.231, 1.261], 133,800 to 166,800 | | |
+| S1 CPU | 0.939 [0.912, 0.975] | 0.928 [0.919, 0.950] | 0.821 [0.811, 0.850] |
+| S2 CPU | 0.982 [0.969, 1.016] | 0.944 [0.873, 1.004] | not measured |
+| S8 | 0.870 [0.867, 0.877], 19.4 to 16.9 ms | | |
+
+- S3, S4, S6 and the control group of S5 are level.
+- **Worse:** the median echo of S5 rose to 1.156 [1.083, 1.468], 15.0 to 18.4 ms. The rules do not judge it. The cause is not known.
+- S7 and S2 with the LAN delay are missing, because the laptop ran short of memory. The acceptance race covers them.
 
 ### Checks of round five
 
