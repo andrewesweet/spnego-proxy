@@ -552,7 +552,6 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
 pub fn Session.is_settled(s: Session) -> bool {
     if s.stopping || s.client.broken || s.client.deaf || s.server.broken || s.server.deaf { return false }
     if !s.client.rx.is_empty() || !s.server.rx.is_empty() || s.client.eof || s.server.eof { return false }
-    if s.client.waiting() > 0 || s.server.waiting() > 0 { return false }
     s.phase is .Head || (s.phase is .Exchange && !s.answered && s.work[0].upload.done)
 }
 
