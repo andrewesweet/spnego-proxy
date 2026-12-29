@@ -39,6 +39,8 @@ pub shareable extern service Sockets {
     fn splice(from: i32, from_at: u64, to: i32, to_at: u64, most: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn poll(mut one: Polled, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
     fn peer(fd: i32, @ptr mut addr: [u8], mut len: AddrLen) -> i32 = "getpeername";
     fn clock(id: i32, mut at: TimeSpec) -> i32 = "clock_gettime";

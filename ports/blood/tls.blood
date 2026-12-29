@@ -249,3 +249,10 @@ fn Wire.end_tls(mut w: Wire) needs { OpenSsl } {
     OpenSsl.free(w.tls)
     w.tls = 0
 }
+
+fn c_text(b: std.bytes.Bytes) -> str {
+    let end = std.bytes.find_byte(b.view_of(), 0, b.len(), 0)
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b.view_range(0, end))
+    std.bytes.Bytes.into_str_lossy(move out)
+}

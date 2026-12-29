@@ -1,0 +1,18 @@
+namespace proxy
+
+test "an entry for a KDC gives its host and port" {
+    let cases: Vec<(str, str, str)> = [
+        ("kdc.test", "kdc.test", "88"), ("kdc.test:750", "kdc.test", "750"), ("tcp/kdc.test:750", "kdc.test", "750"),
+        ("[::1]", "::1", "88"), ("[::1]:750", "::1", "750"), ("::1", "::1", "88"), ("kdc.test.:88", "kdc.test.", "88"),
+    ]
+    for (entry, host, port) in cases {
+        assert kdc_address(entry) is .Some(at) && at.host == host && at.port == port
+    }
+}
+
+test "an entry that names no server is refused" {
+    for entry in ["", ":88", "[::1", "[::1]88", "kdc.test:123456", "[]:88", "a".repeat(MOST_HOST + 1)] {
+        assert kdc_address(entry) is .None
+    }
+    assert kdc_address("a".repeat(MOST_HOST)) is .Some(_)
+}

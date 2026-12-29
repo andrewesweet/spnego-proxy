@@ -1495,8 +1495,9 @@ upstream each wait for one more round. That is 1.1 s, the same for every client.
 turn. With few ready sockets it still takes one, so that other loops get their part of a
 burst. The review asked whether a busy loop now takes clients from an idle one. It can, if
 they come just before it reaches its listener. But each client wakes every loop, and an
-idle loop gets there first, because it has no turn to finish. In the trace of the new program seven clients came in at once and five a round
-later. All had their answer after about 1.4 s.
+idle loop gets there first, because it has no turn to finish. In the trace of the new
+program seven clients came in at once and five a round later. All had their answer after
+about 1.4 s.
 
 **Clients see it outside the lab too.** 600 downloads ran through one loop on one core of
 the VPS, and 40 clients sent a CONNECT at the same time, five times. The figures come from
@@ -1508,3 +1509,69 @@ a shared machine and show only the size of the effect:
 | Last client | 882 to 989 ms | 263 to 345 ms |
 
 One new client alone gains nothing: it waits about four rounds in both programs.
+
+## 29 December: the C shim is gone
+
+The rule for all ports is now: our own code is in the language of the port, calls to
+libraries included. `krb5_shim.c`, 808 lines of C, went out. No exception was needed.
+
+| File | What it holds |
+| --- | --- |
+| `mit.blood` | the functions of MIT Kerberos, the layouts of its structures and C memory |
+| `krb5.blood` | login, service ticket and what the library holds for each |
+| `contact.blood` | which KDC, its addresses, and the exchange before a deadline |
+| `lookup.blood`, `srv.blood` | lookups in the background, SRV answers and their order |
+| `token.blood` | the AP-REQ in the learned form and the SPNEGO frame |
+
+What Blood 0.0.25 asks for at this border:
+
+- A structure that C writes may hold a pointer only as a plain `u64`. A constant with an
+  `assert` checks the size of each structure when the program is compiled.
+  `tools/layouts.c` compares the places of all fields and the values of all constants with
+  the headers of the machine, and `tools/check_srv.sh` runs it first.
+- A service from C cannot be replaced in a test. So the four calls whose answer decides
+  about a ticket stand in a service of their own, `Krb5Grant`.
+- `std.Unsafe` is not needed. `memcpy`, declared once for each type, reads what a pointer
+  of the library names.
+- A thread that may be cancelled runs a Blood function, but that function must hold
+  nothing. The caller owns the memory and the state of the resolver.
+
+What changed for the user of the proxy: nothing that we know of. The names of a KDC come
+from `getaddrinfo_a` and no longer from a thread of our own. glibc allows 20 lookups at once,
+and a lookup that nobody has begun by its deadline is taken back. The DNS answer is read
+by `srv.blood` and no longer by `libresolv`. A long message of the library stands in the log in
+full and no longer ends after 511 bytes. The limit of 2,048 bytes for a repeated
+authenticator is gone, so users with very long names get cheap tokens too.
+
+**Faults of the first drafts, all repaired.** Blood stops the process where C would go on
+with a wrong value, so each number from outside needs a second look.
+
+- An error code from a KDC outside the known range stopped the process. This was the worst
+  one, because any machine that can answer for the KDC could send it. Such a code now counts
+  as a general error.
+- A ticket close to the limit of 64 KiB could have done the same, because nothing checked the
+  room before a repeated request.
+- A name of 256 bytes in a DNS answer passed. The limit is 255.
+- A reply that was complete only after its deadline counted as good. The review found it.
+- The state of the resolver was opened outside the thread with the deadline. The review
+  found that too.
+
+**The tests.** The cases of `kdc_srv_test.c` are now `kdc_tests.blood`, `srv_tests.blood` and
+`contact_tests.blood`. `mit_tests.blood` checks the place of each field. `check_srv.sh` gives
+the first a KDC, a name server and a file view of their own, so the resolver of glibc is real
+in them too. New is a relay that puts wrong bytes into the answers of the KDC: 1,500 logins
+through it end with an error or a ticket. With `--asan` the tests count leaks as well. Two
+small leaks belong to the library: the key of a password whose answer does not open, and 24
+bytes for an encryption type that it does not know.
+
+26 faults put into the code one by one: 25 fail a test. The one that lives skips the look at
+`SO_ERROR` after a slow connect. The exchange then fails at once and the next server gets its
+turn, but not the next address of the same name. A refusal on loopback comes too fast to test
+it. No test covers the reply after its deadline either.
+
+**The price.** A request with a token takes 34,650 to 34,820 instructions in the release
+build, against 34,430 to 34,510 with the C code, about 1 % more. Callgrind counted 2,000
+requests of one client, twice for each program.
+
+`tools/profile.sh` now tries a scenario again that left no counts. The tunnels of S4 end
+together with the scenario, and the lab could kill the proxy before it had written them.

@@ -1,0 +1,349 @@
+/// Tokens for the upstream: the AP-REQ of RFC 4120 in the SPNEGO frame of RFC 4178. The library
+/// makes the first AP-REQ of a ticket. The later ones repeat its form with a new time, a new
+/// subkey and a new sequence number, which costs a fraction of the library's work.
+namespace proxy
+
+const DER_INTEGER: u8 = 0x02
+const DER_OCTETS: u8 = 0x04
+const DER_TIME: u8 = 0x18
+const DER_SEQUENCE: u8 = 0x30
+const DER_APPLICATION: u8 = 0x60
+const DER_AUTHENTICATOR: u8 = 0x62
+const DER_AP_REQ: u8 = 0x6e
+const DER_FIELD: u8 = 0xa0
+const DER_LONG: u8 = 0x80
+const TIME_LENGTH: u64 = 15
+const SEQUENCE_NUMBER_LENGTH: u64 = 4
+const KRB5_KEYUSAGE_AP_REQ_AUTH: i32 = 11
+
+const TOKEN_ROOM: u64 = 65536
+const TOKEN_WRAP: u64 = 96
+/// The headers and the encryption type inside an AP-REQ.
+const REQUEST_WRAP: u64 = 32
+/// Tokens for one ticket vary in length: DER shortens numbers and a cipher may pad.
+const TOKEN_SPREAD: u64 = 256
+
+/// The SPNEGO mechanism.
+const SPNEGO_OID: [u8; 8] = [0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02]
+/// The Kerberos mechanism and the mark of an AP-REQ, RFC 4121, 4.1.
+const AP_REQ_START: [u8; 13] = [0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02, 0x01, 0x00]
+/// NegTokenInit offers just the Kerberos mechanism, as in RFC 4178.
+const MECHS: [u8; 15] = [0xa0, 0x0d, 0x30, 0x0b, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x12, 0x01, 0x02, 0x02]
+
+/// The form of an AP-REQ for one ticket: the parts that stay the same, and the key for the rest.
+pub struct RequestForm {
+    key: CipherKey
+    request: std.bytes.Bytes
+    etype: std.bytes.Bytes
+    who: std.bytes.Bytes
+    subkey: std.bytes.Bytes
+    seed_len: u64
+    key_len: u64
+}
+
+/// A form that this program does not repeat.
+@derive(Eq, Show, Copy)
+struct Unfamiliar {}
+
+/// A part of a DER message.
+@derive(Copy)
+struct Part { from: u64, to: u64 }
+
+fn Part.len(p: Part) -> u64 { p.to - p.from }
+fn Part.of(p: Part, m: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    out.push_bytes(m.view_range(p.from, p.to))
+    out
+}
+
+/// Takes one element with this tag from the front of `rest`, and gives its body.
+fn Part.take(mut rest: Part, m: std.bytes.Bytes, tag: u8) -> Part fails { Unfamiliar } {
+    if rest.len() < 2 || m.byte(rest.from) != tag { fail Unfamiliar {} }
+    let len = m.byte(rest.from + 1).to_u64()
+    let at = rest.from + 2
+    if len >= DER_LONG.to_u64() {
+        let n = len - DER_LONG.to_u64()
+        if n == 0 || n > 3 || n > rest.to - at { fail Unfamiliar {} }
+        len = 0
+        for _ in 0..n {
+            len = len << 8 | m.byte(at).to_u64()
+            at += 1
+        }
+    }
+    if len > rest.to - at { fail Unfamiliar {} }
+    rest.from = at + len
+    Part { from: at, to: at + len }
+}
+
+/// The element inside an element that may have more after it.
+fn Part.first(rest: Part, m: std.bytes.Bytes, tag: u8) -> Part fails { Unfamiliar } {
+    let left = rest
+    left.take(m, tag)?
+}
+
+/// The same, if nothing follows the element.
+fn Part.only(rest: Part, m: std.bytes.Bytes, tag: u8) -> Part fails { Unfamiliar } {
+    let left = rest
+    let body = left.take(m, tag)?
+    if left.len() != 0 { fail Unfamiliar {} }
+    body
+}
+
+/// Skips the fields 0 to 3 and gives them with their tags.
+fn Part.four_fields(mut rest: Part, m: std.bytes.Bytes) -> Part fails { Unfamiliar } {
+    let from = rest.from
+    for i in 0..4 {
+        let _ = rest.take(m, DER_FIELD + i.to_u8())?
+    }
+    Part { from, to: rest.from }
+}
+
+/// The value of a DER integer of at most `most` bytes.
+fn Part.number(p: Part, m: std.bytes.Bytes, most: u64) -> u64 fails { Unfamiliar } {
+    if p.len() > most { fail Unfamiliar {} }
+    let value: u64 = 0
+    for i in p.from..p.to {
+        value = value << 8 | m.byte(i).to_u64()
+    }
+    value
+}
+
+/// Writes DER from the end to the front, because a length stands before its content.
+struct DerWriter { bytes: std.bytes.Bytes, at: u64 }
+
+fn DerWriter.new(room: u64) -> DerWriter { DerWriter { bytes: std.bytes.Bytes.zeroed(room), at: room } }
+
+fn DerWriter.byte(mut w: DerWriter, b: u8) {
+    w.at -= 1
+    w.bytes.set(w.at, b)
+}
+
+fn DerWriter.put(mut w: DerWriter, bytes: [u8]) {
+    w.at -= bytes.len()
+    w.bytes.copy_from_slice(w.at, bytes, 0, bytes.len())
+}
+
+/// Puts the tag and the length before all that was written since `end`.
+fn DerWriter.wrap(mut w: DerWriter, tag: u8, end: u64) {
+    let len = end - w.at
+    if len >= DER_LONG.to_u64() {
+        let rest = len
+        let n: u8 = 0
+        while rest > 0 {
+            w.byte((rest & 0xff).to_u8())
+            rest >>= 8
+            n += 1
+        }
+        w.byte(DER_LONG | n)
+    } else { w.byte(len.to_u8()) }
+    w.byte(tag)
+}
+
+fn DerWriter.number(mut w: DerWriter, tag: u8, value: u32) {
+    let end = w.at
+    let rest = value
+    loop {
+        w.byte((rest & 0xff).to_u8())
+        rest >>= 8
+        if rest == 0 { break }
+    }
+    if w.bytes.byte(w.at) >= DER_LONG { w.byte(0) }
+    w.wrap(DER_INTEGER, end)
+    w.wrap(tag, end)
+}
+
+fn DerWriter.written(w: DerWriter) -> [u8] { w.bytes.view_range(w.at, w.bytes.len()) }
+
+/// GeneralizedTime in the only form that RFC 4120 allows: YYYYMMDDHHMMSSZ.
+fn DerWriter.time(mut w: DerWriter, second: i64) {
+    let end = w.at
+    let day = std.time.civil_from_days(second / SECONDS_IN_DAY)
+    let left = (second % SECONDS_IN_DAY).to_u64()
+    w.byte('Z')
+    w.digits(left % 60, 2)
+    w.digits(left / 60 % 60, 2)
+    w.digits(left / 3600, 2)
+    w.digits(day.day.to_u64(), 2)
+    w.digits(day.month.to_u64(), 2)
+    w.digits(day.year.to_u64(), 4)
+    w.wrap(DER_TIME, end)
+}
+
+const SECONDS_IN_DAY: i64 = 86400
+
+fn DerWriter.digits(mut w: DerWriter, value: u64, count: u64) {
+    let rest = value
+    for _ in 0..count {
+        w.byte('0' + (rest % 10).to_u8())
+        rest /= 10
+    }
+}
+
+/// The second that a GeneralizedTime names. It is lax: `learn` writes the time again and compares.
+fn time_of(m: std.bytes.Bytes, p: Part) -> i64 fails { Unfamiliar } {
+    if p.len() != TIME_LENGTH { fail Unfamiliar {} }
+    let year = digits_at(m, p.from, 4)?
+    if year < 1970 { fail Unfamiliar {} }
+    let month = digits_at(m, p.from + 4, 2)?
+    let day = digits_at(m, p.from + 6, 2)?
+    let .Some(in_year) = std.time.Month.check(month.to_u8()) else { fail Unfamiliar {} }
+    let .Some(in_month) = std.time.Day.check(day.to_u8()) else { fail Unfamiliar {} }
+    let date = std.time.date(year.to_i32(), in_year, in_month) catch { std.Malformed { .. } => fail Unfamiliar {} }
+    let second = digits_at(m, p.from + 8, 2)? * 3600 + digits_at(m, p.from + 10, 2)? * 60 + digits_at(m, p.from + 12, 2)?
+    std.time.days_from_civil(date) * SECONDS_IN_DAY + second.to_i64()
+}
+
+fn digits_at(m: std.bytes.Bytes, from: u64, count: u64) -> u64 fails { Unfamiliar } {
+    let value: u64 = 0
+    for i in from..from + count {
+        let c = m.byte(i)
+        if c < '0' || c > '9' { fail Unfamiliar {} }
+        value = value * 10 + (c - '0').to_u64()
+    }
+    value
+}
+
+fn DerWriter.authenticator(mut w: DerWriter, a: RequestForm, at: i64, key: [u8], number: u32) {
+    let end = w.at
+    w.number(DER_FIELD + 7, number)
+    w.put(a.subkey.view_of())
+    w.bytes.copy_from_slice(w.at + a.subkey.len() - a.key_len, key, 0, a.key_len)
+    let time_end = w.at
+    w.time(at / MICROS)
+    w.wrap(DER_FIELD + 5, time_end)
+    w.number(DER_FIELD + 4, (at % MICROS).to_u32())
+    w.put(a.who.view_of())
+    w.wrap(DER_SEQUENCE, end)
+    w.wrap(DER_AUTHENTICATOR, end)
+}
+
+/// The AP-REQ around the sealed authenticator.
+fn DerWriter.request(mut w: DerWriter, a: RequestForm, sealed: [u8]) {
+    let end = w.at
+    w.put(sealed)
+    w.wrap(DER_OCTETS, end)
+    w.wrap(DER_FIELD + 2, end)
+    w.put(a.etype.view_of())
+    w.wrap(DER_SEQUENCE, end)
+    w.wrap(DER_FIELD + 4, end)
+    w.put(a.request.view_of())
+    w.wrap(DER_SEQUENCE, end)
+    w.wrap(DER_AP_REQ, end)
+}
+
+/// The frame of RFC 4178 around the AP-REQ.
+fn DerWriter.frame(mut w: DerWriter) {
+    let end = w.bytes.len()
+    w.put(AP_REQ_START)
+    w.wrap(DER_APPLICATION, end)
+    w.wrap(DER_OCTETS, end)
+    w.wrap(DER_FIELD + 2, end)
+    w.put(MECHS)
+    w.wrap(DER_SEQUENCE, end)
+    w.wrap(DER_FIELD, end)
+    w.put(SPNEGO_OID)
+    w.wrap(DER_APPLICATION, end)
+}
+
+/// The form of this AP-REQ, if this program can write the very same bytes again.
+fn learn(ctx: Context, block: KeyBlock, req: std.bytes.Bytes) -> Option<RequestForm> needs { Krb5, CMemory } {
+    let .Ok(key) = try ctx.cipher_key(block) else { return .None }
+    let a = form_of(ctx, key, block, req) catch {
+        Unfamiliar => {
+            Krb5.free_cipher_key(ctx, key)
+            return .None
+        },
+        KrbCode { .. } => {
+            Krb5.free_cipher_key(ctx, key)
+            return .None
+        },
+    }
+    .Some(a)
+}
+
+fn form_of(ctx: Context, key: CipherKey, block: KeyBlock, req: std.bytes.Bytes) -> RequestForm
+    needs { Krb5, CMemory } fails { Unfamiliar, KrbCode } {
+    let rest = Part { from: 0, to: req.len() }.only(req, DER_AP_REQ)?.only(req, DER_SEQUENCE)?
+    let request = rest.four_fields(req)?
+    let parts = rest.only(req, DER_FIELD + 4)?.only(req, DER_SEQUENCE)?
+    let etype = Part { from: parts.from, to: parts.from }
+    let _ = parts.take(req, DER_FIELD)?
+    etype.to = parts.from
+    let sealed = parts.only(req, DER_FIELD + 2)?.only(req, DER_OCTETS)?
+
+    let plain = opened(ctx, key, block.enctype, req.view_range(sealed.from, sealed.to))?
+    defer plain.zeroize()
+    let text = Part { from: 0, to: plain.len() }
+    let body = text.take(plain, DER_AUTHENTICATOR)?.only(plain, DER_SEQUENCE)?
+    let who = body.four_fields(plain)?
+    let usec = body.take(plain, DER_FIELD + 4)?.first(plain, DER_INTEGER)?.number(plain, 4)?
+    let second = time_of(plain, body.take(plain, DER_FIELD + 5)?.first(plain, DER_TIME)?)?
+    let subkey = Part { from: body.from, to: body.from }
+    let fields = body.take(plain, DER_FIELD + 6)?.only(plain, DER_SEQUENCE)?
+    subkey.to = body.from
+    // A new subkey is made for the encryption type of the ticket's key.
+    let same = Part { from: fields.from, to: std.num.min(fields.from + etype.len(), fields.to) }
+    if !std.bytes.eq(plain.view_range(same.from, same.to), req.view_range(etype.from, etype.to)) { fail Unfamiliar {} }
+    let _ = fields.take(plain, DER_FIELD)?
+    let held = fields.only(plain, DER_FIELD + 1)?.only(plain, DER_OCTETS)?
+    let (seed_len, key_len) = ctx.key_lengths(block.enctype)?
+    if held.len() != key_len { fail Unfamiliar {} }
+    let number = body.only(plain, DER_FIELD + 7)?.first(plain, DER_INTEGER)?.number(plain, 5)?
+    if number > MOST_SEQUENCE_NUMBER { fail Unfamiliar {} }
+
+    let a = RequestForm { key, request: request.of(req), etype: etype.of(req), who: who.of(plain), subkey: subkey.of(plain), seed_len, key_len }
+    // A cipher may pad the text, so what follows the authenticator does not count.
+    let again = DerWriter.new(plain.len() + TOKEN_SPREAD)
+    again.authenticator(a, second * MICROS + usec.to_i64(), plain.view_range(held.from, held.to), number.to_u32())
+    let same_text = std.bytes.eq(again.written(), plain.view_range(0, text.from))
+    again.bytes.zeroize()
+    let whole = DerWriter.new(req.len() + TOKEN_SPREAD)
+    whole.request(a, req.view_range(sealed.from, sealed.to))
+    if !same_text || !std.bytes.eq(whole.written(), req.view_of()) { fail Unfamiliar {} }
+    a
+}
+
+const MOST_SEQUENCE_NUMBER: u64 = 0x7fffffff
+
+fn opened(ctx: Context, key: CipherKey, enctype: i32, sealed: [u8]) -> std.bytes.Bytes needs { Krb5, CMemory } fails { KrbCode } {
+    let n = sealed.len()
+    let memory = CBuffer.new(2 * n)?
+    defer CBuffer.free(move memory)
+    memory.put(0, sealed)
+    let plain = memory.data(n, n)
+    check(Krb5.decrypt(ctx, key, KRB5_KEYUSAGE_AP_REQ_AUTH, 0, Sealed { enctype, text: memory.data(0, n) }, mut plain))?
+    memory.bytes(n, plain.length.to_u64())
+}
+
+/// An AP-REQ in the form of `a`, in `out`.
+fn RequestForm.repeat(a: RequestForm, ctx: Context, enctype: i32, at: i64, mut out: DerWriter) needs { Krb5, CMemory } fails { KrbCode } {
+    // First come the random bytes of the key and of the sequence number, then the key.
+    let memory = CBuffer.new(a.seed_len + SEQUENCE_NUMBER_LENGTH + a.key_len)?
+    defer CBuffer.free(move memory)
+    let octets = memory.data(0, a.seed_len + SEQUENCE_NUMBER_LENGTH)
+    check(Krb5.random(ctx, mut octets))?
+    let key_at = octets.length.to_u64()
+    let sub = KeyBlock { enctype, length: a.key_len.to_u32(), at: memory.place(key_at, a.key_len) }
+    check(Krb5.random_key(ctx, enctype, memory.data(0, a.seed_len), mut sub))?
+    // As in the library: 30 bits, and never zero.
+    let number = std.bytes.load_u32_le(memory.bytes(a.seed_len, SEQUENCE_NUMBER_LENGTH).view_of(), 0) & 0x3fffffff
+
+    let text = DerWriter.new(a.who.len() + a.subkey.len() + TOKEN_SPREAD)
+    defer text.bytes.zeroize()
+    let key = memory.bytes(key_at, a.key_len)
+    defer key.zeroize()
+    text.authenticator(a, at, key.view_of(), std.num.max(number, 1))
+    let sealed = sealed_bytes(ctx, a.key, enctype, text.written())?
+    if sealed.len() + a.request.len() + TOKEN_WRAP + REQUEST_WRAP > out.at { fail KrbCode { code: KRB5KRB_ERR_FIELD_TOOLONG } }
+    out.request(a, sealed.view_of())
+}
+
+fn sealed_bytes(ctx: Context, key: CipherKey, enctype: i32, plain: [u8]) -> std.bytes.Bytes needs { Krb5, CMemory } fails { KrbCode } {
+    let len = ctx.sealed_length(enctype, plain.len())?
+    let memory = CBuffer.new(plain.len() + len)?
+    defer CBuffer.free(move memory)
+    memory.put(0, plain)
+    let sealed = Sealed { enctype, text: memory.data(plain.len(), len) }
+    check(Krb5.encrypt(ctx, key, KRB5_KEYUSAGE_AP_REQ_AUTH, 0, memory.data(0, plain.len()), mut sealed))?
+    memory.bytes(plain.len(), sealed.text.length.to_u64())
+}

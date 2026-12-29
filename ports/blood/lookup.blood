@@ -1,0 +1,185 @@
+/// Names from the machine's resolver. Its calls wait as long as they like, so each one runs on a
+/// thread that glibc or this file starts, and the caller waits only until its deadline.
+namespace proxy
+
+/// struct gaicb of netdb.h.
+@repr(C) @derive(Copy)
+struct Lookup { host: u64 = 0, port: u64 = 0, hints: u64 = 0, found: u64 = 0, state: i32 = 0, reserved: [i32; 5] = [0; 5] }
+
+/// struct addrinfo of netdb.h.
+@repr(C) @derive(Copy)
+struct Found { flags: i32 = 0, family: i32 = 0, kind: i32 = 0, protocol: i32 = 0, len: u32 = 0, address: u64 = 0, name: u64 = 0, next: u64 = 0 }
+
+const LOOKUP_SIZE: u64 = sized(std.mem.size_of<Lookup>(), 56)
+const FOUND_SIZE: u64 = sized(std.mem.size_of<Found>(), 48)
+/// struct __res_state of resolv.h.
+const RESOLVER_SIZE: u64 = 568
+const MOST_MESSAGE: u64 = 65535
+
+const SOCK_STREAM: i32 = 1
+const AI_NUMERICHOST: i32 = 0x4
+const AI_NUMERICSERV: i32 = 0x400
+const GAI_NOWAIT: i32 = 1
+const EAI_INPROGRESS: i32 = -100
+const CLOCK_MONOTONIC: i32 = 1
+
+pub shareable extern service Resolver {
+    fn numeric(host: std.ffi.CStr, port: std.ffi.CStr, hints: Found, mut found: Address) -> i32 = "getaddrinfo";
+    fn free_found(found: u64) = "freeaddrinfo";
+    fn store_lookup(to: u64, from: Lookup, n: u64) -> u64 = "memcpy";
+    fn store_hints(to: u64, from: Found, n: u64) -> u64 = "memcpy";
+    fn load_lookup(mut to: Lookup, from: u64, n: u64) -> u64 = "memcpy";
+    fn load_found(mut to: Found, from: u64, n: u64) -> u64 = "memcpy";
+    fn load_address(mut to: std.os.SockAddrIn, from: u64, n: u64) -> u64 = "memcpy";
+    fn start(mode: i32, @ptr lookups: [Address], count: i32, notify: u64) -> i32 = "getaddrinfo_a";
+    fn wait(@ptr lookups: [Address], count: i32, limit: TimeSpec) -> i32 = "gai_suspend";
+    fn state(lookup: u64) -> i32 = "gai_error";
+    fn cancel(lookup: u64) -> i32 = "gai_cancel";
+    fn open(state: u64) -> i32 = "__res_ninit";
+    fn query(state: u64, name: u64, class: i32, kind: i32, answer: u64, room: i32) -> i32 = "res_nquery";
+    fn close(state: u64) = "__res_nclose";
+    @c_symbol("proxy_ask_for_srv")
+    fn ask_entry() -> std.ffi.CFn<fn(u64) -> u64>;
+    fn start_thread(mut id: Address, attributes: u64, entry: std.ffi.CFn<fn(u64) -> u64>, question: u64) -> i32 = "pthread_create";
+    fn join_until(id: u64, mut result: Address, clock: i32, until: TimeSpec) -> i32 = "pthread_clockjoin_np";
+    fn cancel_thread(id: u64) -> i32 = "pthread_cancel";
+    fn join(id: u64, result: u64) -> i32 = "pthread_join";
+    fn draw(limit: u32) -> u32 = "arc4random_uniform";
+}
+
+fn time_spec(ns: u64) -> TimeSpec { TimeSpec { seconds: (ns / SECOND).to_i64(), nanos: (ns % SECOND).to_i64() } }
+
+pub layer Directory.Live: Directory needs { Resolver, CMemory, std.sys.Clock } {
+    // Lookups that came too late for their caller. glibc still writes to them.
+    let late: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+    fn addresses(host: str, port: str, until: u64) -> Vec<std.sys.SocketAddr> {
+        std.sync.Shared.with_mutex(late, { mut l => drop_finished(mut l) })
+        provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(host) catch { std.Malformed { .. } => return [] }
+            let service = std.ffi.CStr.from_str(port) catch { std.Malformed { .. } => return [] }
+            let found = Address {}
+            if Resolver.numeric(name, service, Found { kind: SOCK_STREAM, flags: AI_NUMERICHOST | AI_NUMERICSERV }, mut found) == 0 {
+                return take_found(found.value)
+            }
+        }
+        let lookup = start_lookup(host, port) catch { KrbCode { .. } => return [] }
+        if wait_for(lookup, until) { return take_lookup(lookup) }
+        std.sync.Shared.with_mutex(late, { mut l => l.push(lookup) })
+        []
+    }
+    fn services(owner: str, until: u64) -> std.bytes.Bytes {
+        let q = Question.new(owner) catch { KrbCode { .. } => return std.bytes.Bytes.new() }
+        q.ask(until)
+    }
+    fn draw(most: u32) -> u32 { Resolver.draw(most + 1) }
+}
+
+fn drop_finished(mut late: Vec<u64>) needs { Resolver, CMemory } {
+    let still: Vec<u64> = []
+    for lookup in late {
+        if Resolver.state(lookup) == EAI_INPROGRESS { still.push(lookup) } else { let _ = take_lookup(lookup) }
+    }
+    late = still
+}
+
+/// One piece of C memory holds the lookup, its hints and its texts, until glibc is done with it.
+fn start_lookup(host: str, port: str) -> u64 needs { Resolver, CMemory } fails { KrbCode } {
+    let at = c_alloc(LOOKUP_SIZE + FOUND_SIZE + host.len() + port.len() + 2)?
+    let hints = at + LOOKUP_SIZE
+    let host_at = hints + FOUND_SIZE
+    let port_at = host_at + host.len() + 1
+    let _ = Resolver.store_lookup(at, Lookup { host: host_at, port: port_at, hints }, LOOKUP_SIZE)
+    let _ = Resolver.store_hints(hints, Found { kind: SOCK_STREAM, flags: AI_NUMERICSERV }, FOUND_SIZE)
+    copy_text(host_at, host)
+    copy_text(port_at, port)
+    let list = [Address { value: at }]
+    if Resolver.start(GAI_NOWAIT, list, 1, 0) != 0 {
+        CMemory.free(at)
+        fail KrbCode { code: KRB5_CC_NOMEM }
+    }
+    at
+}
+
+/// The rest of the memory is zero, so the text ends there.
+fn copy_text(to: u64, text: str) needs { CMemory } {
+    let bytes = std.bytes.of_str(text)
+    let _ = CMemory.copy_in(to, bytes.view_of(), bytes.len())
+}
+
+/// Whether the lookup ended before the deadline. One that nobody has begun by then is taken back.
+fn wait_for(lookup: u64, until: u64) -> bool needs { Resolver, std.sys.Clock } {
+    let list = [Address { value: lookup }]
+    while Resolver.state(lookup) == EAI_INPROGRESS {
+        let now = std.sys.Clock.now()
+        if now >= until {
+            let _ = Resolver.cancel(lookup)
+            return Resolver.state(lookup) != EAI_INPROGRESS
+        }
+        let _ = Resolver.wait(list, 1, time_spec(until - now))
+    }
+    true
+}
+
+fn take_lookup(lookup: u64) -> Vec<std.sys.SocketAddr> needs { Resolver, CMemory } {
+    let done = Lookup {}
+    if Resolver.state(lookup) == 0 { let _ = Resolver.load_lookup(mut done, lookup, LOOKUP_SIZE) }
+    CMemory.free(lookup)
+    take_found(done.found)
+}
+
+fn take_found(found: u64) -> Vec<std.sys.SocketAddr> needs { Resolver } {
+    let out: Vec<std.sys.SocketAddr> = []
+    let next = found
+    while next != 0 {
+        let f = Found {}
+        let _ = Resolver.load_found(mut f, next, FOUND_SIZE)
+        let address = std.os.sockaddr_in(0, 0)
+        let _ = Resolver.load_address(mut address, f.address, std.num.min(f.len.to_u64(), std.mem.size_of<std.os.SockAddrIn>()))
+        if (try std.os.sockaddr_decode(address, f.len)) is .Ok(a) { out.push(a) }
+        next = f.next
+    }
+    if found != 0 { Resolver.free_found(found) }
+    out
+}
+
+/// A question about SRV records. It lies in C memory: the state of the resolver, the name and the answer.
+linear struct Question { memory: CBuffer }
+
+/// One byte says that the state is open.
+const OPENED_AT: u64 = RESOLVER_SIZE
+const NAME_AT: u64 = OPENED_AT + 1
+const ANSWER_AT: u64 = NAME_AT + MOST_NAME + 1
+
+fn Question.new(owner: str) -> Question needs { CMemory } fails { KrbCode } {
+    let memory = CBuffer.new(ANSWER_AT + MOST_MESSAGE)?
+    memory.put(NAME_AT, std.bytes.of_str(owner).view_of())
+    Question { memory }
+}
+
+/// Runs on a thread of its own, which `ask` may cancel. So it must hold nothing: `ask` closes the state.
+@c_fn("proxy_ask_for_srv")
+fn ask_for_srv(question: u64) -> u64 needs { Resolver, CMemory } {
+    if Resolver.open(question) != 0 { return 0 }
+    let _ = CMemory.copy_in(question + OPENED_AT, [1], 1)
+    let n = Resolver.query(question, question + NAME_AT, CLASS_IN.to_i32(), TYPE_SRV.to_i32(), question + ANSWER_AT, MOST_MESSAGE.to_i32())
+    std.num.max(n, 0).to_u64()
+}
+
+fn Question.ask(move q: Question, until: u64) -> std.bytes.Bytes needs { Resolver, CMemory } {
+    let Question { memory } = move q
+    defer CBuffer.free(move memory)
+    let state = memory.place(0, RESOLVER_SIZE)
+    defer {
+        // Closing a state that was never opened would close the standard input.
+        if memory.bytes(OPENED_AT, 1).byte(0) == 1 { Resolver.close(state) }
+    }
+    let id = Address {}
+    if Resolver.start_thread(mut id, 0, Resolver.ask_entry(), state) != 0 { return std.bytes.Bytes.new() }
+    let size = Address {}
+    if Resolver.join_until(id.value, mut size, CLOCK_MONOTONIC, time_spec(until)) != 0 {
+        let _ = Resolver.cancel_thread(id.value)
+        let _ = Resolver.join(id.value, 0)
+        return std.bytes.Bytes.new()
+    }
+    memory.bytes(ANSWER_AT, std.num.min(size.value, MOST_MESSAGE))
+}

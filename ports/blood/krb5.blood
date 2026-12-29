@@ -1,114 +1,292 @@
+/// The login at the KDC and the ticket for the upstream, with MIT Kerberos. The library makes and
+/// reads the messages. This program sends them, so that every wait has a deadline.
 namespace proxy
 
-@repr(C) @derive(Copy)
-struct HandleOut { value: u64 }
-
-@repr(C) @derive(Copy)
-struct StampOut { value: i64 }
-
-/// What became of a proof, as krb5_shim.c counts it.
-const NOT_SENT: i64 = 0
-const ACCEPTED: i64 = 2
-
-@repr(C) @derive(Copy)
-struct TimesOut { start: i64 = 0, end: i64 = 0, proof: i64 = NOT_SENT }
-
-pub shareable extern service Krb5 {
-    fn setup(config: std.ffi.CStr, mut err: [u8]) -> i32 = "proxy_krb_setup";
-    fn begin(principal: std.ffi.CStr, budget: u64, mut out: HandleOut, mut err: [u8]) -> i32 = "proxy_krb_begin";
-    fn login(handle: u64, password: [u8], budget: u64, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_login";
-    fn fetch(handle: u64, spn: std.ffi.CStr, budget: u64, mut out: HandleOut, mut times: TimesOut, mut err: [u8]) -> i32 = "proxy_krb_service";
-    fn token(handle: u64, first: i64, mut last: StampOut, mut out: [u8], mut err: [u8]) -> i64 = "proxy_krb_token";
-    fn room(handle: u64) -> u64 = "proxy_krb_room";
-    fn free(handle: u64) -> i32 = "proxy_krb_free";
-}
-
-/// KRB5KDC_ERR_PREAUTH_FAILED: the only code that proves the password is wrong.
-const PREAUTH_FAILED: i32 = -1765328360
 const ERROR_TABLE_BASE_KRB5: i64 = -1765328384
-const ERROR_ROOM: u64 = 512
-const TOKEN_ROOM: u64 = 65536
+/// The only code that proves the password is wrong.
+const KRB5KDC_ERR_PREAUTH_FAILED: i32 = -1765328360
+const KRB5KDC_ERR_PREAUTH_REQUIRED: i32 = -1765328359
+const KRB5KDC_ERR_MORE_PREAUTH_DATA_REQUIRED: i32 = -1765328293
+const KRB5KRB_ERR_FIELD_TOOLONG: i32 = -1765328323
+const KRB5_PARSE_MALFORMED: i32 = -1765328250
+const KRB5_REALM_UNKNOWN: i32 = -1765328230
+const KRB5_GC_NO_STORE: i32 = 8
+const KRB5_AUTH_CONTEXT_DO_SEQUENCE: i32 = 4
+const AP_OPTS_USE_SUBKEY: i32 = 1
+/// The checksum type of RFC 4121, 4.1.1.
+const GSS_CHECKSUM: i32 = 0x8003
+/// Its content: 16 bytes for channel bindings, of which there are none, and the flags
+/// for confidentiality, integrity and transferable messages.
+const BINDINGS_AND_FLAGS: [u8; 24] = [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x30, 0x01, 0, 0]
+/// A principal may be as long as the library's own names in a login.
+const MOST_NAME_OF_SERVICE: u64 = 1024
 
-pub layer Kdc.Mit(principal: str, spn: str): Kdc needs { Krb5 } {
-    fn begin(budget: u64) -> Ticket fails { KdcError } { mit_begin(principal, budget)? }
-    fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError } { mit_login(start, password, budget)? }
-    fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError } { mit_service(tgt, spn, budget)? }
-    fn token(ticket: Ticket, first: i64) -> Token fails { KdcError } { mit_token(ticket, first)? }
-    fn release(ticket: Ticket) fails { KdcError } {
-        let rc = Krb5.free(ticket.handle)
-        if rc != 0 { fail KdcError { text: "krb5 error $rc" } }
-    }
+/// What the library holds for a login or for a ticket. `free` gives it back.
+pub struct KrbState {
+    context: Context
+    who: Option<Principal> = .None
+    options: Option<LoginOptions> = .None
+    login: Option<LoginSteps> = .None
+    cache: Option<Cache> = .None
+    creds: Creds = Creds {}
+    form: Option<RequestForm> = .None
+    room: u64 = 0
+    servers: Option<Servers> = .None
 }
 
-pub fn is_rejection(code: i32) -> bool { code == PREAUTH_FAILED }
-
-fn problem_from(rc: i32, proof: bool, err: std.bytes.Bytes) -> KdcError {
-    let code = rc.to_i64() - ERROR_TABLE_BASE_KRB5
-    KdcError { code, proof, rejected: proof && is_rejection(rc), text: c_text(err) }
+pub layer Kdc.Mit(principal: str, spn: str): Kdc
+    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } {
+    fn begin(budget: u64) -> Ticket fails { KdcError } { begin_login(principal, std.sys.Clock.now() + budget)? }
+    fn login(mut start: Ticket, password: [u8], budget: u64) fails { KdcError } {
+        finish_login(mut start, password, std.sys.Clock.now() + budget)?
+    }
+    fn fetch(mut tgt: Ticket, budget: u64) -> Ticket fails { KdcError } { fetch_service(mut tgt, spn, std.sys.Clock.now() + budget)? }
+    fn token(ticket: Ticket, first: i64) -> Token fails { KdcError } { ticket.state.token(first)? }
+    fn release(move ticket: Ticket) fails { KdcError } { KrbState.free(move ticket.state)? }
 }
 
-fn mit_begin(principal: str, budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {
-    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
-    let out = HandleOut { value: 0 }
-    let rc: i32 = provide { std.mem.Arena } {
-        let who = std.ffi.CStr.from_str(principal) catch { std.Malformed { .. } => fail KdcError { text: "invalid user or realm" } }
-        Krb5.begin(who, budget, mut out, mut err.slice_mut(0, ERROR_ROOM))
-    }
-    if rc != 0 {
-        let e = problem_from(rc, false, err)
-        e.sent = out.value != 0
-        fail e
-    }
-    Ticket { handle: out.value, start: 0, end: 0 }
+pub fn is_rejection(code: i32) -> bool { code == KRB5KDC_ERR_PREAUTH_FAILED }
+
+fn problem_from(code: i32, proof: bool, text: str) -> KdcError {
+    KdcError { code: code.to_i64() - ERROR_TABLE_BASE_KRB5, proof, rejected: proof && is_rejection(code), text: text.clone() }
 }
 
-fn mit_login(start: Ticket, password: [u8], budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {
-    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
-    let times = TimesOut {}
-    let rc = Krb5.login(start.handle, password, budget, mut times, mut err.slice_mut(0, ERROR_ROOM))
-    if rc != 0 {
-        let e = problem_from(rc, times.proof != NOT_SENT, err)
-        e.accepted = times.proof == ACCEPTED
-        fail e
-    }
-    Ticket { handle: start.handle, start: times.start, end: times.end, proof: times.proof != NOT_SENT }
+fn KrbState.free(move s: KrbState) needs { Krb5 } fails { KdcError } {
+    let ctx = s.context
+    if s.login is .Some(l) { Krb5.free_login(ctx, l) }
+    if s.options is .Some(o) { Krb5.free_options(ctx, o) }
+    if s.form is .Some(p) { Krb5.free_cipher_key(ctx, p.key) }
+    Krb5.free_creds(ctx, mut s.creds)
+    if s.who is .Some(w) { Krb5.free_principal(ctx, w) }
+    let rc: i32 = if s.cache is .Some(c) { Krb5.free_cache(ctx, c) } else { 0 }
+    Krb5.free_context(ctx)
+    if rc != 0 { fail KdcError { text: "krb5 error $rc" } }
 }
 
-fn mit_service(tgt: Ticket, spn: str, budget: u64) -> Ticket needs { Krb5 } fails { KdcError } {
-    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
-    let out = HandleOut { value: 0 }
-    let times = TimesOut {}
-    let rc: i32 = provide { std.mem.Arena } {
-        let name = std.ffi.CStr.from_str(spn) catch { std.Malformed { .. } => fail KdcError { text: "invalid service principal name" } }
-        Krb5.fetch(tgt.handle, name, budget, mut out, mut times, mut err.slice_mut(0, ERROR_ROOM))
-    }
-    if rc != 0 { fail problem_from(rc, false, err) }
-    Ticket { handle: out.value, start: times.start, end: times.end }
+fn new_context() -> Context needs { Krb5 } fails { KdcError } {
+    Context.open() catch { KrbCode { code } => fail problem_from(code, false, "krb5_init_context: unknown error") }
 }
 
-fn mit_token(ticket: Ticket, first: i64) -> Token needs { Krb5 } fails { KdcError } {
-    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
-    let room = std.num.min(Krb5.room(ticket.handle), TOKEN_ROOM)
-    let out = std.bytes.Bytes.zeroed(room)
-    let last = StampOut { value: 0 }
-    let n = Krb5.token(ticket.handle, first, mut last, mut out.slice_mut(0, room), mut err.slice_mut(0, ERROR_ROOM))
-    if n < 0 { fail KdcError { text: c_text(err) } }
-    Token { text: std.enc.base64_str(out.view_range(0, n.to_u64()), .Standard), last: last.value }
+fn begin_login(principal: str, until: u64) -> Ticket
+    needs { Krb5, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    let s = KrbState { context: new_context()? }
+    let errand = Errand {}
+    let reply = std.bytes.Bytes.new()
+    s.challenge(principal, until, mut reply, mut errand) catch {
+        KrbCode { code } => {
+            let e = problem_from(code, false, s.context.explain(code, "login"))
+            e.sent = errand.sent
+            KrbState.free(move s) ?? ()
+            fail e
+        },
+    }
+    Ticket { state: s, reply, start: 0, end: 0 }
+}
+
+/// Asks for a ticket without a proof. The KDC answers with what the proof needs.
+fn KrbState.challenge(mut s: KrbState, principal: str, until: u64, mut reply: std.bytes.Bytes, mut errand: Errand)
+    needs { Krb5, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    let who = s.context.principal(principal)?
+    s.who = .Some(who)
+    let options = s.context.login_options()?
+    s.options = .Some(options)
+    Krb5.renew_life(options, 0)
+    let login = s.context.login(who, options)?
+    s.login = .Some(login)
+    if !s.step(.Login(login), mut reply, until, mut errand)? { return }
+    s.accept_error(reply, KRB5KDC_ERR_PREAUTH_REQUIRED)?
+}
+
+/// Keeps the errors of the KDC intact: the library falls back to another mechanism or hides them.
+fn KrbState.accept_error(s: KrbState, reply: std.bytes.Bytes, expected: i32) needs { Krb5, CMemory } fails { KrbCode } {
+    if s.context.error_in(reply)? is .Some(code) && code != expected { fail KrbCode { code } }
+}
+
+@derive(Copy)
+enum Exchange { Login(LoginSteps), Service(ServiceSteps) }
+
+/// Gives the last reply to the library and sends the request that it makes from it. `false` means
+/// that the library has all it needs.
+fn KrbState.step(mut s: KrbState, turn: Exchange, mut reply: std.bytes.Bytes, until: u64, mut errand: Errand) -> bool
+    needs { Krb5, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    let request = Data {}
+    let realm = Data {}
+    let flags = Flags {}
+    let input = CBuffer.of(reply.view_of())?
+    let given = if reply.is_empty() { Data {} } else { input.data(0, reply.len()) }
+    let rc = match turn {
+        .Login(l) => Krb5.login_step(s.context, l, given, mut request, mut realm, mut flags),
+        .Service(t) => Krb5.service_step(s.context, t, given, mut request, mut realm, mut flags),
+    }
+    input.free()
+    let packet = request.take(s.context)
+    let name = realm.take(s.context)
+    reply = std.bytes.Bytes.new()
+    check(rc)?
+    if flags.value == 0 { return false }
+    let place = name.to_str() catch { std.Malformed { .. } => fail unreachable() }
+    reply = s.ask_kdc(place, packet, until, mut errand)?
+    true
+}
+
+/// A context that has never spoken to the KDC judges the start of a grant. The one of the login
+/// may have taken over the clock of the KDC.
+fn check_start(local: Context, c: Creds) needs { Krb5Grant } fails { KrbCode } {
+    check(Krb5Grant.check_skew(local, if c.start_time != 0 { c.start_time } else { c.auth_time }))?
+}
+
+/// What became of the password proof.
+@derive(Eq, Copy)
+enum Proof { NotSent, Sent, Accepted }
+
+fn finish_login(mut t: Ticket, password: [u8], until: u64)
+    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    let proof: Proof = .NotSent
+    let creds = Creds {}
+    let result = try t.state.prove(password, mut t.reply, until, mut proof, mut creds)
+    if result.is_ok() {
+        t.start = creds.auth_time.to_i64()
+        t.end = creds.end_time.to_i64()
+        t.proof = proof != .NotSent
+    }
+    let ctx = t.state.context
+    if result is .Err(e) {
+        let problem = problem_from(e.code, proof != .NotSent, ctx.explain(e.code, "login"))
+        problem.accepted = proof == .Accepted
+        Krb5.free_creds(ctx, mut creds)
+        fail problem
+    }
+    Krb5.free_creds(ctx, mut creds)
+}
+
+fn KrbState.prove(mut s: KrbState, password: [u8], mut reply: std.bytes.Bytes, until: u64, mut proof: Proof, mut creds: Creds)
+    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    let .Some(login) = s.login else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+    let .Some(who) = s.who else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+    let secret = std.bytes.Bytes.zeroed(password.len() + 1)
+    secret.copy_from_slice(0, password, 0, password.len())
+    let rc = Krb5.password(s.context, login, secret.view_of())
+    secret.zeroize()
+    check(rc)?
+    let errand = Errand { proof: true }
+    loop {
+        let more = try s.step(.Login(login), mut reply, until, mut errand)
+        if errand.sent { proof = .Sent }
+        if !more? { break }
+        s.accept_error(reply, KRB5KDC_ERR_MORE_PREAUTH_DATA_REQUIRED)?
+    }
+    check(Krb5.login_creds(s.context, login, mut creds))?
+    Krb5.free_login(s.context, login)
+    s.login = .None
+    if errand.sent { proof = .Accepted }
+    let local = Context.open()?
+    let started = try check_start(local, creds)
+    Krb5.free_context(local)
+    started?
+    let cache = s.context.memory_cache()?
+    s.cache = .Some(cache)
+    check(Krb5.init_cache(s.context, cache, who))?
+    check(Krb5.store(s.context, cache, creds))?
+}
+
+fn fetch_service(mut tgt: Ticket, spn: str, until: u64) -> Ticket
+    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KdcError } {
+    let s = KrbState { context: new_context()? }
+    let result = try s.grant(mut tgt.state, spn, until)
+    tgt.state.servers = .None
+    if result is .Err(e) {
+        let problem = problem_from(e.code, false, tgt.state.context.explain(e.code, "service ticket"))
+        KrbState.free(move s) ?? ()
+        fail problem
+    }
+    Ticket { start: s.creds.start_time.to_i64(), end: s.creds.end_time.to_i64(), state: s }
+}
+
+/// Gets the ticket for `spn` with the TGT of `from` into the new session `s`.
+fn KrbState.grant(mut s: KrbState, mut from: KrbState, spn: str, until: u64)
+    needs { Krb5, Krb5Grant, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    let .Some(cache) = from.cache else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+    let .Some(who) = from.who else { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+    let name = from.context.full_name(spn)
+    if name.len() >= MOST_NAME_OF_SERVICE { fail KrbCode { code: KRB5_PARSE_MALFORMED } }
+    let server = from.context.principal(name)?
+    defer Krb5.free_principal(from.context, server)
+    let steps = from.context.service(cache, who, server)?
+    defer Krb5.free_service(from.context, steps)
+    let reply = std.bytes.Bytes.new()
+    let errand = Errand {}
+    while from.step(.Service(steps), mut reply, until, mut errand)? {
+        s.accept_error(reply, 0)?
+    }
+    check(Krb5Grant.service_creds(from.context, steps, mut s.creds))?
+    check_start(s.context, s.creds)?
+    let trial = s.first_request()?
+    if trial.len() > TOKEN_ROOM - TOKEN_WRAP { fail KrbCode { code: KRB5KRB_ERR_FIELD_TOOLONG } }
+    s.room = std.num.min(trial.len() + TOKEN_WRAP + TOKEN_SPREAD, TOKEN_ROOM)
+    s.form = learn(s.context, s.creds.key, trial)
+}
+
+/// The service with its realm, if the name has none and the configuration knows the one of its host.
+fn Context.full_name(ctx: Context, spn: str) -> str needs { Krb5, CMemory } {
+    let slash = spn.find("/") ?? return spn.clone()
+    if spn.contains("@") { return spn.clone() }
+    let realm = ctx.realm_of(spn[slash + 1..spn.len()].clone())
+    if realm.is_empty() { spn.clone() } else { "$spn@$realm" }
+}
+
+/// An AP-REQ as the library makes it.
+fn KrbState.first_request(s: KrbState) -> std.bytes.Bytes needs { Krb5, Krb5Grant, CMemory } fails { KrbCode } {
+    let auth = Address {}
+    check(Krb5.auth_context(s.context, mut auth))?
+    let result = try s.request_with(mut auth)
+    if auth.value != 0 { let _ = Krb5.free_auth(s.context, AuthContext { raw: auth.value }) }
+    result?
+}
+
+fn KrbState.request_with(s: KrbState, mut auth: Address) -> std.bytes.Bytes needs { Krb5, Krb5Grant, CMemory } fails { KrbCode } {
+    let handle = AuthContext { raw: auth.value }
+    check(Krb5.auth_flags(s.context, handle, KRB5_AUTH_CONTEXT_DO_SEQUENCE))?
+    check(Krb5.auth_checksum(s.context, handle, GSS_CHECKSUM))?
+    let memory = CBuffer.of(BINDINGS_AND_FLAGS)?
+    let out = Data {}
+    let rc = Krb5Grant.request(s.context, mut auth, AP_OPTS_USE_SUBKEY, memory.data(0, BINDINGS_AND_FLAGS.len()), s.creds, mut out)
+    memory.free()
+    let request = out.take(s.context)
+    check(rc)?
+    request
+}
+
+/// The token's time lies between `first` and the `last` of the answer.
+fn KrbState.token(s: KrbState, first: i64) -> Token needs { Krb5, Krb5Grant, CMemory } fails { KdcError } {
+    let out = DerWriter.new(s.room)
+    let last = first
+    let repeated = s.form is .Some(a) && (try a.repeat(s.context, s.creds.key.enctype, first, mut out)).is_ok()
+    if !repeated {
+        last = s.write_request(first, mut out) catch { KrbCode { .. } => fail KdcError { text: "cannot make a Kerberos token" } }
+    }
+    out.frame()
+    Token { text: std.enc.base64_str(out.written(), .Standard), last }
+}
+
+/// Lets the library write the AP-REQ, and gives the time when it was done.
+fn KrbState.write_request(s: KrbState, first: i64, mut out: DerWriter) -> i64 needs { Krb5, Krb5Grant, CMemory } fails { KrbCode } {
+    check(Krb5.set_time(s.context, (first / MICROS).to_u32(), (first % MICROS).to_i32()))?
+    let request = s.first_request()?
+    let sec = Flags {}
+    let usec = Number {}
+    check(Krb5Grant.time(s.context, mut sec, mut usec))?
+    let last = sec.value.to_i64() * MICROS + usec.value.to_i64()
+    if last < first || request.len() + TOKEN_WRAP > s.room { fail KrbCode { code: KRB5KRB_ERR_FIELD_TOOLONG } }
+    out.put(request.view_of())
+    last
 }
 
 /// Sets KRB5_CONFIG, so it must run while the process has one thread.
 pub fn load_krb5_config(path: str) needs { Krb5 } fails { KdcError } {
-    let err = std.bytes.Bytes.zeroed(ERROR_ROOM)
     let rc: i32 = provide { std.mem.Arena } {
         let name = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => fail KdcError { text: "invalid path" } }
-        Krb5.setup(name, mut err.slice_mut(0, ERROR_ROOM))
+        Krb5.set_env(c"KRB5_CONFIG", name, 1)
     }
-    if rc != 0 { fail KdcError { text: c_text(err) } }
-}
-
-fn c_text(b: std.bytes.Bytes) -> str {
-    let end = std.bytes.find_byte(b.view_of(), 0, b.len(), 0)
-    let out = std.bytes.Bytes.new()
-    out.push_bytes(b.view_range(0, end))
-    std.bytes.Bytes.into_str_lossy(move out)
+    if rc != 0 { fail KdcError { text: "setenv failed" } }
+    Krb5.free_context(new_context()?)
 }

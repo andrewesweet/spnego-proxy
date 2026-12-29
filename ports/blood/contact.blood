@@ -1,0 +1,185 @@
+/// One request to a KDC: which servers, their addresses, and the exchange, all before a deadline.
+namespace proxy
+
+const KRB5_KDC_UNREACH: i32 = -1765328228
+const KDC_PORT: str = "88"
+const MOST_HOST: u64 = 1024
+const MOST_PORT: u64 = 5
+const MOST_REPLY: u64 = 16 * 1024 * 1024
+const REPLY_PIECE: u64 = 16384
+
+@repr(C) @derive(Copy) pub struct Polled { fd: i32, wants: i16, seen: i16 = 0 }
+const POLLIN: i16 = 1
+const POLLOUT: i16 = 4
+const MSG_NOSIGNAL: i32 = 0x4000
+const SO_ERROR: i32 = 4
+
+/// The names of KDCs. The answers of a name server, before anybody checked them.
+pub shareable service Directory {
+    fn addresses(host: str, port: str, until: u64) -> Vec<std.sys.SocketAddr>;
+    /// The DNS answer about the SRV records of `owner`, or nothing.
+    fn services(owner: str, until: u64) -> std.bytes.Bytes;
+    /// A number from 0 to `most`.
+    fn draw(most: u32) -> u32;
+}
+
+/// One order of the servers per realm during an attempt. The proof follows the challenge to the
+/// same KDC, even if the first server was unreachable.
+@derive(Eq, Show)
+struct Servers { realm: str, names: Vec<str>, first: u64 = 0 }
+
+/// An equal part of the time that is left, for each of the servers that are left.
+fn share(until: u64, remaining: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < until { now + (until - now) / remaining } else { until }
+}
+
+fn unreachable() -> KrbCode { KrbCode { code: KRB5_KDC_UNREACH } }
+
+/// The requests of a login or of a grant. A proof goes to one KDC only.
+@derive(Copy)
+struct Errand { proof: bool = false, sent: bool = false }
+
+fn KrbState.ask_kdc(mut s: KrbState, realm: str, request: std.bytes.Bytes, until: u64, mut errand: Errand) -> std.bytes.Bytes
+    needs { Krb5, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    let listed = s.context.listed_kdcs(realm)?
+    let by_name = listed is .None
+    if by_name && !(s.servers is .Some(old) && old.realm == realm) { s.servers = discover(realm, until) }
+    let servers = match move listed {
+        .Some(names) => Servers { realm: realm.clone(), names },
+        .None => s.servers.clone() ?? fail unreachable(),
+    }
+    let n = servers.names.len()
+    for i in servers.first..n {
+        if std.sys.Clock.now() >= until { break }
+        let due = share(until, n - i)
+        let .Some(fd) = contact(servers.names[i], due) else { continue }
+        let reply = try exchange(fd, request, if errand.proof { until } else { due }, mut errand.sent)
+        close_raw(fd)
+        match move reply {
+            .Ok(bytes) => {
+                if by_name { s.servers = .Some(Servers { realm: servers.realm.clone(), names: servers.names.clone(), first: i }) }
+                return bytes
+            },
+            .Err(e) => if errand.proof && errand.sent { fail e },
+        }
+    }
+    fail unreachable()
+}
+
+/// `kdc` of krb5.conf: a host, an IPv6 address in brackets, with or without a port.
+fn kdc_address(entry: str) -> Option<HostPort> {
+    let text = if entry.starts_with("tcp/") { entry[4..entry.len()].clone() } else { entry.clone() }
+    let bracketed = text.starts_with("[")
+    if bracketed { text = text[1..text.len()].clone() }
+    let end = if bracketed { text.find("]") ?? return .None } else {
+        let colon = text.find(":") ?? text.len()
+        if colon < text.len() && text[colon + 1..text.len()].contains(":") { text.len() } else { colon }
+    }
+    let host = text[0..end].clone()
+    if host.is_empty() || host.len() > MOST_HOST { return .None }
+    let rest = text[if bracketed { end + 1 } else { end }..text.len()].clone()
+    if rest.is_empty() { return .Some(HostPort { host, port: KDC_PORT.clone() }) }
+    if !rest.starts_with(":") || rest.len() - 1 > MOST_PORT { return .None }
+    .Some(HostPort { host, port: rest[1..rest.len()].clone() })
+}
+
+/// A connection to the first address that answers.
+fn contact(entry: str, until: u64) -> Option<i32> needs { Directory, Sockets, std.sys.Net, std.sys.Clock } {
+    let .Some(at) = kdc_address(entry) else { return .None }
+    let addresses = Directory.addresses(at.host, at.port, until)
+    let left = addresses.len()
+    for to in addresses {
+        if std.sys.Clock.now() >= until { break }
+        if dial(to, share(until, left)) is .Some(fd) { return .Some(fd) }
+        left -= 1
+    }
+    .None
+}
+
+fn dial(to: std.sys.SocketAddr, until: u64) -> Option<i32> needs { Sockets, std.sys.Net, std.sys.Clock } {
+    let (address, len) = std.os.sockaddr_encode(to)
+    let fd = Sockets.socket(if to.is_v4() { AF_INET } else { AF_INET6 }, SOCKET_KIND, IPPROTO_TCP) catch { std.os.Errno { .. } => return .None }
+    let connected = match try Sockets.connect(fd, address, len) {
+        .Ok(_) => true,
+        .Err(e) => e.code == EINPROGRESS && ready(fd, POLLOUT, until) && no_error(fd),
+    }
+    if connected { return .Some(fd) }
+    close_raw(fd)
+    .None
+}
+
+fn no_error(fd: i32) -> bool needs { Sockets } {
+    let value = std.bytes.Bytes.zeroed(4)
+    let len = AddrLen { value: 4 }
+    Sockets.get_bytes(fd, SOL_SOCKET, SO_ERROR, mut value.slice_mut(0, 4), mut len) == 0 && std.bytes.load_u32_le(value.view_of(), 0) == 0
+}
+
+/// Waits until the socket can go on. `false` means that the time is over or that poll(2) failed.
+fn ready(fd: i32, wants: i16, until: u64) -> bool needs { Sockets, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        let one = Polled { fd, wants }
+        let wait = std.num.min((until - now + MILLISECOND - 1) / MILLISECOND, 1_000_000).to_i32()
+        match try Sockets.poll(mut one, 1, wait) {
+            .Ok(n) => if n > 0 { return std.sys.Clock.now() < until },
+            .Err(e) => if e.code != EINTR { return false },
+        }
+    }
+}
+
+/// `sent` tells that the whole request went out, even if no reply came.
+fn exchange(fd: i32, request: std.bytes.Bytes, until: u64, mut sent: bool) -> std.bytes.Bytes
+    needs { Sockets, std.sys.Clock } fails { KrbCode } {
+    let framed = std.bytes.Bytes.with_capacity(request.len() + 4)
+    framed.push_u32_be(request.len().to_u32())
+    framed.push_bytes(request.view_of())
+    let done: u64 = 0
+    while done < framed.len() {
+        if !ready(fd, POLLOUT, until) { fail unreachable() }
+        done += Sockets.send(fd, framed.view_range(done, framed.len()), MSG_NOSIGNAL).to_u64() catch {
+            std.os.Errno { code } => if code == EINTR || code == EAGAIN { 0 } else { fail unreachable() },
+        }
+    }
+    sent = true
+    let size = std.bytes.load_u32_be(receive(fd, 4, until)?.view_of(), 0).to_u64()
+    if size == 0 || size > MOST_REPLY { fail unreachable() }
+    let reply = receive(fd, size, until)?
+    if std.sys.Clock.now() >= until { fail unreachable() }
+    reply
+}
+
+fn receive(fd: i32, size: u64, until: u64) -> std.bytes.Bytes needs { Sockets, std.sys.Clock } fails { KrbCode } {
+    let out = std.bytes.Bytes.new()
+    let piece = std.bytes.Bytes.zeroed(std.num.min(size, REPLY_PIECE))
+    while out.len() < size {
+        if !ready(fd, POLLIN, until) { fail unreachable() }
+        let most = std.num.min(size - out.len(), REPLY_PIECE)
+        let n = Sockets.read(fd, mut piece.slice_mut(0, most)).to_u64() catch {
+            std.os.Errno { code } => if code == EINTR || code == EAGAIN { continue } else { fail unreachable() },
+        }
+        if n == 0 { fail unreachable() }
+        out.push_bytes(piece.view_range(0, n))
+    }
+    out
+}
+
+/// The servers of a realm in the order of RFC 2782.
+fn discover(realm: str, until: u64) -> Option<Servers> needs { Directory, std.sys.Clock } {
+    if std.sys.Clock.now() >= until { return .None }
+    let owner = "_kerberos._tcp.$realm"
+    if owner.ends_with(".") { owner = owner[0..owner.len() - 1].clone() }
+    if owner.len() >= MOST_NAME { return .None }
+    let answer = Directory.services(owner, until)
+    if std.sys.Clock.now() >= until { return .None }
+    let records = parse_srv(owner, answer.view_of()) catch { BadAnswer => return .None }
+    if records.is_empty() { return .None }
+    order_srv(mut records)
+    let names: Vec<str> = []
+    for r in records {
+        // An absolute target must not acquire a resolver search suffix.
+        names.push("${r.host}.:${r.port}")
+    }
+    .Some(Servers { realm: realm.clone(), names })
+}

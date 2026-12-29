@@ -40,12 +40,17 @@ shareable service KdcScript {
     fn seen() -> Seen;
 }
 
-fn on_login(mut s: Seen) -> Ticket fails { KdcError } {
+/// A ticket without a library behind it. Its number stands where a real one keeps the room of a token.
+fn numbered(n: u64, end: i64) -> Ticket { Ticket { state: KrbState { context: Context { raw: 0 }, room: n }, start: 0, end } }
+fn Ticket.number(t: Ticket) -> u64 { t.state.room }
+
+fn on_login(mut s: Seen, mut t: Ticket) fails { KdcError } {
     s.logins += 1
     if s.mood is .Down { fail KdcError { text: "Cannot contact any KDC" } }
     if s.mood is .Rejects { fail KdcError { proof: true, rejected: true, text: "Preauthentication failed" } }
     if s.mood is .Skew { fail KdcError { proof: true, accepted: true, text: "Clock skew too great" } }
-    Ticket { handle: s.logins, start: 0, end: if s.mood is .EndedLogin { 0 } else { 6 * KDC_HOUR }, proof: !(s.mood is .NoProof) }
+    t = numbered(s.logins, if s.mood is .EndedLogin { 0 } else { 6 * KDC_HOUR })
+    t.proof = !(s.mood is .NoProof)
 }
 
 /// KRB5_CRYPTO_INTERNAL, which libkrb5 gives for a session key of the wrong length.
@@ -57,9 +62,9 @@ fn on_fetch(mut s: Seen, tgt: Ticket) -> Ticket fails { KdcError } {
         .Doubt => fail KdcError { code: 44, text: "key version unavailable" },
         .Expired => fail KdcError { code: 32, text: "Ticket expired" },
         .NoService => fail KdcError { code: 7, text: "Server not found" },
-        .BadKey => fail problem_from(CRYPTO_INTERNAL, false, std.bytes.Bytes.zeroed(1)),
-        .EndedService => Ticket { handle: 99, start: 0, end: 0 },
-        _ => tgt,
+        .BadKey => fail problem_from(CRYPTO_INTERNAL, false, ""),
+        .EndedService => numbered(99, 0),
+        _ => numbered(tgt.number(), tgt.end),
     }
 }
 
@@ -68,7 +73,7 @@ fn on_token(mut s: Seen, ticket: Ticket, first: i64) -> Token fails { KdcError }
     s.tokens += 1
     // Two authenticators in the same microsecond are what BREAKER-11 is about.
     s.stamp = first
-    Token { text: "ticket-${ticket.handle}-token-${s.tokens}", last: first }
+    Token { text: "ticket-${ticket.number()}-token-${s.tokens}", last: first }
 }
 
 fn on_release(mut s: Seen) fails { KdcError } {
@@ -83,9 +88,9 @@ layer Kdc.Scripted: Kdc, KdcScript, Passwords needs { std.sys.Fs } {
         if std.sync.Shared.with_mutex(state, { mut s => s.mood == .LostLogin }) {
             fail KdcError { sent: true, text: "no reply" }
         }
-        Ticket { handle: 0, start: 0, end: 0 }
+        numbered(0, 0)
     }
-    fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError } {
+    fn login(mut start: Ticket, password: [u8], budget: u64) fails { KdcError } {
         let delay = std.sync.Shared.with_mutex(state, { mut s =>
             s.running += 1
             s.peak = std.num.max(s.peak, s.running)
@@ -98,12 +103,12 @@ layer Kdc.Scripted: Kdc, KdcScript, Passwords needs { std.sys.Fs } {
         }
         std.sync.Shared.with_mutex(state, { mut s =>
             s.running -= 1
-            on_login(mut s)?
+            on_login(mut s, mut start)?
         })
     }
-    fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_fetch(mut s, tgt)? }) }
+    fn fetch(mut tgt: Ticket, budget: u64) -> Ticket fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_fetch(mut s, tgt)? }) }
     fn token(ticket: Ticket, first: i64) -> Token fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_token(mut s, ticket, first)? }) }
-    fn release(ticket: Ticket) fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_release(mut s)? }) }
+    fn release(move ticket: Ticket) fails { KdcError } { std.sync.Shared.with_mutex(state, { mut s => on_release(mut s)? }) }
     fn mood(m: Mood) { std.sync.Shared.with_mutex(state, { mut s => s.mood = m }) }
     fn delay() { std.sync.Shared.with_mutex(state, { mut s => s.delay = true }) }
     fn break_close() { std.sync.Shared.with_mutex(state, { mut s => s.close_fails = true }) }
@@ -783,12 +788,12 @@ test "a held TGT still works after the password is gone, until the KDC refuses i
         for mood in [Mood.Works, Mood.Expired] {
             KdcScript.mood(.Works)
             let g = guard_of("/missing", 10)
-            let ticket = Ticket { handle: 7, start: 0, end: 6 * KDC_HOUR }
+            let ticket = numbered(7, 6 * KDC_HOUR)
             g.source.ticket = .Some(ticket)
             KdcScript.mood(mood)
             let a = Attempt { source: g.source, login: true, refresh: false, until: 30 * SECOND }
             let result = try a.run()
-            if mood == .Works { assert result is .Ok(t) && t.handle == 7 } else {
+            if mood == .Works { assert result is .Ok(t) && t.number() == 7 } else {
                 assert result is .Err(.Credential(_)) && a.source.ticket is .None
             }
         }

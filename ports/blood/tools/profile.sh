@@ -27,9 +27,15 @@ had=0
 for scenario in S1max crowd S2 S3 S4; do
     set -- -scenarios "$scenario"
     [ "$scenario" = crowd ] && set -- -scenarios S1max -workload "$tmp/crowd.json"
-    (cd ../../lab && go run ./cmd/lab bench -c blood -bins "counted=$tmp/counted" \
-        "$@" -rate-s2 200 -out "$tmp/$scenario") >"$tmp/log" 2>&1 || :
-    now=$(find "$tmp/raw" -name '*.profraw' | wc -l)
+    now=$had
+    # The tunnels of S4 end together with the scenario, and the lab may kill the proxy before it
+    # has written its counts.
+    for try in 1 2 3; do
+        [ "$now" -le "$had" ] || break
+        (cd ../../lab && go run ./cmd/lab bench -c blood -bins "counted=$tmp/counted" \
+            "$@" -rate-s2 200 -out "$tmp/$scenario-$try") >"$tmp/log" 2>&1 || :
+        now=$(find "$tmp/raw" -name '*.profraw' | wc -l)
+    done
     if [ "$now" -le "$had" ]; then
         cat "$tmp/log" >&2
         echo "$scenario left no counts" >&2

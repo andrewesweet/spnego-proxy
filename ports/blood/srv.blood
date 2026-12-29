@@ -1,0 +1,143 @@
+/// SRV records of RFC 2782 from a DNS answer of RFC 1035.
+namespace proxy
+
+const DNS_HEAD: u64 = 12
+const MOST_NAME: u64 = 255
+const MOST_LABEL: u64 = 63
+const POINTER: u8 = 0xc0
+const TYPE_SRV: u16 = 33
+const CLASS_IN: u16 = 1
+const QR_AND_TC: u8 = 0x82
+const IS_ANSWER: u8 = 0x80
+const RCODE: u8 = 0x0f
+/// Priority, weight, port and at least the root of a name.
+const SHORTEST_SRV: u64 = 7
+
+@derive(Eq, Show, Copy)
+struct BadAnswer {}
+
+@derive(Eq, Show)
+struct Srv { priority: u16, weight: u16, port: u16 = 0, host: str = "" }
+
+fn Srv.rank(s: Srv) -> u32 { s.priority.to_u32() * 2 + (if s.weight == 0 { 0 } else { 1 }) }
+
+/// Moves `at` over `n` bytes, never past `end`, and gives the place of the first one.
+fn skip(mut at: u64, n: u64, end: u64) -> u64 fails { BadAnswer } {
+    if n > end - at { fail BadAnswer {} }
+    let from = at
+    at += n
+    from
+}
+
+fn u16_at(m: [u8], mut at: u64, end: u64) -> u16 fails { BadAnswer } { std.bytes.load_u16_be(m, skip(mut at, 2, end)?) }
+
+/// A name, with its labels joined by dots. A byte that no host name or service name has becomes
+/// a space, so that such a name equals no name of ours.
+fn name_at(m: [u8], mut at: u64, end: u64) -> str fails { BadAnswer } {
+    let out = std.bytes.Bytes.new()
+    let place = at
+    let jumped = false
+    let read: u64 = 0
+    loop {
+        let limit = if jumped { m.len() } else { end }
+        let size = m[skip(mut place, 1, limit)?]
+        read += 1
+        if size & POINTER == POINTER {
+            let low = m[skip(mut place, 1, limit)?]
+            if !jumped { at = place }
+            jumped = true
+            place = (size & ~POINTER).to_u64() << 8 | low.to_u64()
+            read += 1
+            // Each byte of the message belongs to a name once at most, or the pointers form a ring.
+            if place >= m.len() || read > m.len() { fail BadAnswer {} }
+            continue
+        }
+        if size == 0 { break }
+        let n = size.to_u64()
+        if !out.is_empty() { out.push_byte('.') }
+        // The first length and the root take two more bytes than the text.
+        if n > MOST_LABEL || out.len() + n + 2 > MOST_NAME { fail BadAnswer {} }
+        let from = skip(mut place, n, limit)?
+        for i in from..from + n {
+            out.push_byte(if is_plain(m[i]) { m[i] } else { ' ' })
+        }
+        read += n
+    }
+    if !jumped { at = place }
+    out.to_str() catch { std.Malformed { .. } => fail BadAnswer {} }
+}
+
+/// The bytes that a name server's text form shows without a backslash.
+fn is_plain(c: u8) -> bool { c > ' ' && c < 0x7f && !(c is '"' | '$' | '(' | ')' | '.' | ';' | '@' | '\\') }
+
+fn is_host_name(name: str) -> bool {
+    if name.is_empty() || name.byte(0) == '-' { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c is '-' | '_' | '.') { return false }
+    }
+    true
+}
+
+/// The records of `owner`. One bad record or a cut message spoils the whole answer.
+fn parse_srv(owner: str, m: [u8]) -> Vec<Srv> fails { BadAnswer } {
+    let end = m.len()
+    if end < DNS_HEAD || end > MOST_MESSAGE || m[2] & QR_AND_TC != IS_ANSWER || m[3] & RCODE != 0 { fail BadAnswer {} }
+    let questions = std.bytes.load_u16_be(m, 4)
+    let answers = std.bytes.load_u16_be(m, 6).to_u64()
+    let others = std.bytes.load_u16_be(m, 8).to_u64() + std.bytes.load_u16_be(m, 10).to_u64()
+    let at = DNS_HEAD
+    for _ in 0..questions.to_u64() {
+        let _ = name_at(m, mut at, end)?
+        let _ = skip(mut at, 4, end)?
+    }
+    let out: Vec<Srv> = []
+    for i in 0..answers + others {
+        let name = name_at(m, mut at, end)?
+        let kind = u16_at(m, mut at, end)?
+        let class = u16_at(m, mut at, end)?
+        let _ = skip(mut at, 4, end)?
+        let size = u16_at(m, mut at, end)?.to_u64()
+        let from = skip(mut at, size, end)?
+        if i >= answers || kind != TYPE_SRV || class != CLASS_IN || !name.eq_ignore_ascii_case(owner) { continue }
+        out.push(srv_at(m, from, at)?)
+    }
+    if at != end { fail BadAnswer {} }
+    out
+}
+
+fn srv_at(m: [u8], from: u64, end: u64) -> Srv fails { BadAnswer } {
+    if end - from < SHORTEST_SRV { fail BadAnswer {} }
+    let at = from
+    let priority = u16_at(m, mut at, end)?
+    let weight = u16_at(m, mut at, end)?
+    let port = u16_at(m, mut at, end)?
+    let host = name_at(m, mut at, end)?
+    if at != end || port == 0 || !is_host_name(host) { fail BadAnswer {} }
+    Srv { priority, weight, port, host }
+}
+
+/// RFC 2782: zero weights first, inclusive draw, remove the winner. The 16-bit length of a DNS
+/// message bounds the count and so the sum of the weights.
+fn order_srv(mut list: Vec<Srv>) needs { Directory } {
+    list.sort_by { a, b => a.rank().cmp(b.rank()) }
+    for i in 0..list.len() {
+        let end = i
+        let sum: u32 = 0
+        while end < list.len() && list[end].priority == list[i].priority {
+            sum += list[end].weight.to_u32()
+            end += 1
+        }
+        if end == i + 1 { continue }
+        let k = i
+        let draw = Directory.draw(sum)
+        while draw > list[k].weight.to_u32() {
+            draw -= list[k].weight.to_u32()
+            k += 1
+        }
+        while k > i {
+            list.swap(k, k - 1)
+            k -= 1
+        }
+    }
+}
