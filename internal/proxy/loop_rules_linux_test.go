@@ -192,3 +192,24 @@ func TestLoopNamesTheLimitOfAWrite(t *testing.T) {
 		t.Errorf("the tunnel ended with %q", tun.reason)
 	}
 }
+
+func TestSecondEndLeavesTheSlotOfTheNextTunnel(t *testing.T) {
+	l := newHeldLoop(t)
+	_, _, first := l.holdTunnel(t, 0)
+	for i := range first.halves {
+		defer first.halves[i].src.Close() //nolint:errcheck // nothing was sent
+	}
+	l.forget(first)
+	_, _, next := l.holdTunnel(t, 0)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("nobody notices the second end")
+			}
+		}()
+		l.forget(first)
+	}()
+	if s := &l.shared.value; s.slots[next.loop.slot] != next || len(s.free) != 0 {
+		t.Errorf("the slot holds %p and %d are free, want %p and none", s.slots[next.loop.slot], len(s.free), next)
+	}
+}
