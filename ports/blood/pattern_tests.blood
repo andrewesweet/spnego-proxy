@@ -204,6 +204,33 @@ test "a pattern gives way to everything that ends a connection or needs its own 
     }
 }
 
+test "a request that makes no pattern of its own ends the old one" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let t = new_twins()
+        for path in ["a", "b", "c"] { assert t.agree(cfg, std.bytes.of_str("GET http://a.example/$path HTTP/1.1\r\nHost: a.example\r\n\r\n"), std.bytes.of_str(OK_ONE)) }
+        assert t.fits == 1
+        let empty = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        assert t.agree(cfg, std.bytes.of_str("HEAD http://a.example HTTP/1.1\r\nHost: a.example\r\n\r\n"), empty)
+        assert t.quick.work[0].pattern is .None
+        assert t.agree(cfg, std.bytes.of_str("GET http://a.example/d HTTP/1.1\r\nHost: a.example\r\n\r\n"), std.bytes.of_str(OK_ONE))
+    }
+}
+
+test "an answer that fits its pattern gets the date of now" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let t = new_twins()
+        let dates: Vec<str> = []
+        for _ in 0..5 {
+            assert t.agree(test_config(""), std.bytes.of_str(GET_ONE), std.bytes.of_str(OK_ONE))
+            dates.push(t.quick.work[0].date.text.clone())
+            std.sys.Clock.Test.advance(seconds(1))
+        }
+        assert t.quick.work[0].seen is .Some(seen) && seen.view().date_from_end > 0
+        for i in 1..5 { assert dates[i] != dates[i - 1] }
+    }
+}
+
 test "the answer to a HEAD request follows its request and not the one before" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
