@@ -57,5 +57,5 @@ test)
 	echo "$n samples build, run and give the expected output"
 	echo "works: $goose"
 	;;
-*) sed -n '2,6p' "$0"; exit 2 ;;
+*) sed -n '2s/^# //p' "$0"; exit 2 ;;
 esac
