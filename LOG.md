@@ -929,7 +929,7 @@ No figure reaches 5 %, so it is out. A count of system calls had led to an estim
 0.88 to 0.89 with the delay. That was wrong: the CPU did not fall in step with the calls.
 
 **What went wrong on two cores.** Two loops share the work, and the wait of one held up the
-other. There are two ways, and each was shown with a trial build on the VPS:
+other. Trial builds on the VPS point to two ways:
 
 - **At a low load the program uses one processor.** Then the second loop has nowhere to run
   while the first waits. A build that waited only with a single loop had the old p50 and p99.
@@ -937,7 +937,7 @@ other. There are two ways, and each was shown with a trial build on the VPS:
   from the poller with work leaves the poller alone. Another thread asks it only when a
   goroutine parks. With both processors kept in use, the p99 was 6.0 [5.4, 7.0] times the old one. A
   build that also woke another thread before each wait came back to 1.16 [0.85, 15.9],
-  and its CPU was 0.98 [0.85, 1.27].
+  and its CPU was 0.98 [0.85, 1.27]. The interval is wide, so this cause is likely and not proven.
 
 So a goroutine that blocks in a raw system call takes more from Go than its own processor.
 It also delays the first answer of a new client. On one core of the VPS the median went from 0.39
@@ -962,7 +962,7 @@ and keeps nothing of it. Only the `Date` line of an answer is kept, for a second
 A benchmark built the upstream head for one request with a `Traceparent` field. The median of five
 runs was 141 ns with one constant value, 148 ns with a new value each time and 139 ns without
 the field. The ranges overlap, and nothing was allocated. That covers one step and one field.
-S1max and S7 with changing fields wait for the setting in the lab.
+On the laptop S1max was 154,000 to 156,000 requests a second with and without a changing field.
 
 ### Answers to the shared ideas
 
