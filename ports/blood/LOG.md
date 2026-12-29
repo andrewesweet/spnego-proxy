@@ -1095,3 +1095,103 @@ and a new CONNECT that gets no answer within 5 s. Alone under the lock:
 | `release`, which users get | 0 of 5 fail | 0 of 5 fail |
 
 So it is not from this round, and it is open for the `dev` build.
+
+## Round five, 29 December 2026
+
+The acceptance race of round four, 12 blocks against round three: S4 on two cores
+takes 0.740 [0.736, 0.876] of the time and 0.104 instead of 0.078 CPU seconds for
+each GiB. S1max is at 0.979 [0.974, 0.985]. S2 CPU on two cores is at 1.049
+[1.025, 1.087] over 24 blocks.
+
+### The 5 % more S2 CPU on two cores
+
+We compared three programs on the VPS: the end of round three, the one in the race
+of the combination, and the end of round four. **Nothing that we can count became
+more expensive.** For each tunnel, with two loops:
+
+| Count | Round three | Combination | Round four |
+| --- | --- | --- | --- |
+| Instructions in the process, without the clearing in the poller | 53,200 | 52,900 | 53,400 |
+| The same with one loop | 51,400 | 51,700 | 52,000 |
+| Simulated misses: instructions, data, branches | 2.40, 0.65, 0.89 % | 2.41, 0.65, 0.92 % | 2.39, 0.65, 0.87 % |
+
+- System calls are the same but for one. `share` reads the CPU clock of its thread,
+  at most 100 times a second for each loop. That is under 0.01 % of a core. It moved
+  no tunnel.
+- Page faults stay below one for each tunnel. Thread switches are equal, about 6.
+- `slim`, the smaller slot, saves memory writes and adds none.
+
+So `share` does do nothing there. Two suspects are left, and we can't tell them apart
+without the laptop. One is the layout of the new build: its profile is new, and
+every function moved. The other is a cost that both programs have and that depends
+on timing: each new connection wakes both loops, see `one` below. A race of the same
+source with a second profile would settle the first.
+
+### Answers to the ideas of round four
+
+Counts are from the VPS and from the program at the end of round four.
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Plain requests move to an event loop after four in a row | Had it | Every connection lives in an event loop from its first byte. A request of S1max takes 2 `recv`, 2 `send`, one look at the upstream connection and 0.03 waits |
+| A busy loop hands tunnels to one that sleeps | Ours, `share` | |
+| What only the exchange needs leaves the record | Ours, `slim` | |
+| PBKDF2 and AES from OpenSSL | Ours, dropped | Round four |
+| An upload splices at once if 16 KiB or more are missing | Had it | Of 1 MiB the first 16 KiB, with the head, are copied. Then come two pairs of `splice` of 512 KiB |
+| Resting tunnels in a table, a tunnel only for steady traffic | Had it | A tunnel is a slot in a table and never a task. Its events go straight to that slot |
+| One timer that rings before all limits | Had it in effect | One heap for each loop, and its head is the time limit of the wait. A new limit wakes nobody |
+| Fewer wake-ups between two loops in S4 | Tried | Round four: 14 % fewer waits with a pause, the same CPU |
+| Empty the buffer pools after a burst | Had it | A loop keeps 16 empty buffers at most, and all others go back at once |
+| Drop the look at the upstream connection before each request | Not taken | It is one of five calls. Without it, bytes that nobody asked for could pass for the answer to the next request |
+| One buffer that is cleared once, a pause, a report of room | Ours, dropped | Round four |
+| Give the pages of the program file back | Dropped | Round four: the control group does not change |
+
+The facts for everybody. The poller reports states and not changes, so bytes behind
+an urgent mark are reported again, and the new case passes. The first read that sees
+a reset writes it down in the session. A loop looks at the clocks after each batch.
+An early answer is read while the request still goes out. Limits move with a tunnel
+since round four.
+
+### Where a request of S1max spends its time
+
+One core on the VPS: **16 % in the program and 84 % in the kernel.** The program
+takes about 19,100 instructions for a request. The kernel handles exactly four
+segments, two in and two out, with no ACK of its own, so TCP is at its minimum.
+
+| Part of the program | Instructions |
+| --- | --- |
+| Reading both heads, with names and values checked | 5,900 |
+| Writing both heads | 2,900 |
+| Getting and freeing memory | 2,300 |
+| The steps of the loop | 4,000 |
+| The date | 660 |
+| Rest | 3,300 |
+
+If a third of that went away, S1max would rise by about 5 %.
+
+### Where the memory of S6 is
+
+64 clients read 32 KiB a second each. With 157 MiB in the control group, 124 are in
+sockets and 25 in the process. For each slow client that is:
+
+| Place | KiB |
+| --- | --- |
+| Waiting in the socket of the client | 888 |
+| Received from the upstream and not read yet | 1,007 |
+| Copied into the process, because the socket is full | 386 |
+
+The client takes 30 s for the first two. The window towards the upstream only grew
+that large because the proxy read the first MiB at full speed.
+
+### Candidates
+
+| Name | Step | Metric | Evidence |
+| --- | --- | --- | --- |
+| `slow` | The proxy holds what a client takes in about a tenth of a second, and not what fits. `TCP_NOTSENT_LOWAT` bounds what waits in the socket. A client that keeps up gets the full room after a few rounds | S6, peak memory | The option alone, set from outside: 157 to 111 MiB. The window of the upstream should follow once less is read ahead |
+| `one` | A new connection wakes one loop and not all of them | S2 CPU on two cores | Exclusive wake-ups, set from outside: 5.6 thread switches for each tunnel and not 6.8, the same as with one loop |
+| `plain` | A request pays only for what is new in it: fields that stand as they should go out in one copy, the date is written once a second, and a head like the last one on its connection is not parsed again | S1max | About 5,500 of 19,100 instructions. At 16 % that is 4.6 %, and more where the kernel is faster, so this one is at the border |
+| One buffer of calls for the kernel, `io_uring` | | S1max | Not taken. Containers often forbid it, so the port would need both ways |
+| Changes of state and not states | | S1max | Round three measured 1.018 |
+
+`proxy_peak_mib` is a diagnostic in the lab, and `scenarioMetrics` has only the p99 for
+S6. So `slow` needs a word on whether its metric can be named.
