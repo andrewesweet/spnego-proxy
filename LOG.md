@@ -914,6 +914,16 @@ sent a plain first answer the short way, which splices a long body. It passed al
 It was meant for the p99 of S6, which needs no repair, and no scenario measures the first
 answer alone. S3 CPU did not move, 0.099 against 0.098 s for each GiB. So it is out.
 
+### Heads that change with each request
+
+The short way for plain requests does not need heads that repeat. It parses each head anew
+and keeps nothing of it. Only the `Date` line of an answer is kept, for a second.
+
+A benchmark built the upstream head for one request with a `Traceparent` field. The median of five
+runs was 141 ns with one constant value, 148 ns with a new value each time and 139 ns without
+the field. The ranges overlap, and nothing was allocated. That covers one step and one field.
+S1max and S7 with changing fields wait for the setting in the lab.
+
 ### Answers to the shared ideas
 
 | Idea | Answer | Evidence |
