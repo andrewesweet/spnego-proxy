@@ -157,6 +157,10 @@ At most 32 pipes have that size, and the others hold 64 KiB, because Linux limit
 to 64 MiB together.
 The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 
+For a slow reader of a large body the kernel holds little as well. The proxy starts with room for 32 KiB in the socket of the reader
+(`TCP_NOTSENT_LOWAT`) and takes no more from the other side at once. The room doubles while the reader takes it quickly, and above 256 KiB
+there is no bound. Bodies that are sent on in chunks and tunnels do not have this bound.
+
 ### Timeouts and drain
 
 - `-dial-timeout` covers lookup, TCP and TLS across all addresses for a single dial.
@@ -391,6 +395,7 @@ changes and framing conflicts.
 | `rest` | tunnels that have been quiet for 500 ms: no task and no timer, only an entry in a table |
 | `alarm` | one timer for all time limits of a connection |
 | `splice`, `halves` | moving bulk data between sockets inside the kernel. Using a connection from both sides at once |
+| `room` | how much waits in a socket for a slow reader |
 | `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |
 | `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5, and the key of the password) |

@@ -1451,3 +1451,52 @@ Five faults, all repaired before the race. The first four have a test that fails
 The facts for everybody: the first three come from this port or were tested here in round four. An answer that comes while the request is
 being written is read (`an_answer_before_the_whole_body_ends_the_client_connection`). A tunnel at rest takes its times along
 (`the_idle_limit_counts_from_the_last_byte_also_at_rest`).
+
+## Round six, 29 December 2026
+
+### A slow client holds less
+
+In S6 64 clients read 32 KiB a second each from bodies of 64 MiB. The proxy held 135 MiB, and 128 MiB of that was in the kernel, for its sockets:
+
+| Where, in MiB | Before | Bound from 64 KiB | Bound from 32 KiB |
+| --- | ---: | ---: | ---: |
+| Waiting to go to the clients | 64 | 5 | 3 |
+| Received from the upstream and not read yet | 64 | 40 to 46 | 9 to 11 |
+| Peak of the whole proxy | 135 | 51 to 58 | 20 to 22 |
+
+The bound is Blood's: `TCP_NOTSENT_LOWAT` on the socket of the reader. It doubles when the reader takes twice as much with at most 0.1 s of waiting,
+and halves after 0.4 s of waiting. Above 256 KiB there is none. Two things differ:
+
+- **It begins at 32 KiB, and the proxy reads no more than that at once.** The first bytes always go fast, because the way to the client is still
+  empty. When Linux sees 64 KiB read in one round trip, it enlarges the receive buffer for good, on the loopback to 1 MiB at once.
+- **The socket remembers its room.** A quick client pays for the start with its first large body, and later one `getsockopt` for each body above
+  64 KiB. So S3 is level.
+
+CPU for each body of 1 MiB on 16 connections that stay open, against the end of round five, in turns of 100 ms: 0.998 [0.990, 1.013] for downloads
+and 1.001 [0.990, 1.006] for uploads. A program that forgets the room after each body needs 1.135 [1.107, 1.175] for downloads. So much does the
+first large body of a new connection cost, 18 µs.
+
+The same bound holds for uploads to a slow server. Bodies that go on in chunks and tunnels do not have it, because they do not pass `splice_body`.
+
+Tried and dropped: to hold the receive buffer with `SO_BUF_LOCK` while the room is at its least. That gave 19 MiB from 64 KiB on. But Linux goes on
+raising the mark that a read has to pass before the buffer grows. So after the hold the buffer never grew again, and a server far away would have
+stayed at 64 KiB for each round trip.
+
+### Answers to the shared ideas of round five
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The last plain request as a pattern, and gaps for the values that change (Rust) | had them | idea 1 of round five |
+| The key of the password from the library for TLS (Rust) | had it | idea 2 of round five |
+| Little room for a slow client (Blood) | adopted and extended | the bound above. It also keeps the receive buffer of the upstream connection small |
+| Equal field lines are not parsed again, and the date is written once a second (Blood) | had them | the pattern compares the whole head, and `http_date` keeps its text for a second |
+| The same, line by line (Blood) | had it, in another form | the gaps of the pattern |
+| The loop waits up to 200 µs in its own epoll set, or 100 µs with one loop (Go) | not practical | it saves calls through the runtime of Go. A thread of tokio waits in `epoll_wait` itself, 1.94 times for each request of S1, and to look without waiting would keep a processor busy |
+| A new connection wakes one loop and not all (Blood) | had it | one task accepts, so one thread wakes |
+| A plain first answer goes the short way too (Go) | not adopted | no scenario measures it, and it won nothing for Go. Here the first request makes the pattern |
+| `io_uring` with one call for each batch (Rust) | tried without a gain | the toys of round five |
+| Accepted sockets inherit their options, `poll` before `accept`, one `getrandom` for each token (Rust) | had them | the time of S2, won back, in round five |
+
+The facts for everybody: the floor, the changing field and the check of the 2xx header section come from this port or were tested here. One task
+accepts all waiting clients in step with the other tasks of its thread, and conform has a case with 600 busy tunnels, which passes with one and
+with two workers.
