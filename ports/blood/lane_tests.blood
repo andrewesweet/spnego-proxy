@@ -289,11 +289,11 @@ test "writes of the agreement restart the write clock and not the idle clock" {
             r.l.slots[0].session.commit(0)
             r.l.serve(r.hub, 0, 0)
             let first = r.l.slots[0].session.client.passed
-            assert first > 0 && first < r.l.slots[0].session.head_left
+            assert first > 0 && first < r.l.slots[0].session.before_tunnel
             while read_wire(mut r.client) {}
             std.sys.Clock.Test.advance(std.time.Duration { ns: (200 * MS).to_i64() })
             r.l.serve(r.hub, 0, 200 * MS)
-            assert r.l.slots[0].session.client.passed > first && r.l.slots[0].session.client.passed < r.l.slots[0].session.head_left
+            assert r.l.slots[0].session.client.passed > first && r.l.slots[0].session.client.passed < r.l.slots[0].session.before_tunnel
             if speaks { r.l.slots[0].session.progress(250 * MS) }
             assert r.l.slots[0].session.deadline(r.hub.config) == .Some(limit)
             assert r.l.slots[0].session.is_stuck() == speaks
@@ -691,7 +691,7 @@ test "the last words of a lost side fit into the bound" {
             r.l.slots[0].session.client.tx.resize(MOST_HELD - free, 'y')
             r.l.slots[0].session.server.tx.push_str("more")
             r.l.serve(r.hub, 0, 0)
-            assert r.l.slots[0].session.server.deaf
+            assert r.l.slots[0].session.server.write_failed
             assert r.l.slots[0].session.client.waiting() == std.num.min(MOST_HELD, MOST_HELD - free + 50_000)
             r.end()
         }

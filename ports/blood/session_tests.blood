@@ -117,9 +117,9 @@ test "a pipelined request survives a write that failed before it" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
         let s = sent("$GET_ONE$GET_TWO", cfg, true)
-        s.server.deaf = true
+        s.server.write_failed = true
         s.server.broken = true
-        s.server_deaf()
+        s.server_write_failed()
         assert s.drive(cfg, false, 0) is .Nothing
         s.server.eof = true
         assert s.drive(cfg, false, 0) is .Token
@@ -421,7 +421,7 @@ test "every way out of a tunnel does without what its setup needed" {
                 let _ = drain(mut s.client)
                 let _ = drain(mut s.server)
                 s.wrote(Taken { server: true, client: true }, now)
-                s.server_deaf()
+                s.server_write_failed()
                 s.retire_parked()
             }
             assert s.ending.text() == match way {
@@ -1268,7 +1268,7 @@ test "a tunnel open leaves the first payload byte after the complete head" {
         expected.push_str("HTTP/1.1 200 OK\r\nX-Bytes: ")
         expected.push_byte(255)
         expected.push_str("\r\nDate: ${http_date(std.sys.Clock.wall())}\r\nVia: 1.1 ${cfg.pseudonym}\r\n\r\n")
-        assert s.head_left == expected.len()
+        assert s.before_tunnel == expected.len()
         expected.push_str("banner")
         assert s.client.tx.view_of() == expected.view_of()
     }
@@ -1394,7 +1394,7 @@ test "a session is settled only while another look at it would change nothing" {
                     "server left" => { s.server.eof = true },
                     "client lost" => { s.client.broken = true },
                     "server lost" => { s.server.broken = true },
-                    "server deaf" => { s.server.deaf = true },
+                    "server deaf" => { s.server.write_failed = true },
                     _ => (),
                 }
                 assert s.is_settled() == ((state == "asked" || state == "idle") && change == "none")

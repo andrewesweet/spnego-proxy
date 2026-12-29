@@ -40,7 +40,7 @@ pub struct Wire {
     pub fin: bool = false
     hang_up: bool = false
     pub broken: bool = false
-    pub deaf: bool = false
+    pub write_failed: bool = false
     pub watched: u8 = 0
     pub nagged: bool = false
     /// The OpenSSL connection, or 0 when the bytes are plain.
@@ -189,7 +189,7 @@ pub struct Session {
     ending: Ending = .Open
     setup: u64 = NEVER
     target: str = ""
-    head_left: u64 = 0
+    before_tunnel: u64 = 0
     check_at: u64 = NEVER
     pub mark: u64
 }
@@ -370,7 +370,7 @@ fn Session.stop_upload(mut s: Session) {
 /// When a server that refused an upload gets to see the end of our stream. It may
 /// read to that end, but another server drops the rest of its answer there.
 fn Session.hang_up_at(s: Session, cfg: Config) -> u64 {
-    if !(s.phase is .Exchange) || !s.work[0].upload.stopped || !s.answered || s.server.finish || s.server.deaf || !s.awaits_server() { return NEVER }
+    if !(s.phase is .Exchange) || !s.work[0].upload.stopped || !s.answered || s.server.finish || s.server.write_failed || !s.awaits_server() { return NEVER }
     if s.work[0].download.framing is .UntilClose { return NEVER }
     s.mark + (if cfg.response_timeout > 0 { std.num.min(cfg.response_timeout / 2, LINGER) } else { LINGER })
 }
@@ -382,8 +382,8 @@ pub fn Session.hang_up(mut s: Session, cfg: Config, now: u64) -> bool {
     true
 }
 
-pub fn Session.server_deaf(mut s: Session) {
-    if !s.server.deaf || !(s.phase is .Exchange) || s.is_connect() { return }
+pub fn Session.server_write_failed(mut s: Session) {
+    if !s.server.write_failed || !(s.phase is .Exchange) || s.is_connect() { return }
     s.server.broken = false
     s.work[0].upload.stopped = true
 }
@@ -417,8 +417,8 @@ struct Look { mark: u64 = NEVER, left: u64 = 0 }
 pub struct Taken { pub server: bool, pub client: bool }
 
 pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
-    let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.deaf
-    let heard = taken.client && s.phase is .Tunnel && s.client.passed > s.head_left
+    let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.write_failed
+    let heard = taken.client && s.phase is .Tunnel && s.client.passed > s.before_tunnel
     if (taken.server && !refused) || heard { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
     s.pace(now)
@@ -437,7 +437,7 @@ pub fn Session.owes_answer(s: Session) -> bool {
 }
 
 pub fn Session.is_settled(s: Session) -> bool {
-    if s.client.broken || s.client.deaf || s.server.broken || s.server.deaf { return false }
+    if s.client.broken || s.client.write_failed || s.server.broken || s.server.write_failed { return false }
     if !s.client.rx.is_empty() || !s.server.rx.is_empty() || s.client.eof || s.server.eof { return false }
     s.phase is .Head || (s.phase is .Exchange && !s.answered && s.work[0].upload.done)
 }
@@ -847,7 +847,7 @@ fn Session.commit(mut s: Session, now: u64) {
     s.retire_parked()
     s.work = []
     s.setup = NEVER
-    s.head_left = s.client.waiting()
+    s.before_tunnel = s.client.waiting()
     s.server.passed = 0
     s.client.passed = 0
     s.client.stuck_since = NEVER
@@ -922,7 +922,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
                 return s.bad_response(.UnparseableResponse, "malformed HTTP response", cfg, now)
             }
             let cause = s.server.tls_failure
-            if s.server.broken || (s.server.eof && s.server.deaf) { return s.bad_response(cause, "connection lost", cfg, now) }
+            if s.server.broken || (s.server.eof && s.server.write_failed) { return s.bad_response(cause, "connection lost", cfg, now) }
             if s.server.eof { return s.bad_response(if s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
             return .Wait
         },
@@ -973,7 +973,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
     }
     if framing is .Chunked && head.has(CONTENT_LENGTH) { log_conflict("response", head) }
     let early = !s.work[0].upload.done || s.server.waiting() > 0
-    if head.wants_close() || framing is .UntilClose || early || stopping || s.server.deaf { s.keep = false }
+    if head.wants_close() || framing is .UntilClose || early || stopping || s.server.write_failed { s.keep = false }
     if early && head.status >= 400 { s.stop_upload() }
     let how = Homeward {
         refusal: connect
@@ -1031,7 +1031,7 @@ fn Session.relay_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log
         }
         if !s.work[0].download.done {
             if !s.server.rx.is_empty() || !(s.server.eof || s.server.broken) { return .Wait }
-            if s.server.broken || s.server.deaf || !s.work[0].download.may_end() { return s.bad_body(cfg, now) }
+            if s.server.broken || s.server.write_failed || !s.work[0].download.may_end() { return s.bad_body(cfg, now) }
         }
     }
     // A 2xx or a 3xx alone does not end the upload.

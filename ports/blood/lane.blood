@@ -52,6 +52,8 @@ const TCP_KEEPINTVL: i32 = 5
 const TCP_INFO: i32 = 11
 const TCP_QUICKACK: i32 = 12
 const TCP_NOTSENT_LOWAT: i32 = 25
+const TCPI_LAST_DATA_SENT_MS: u64 = 44
+const TIOCOUTQ: u64 = 0x5411
 const AF_INET: i32 = 2
 const AF_INET6: i32 = 10
 /// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
@@ -473,7 +475,7 @@ fn Pipes.take_back(mut p: Pipes, mut w: Wire) needs { std.sys.Net } {
     let .Some(ends) = w.pipe else { return }
     if w.piped > 0 && !w.broken { return }
     w.pipe = .None
-    if w.broken || w.deaf || p.empty.len() >= SPARE_PIPES {
+    if w.broken || w.write_failed || p.empty.len() >= SPARE_PIPES {
         p.open -= 1
         close_pipe(ends)
     } else {
@@ -961,12 +963,12 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let before_down = l.slots[i].session.client.passed
         if l.slots[i].session.new_unsent() is .Some(most) { limit_unsent(l.slots[i].session.client.fd, most) }
         let up = flush(mut l.slots[i].session.server)
-        if up && l.slots[i].session.server.deaf {
+        if up && l.slots[i].session.server.write_failed {
             l.slots[i].session.server.last_words(l.slots[i].session.client.waiting())
-            l.slots[i].session.server_deaf()
+            l.slots[i].session.server_write_failed()
         }
         let down = flush(mut l.slots[i].session.client)
-        if down && l.slots[i].session.client.deaf {
+        if down && l.slots[i].session.client.write_failed {
             l.slots[i].session.client.last_words(l.slots[i].session.server.waiting())
         }
         let moved = if l.slots[i].session.phase is .Tunnel {
@@ -1069,7 +1071,7 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
         let attrs: Vec<Attr> = [
             attr("client_addr", old.session.peer), attr("target", old.session.target), attr("reason", old.session.ending.text())
             Attr { key: "bytes_up", value: .Number(up) }
-            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, old.session.head_left)) }
+            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, old.session.before_tunnel)) }
         ]
         if !old.session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
         Log.event(.Info, "tunnel closed", attrs)
@@ -1123,7 +1125,7 @@ priv fn Pipes.finish_side(mut p: Pipes, mut w: Wire, discard: bool, expired: boo
         }
         if w.waiting() != 0 { return false }
         let count = IntOption { value: 0 }
-        if Sockets.outq(w.fd, 0x5411, mut count) != 0 || count.value > 0 { return false }
+        if Sockets.outq(w.fd, TIOCOUTQ, mut count) != 0 || count.value > 0 { return false }
     }
     if !tls_end { w.reset() }
     p.drop(mut w)
@@ -1458,7 +1460,7 @@ fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
 }
 
 fn flush(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
-    if !w.is_open() || w.broken || w.deaf { return false }
+    if !w.is_open() || w.broken || w.write_failed { return false }
     if w.tls != 0 {
         let moved = w.flush_tls()
         if !w.hang_up || !w.fin { return moved }
@@ -1502,12 +1504,12 @@ fn limit_unsent(fd: i32, most: u32) needs { Sockets } {
 
 fn Wire.give_up(mut w: Wire) {
     w.lose()
-    w.deaf = true
+    w.write_failed = true
 }
 
 fn Wire.last_words(mut w: Wire, ahead: u64) needs { std.sys.Net } {
     let held = ahead + w.rx.len()
-    if !w.deaf || w.tls != 0 || held >= MOST_HELD { return }
+    if !w.write_failed || w.tls != 0 || held >= MOST_HELD { return }
     let f = std.os.from_raw(w.fd)
     let _ = std.sys.Net.recv_upto(f, mut w.rx, std.num.min(READ_SIZE, MOST_HELD - held)) ?? 0
     let _ = std.os.into_raw(move f)
@@ -1595,11 +1597,10 @@ fn tcp_info(fd: i32, at: u64) -> Option<u64> needs { Sockets } {
 fn Session.still_sending(mut s: Session, now: u64) -> bool needs { Sockets } {
     if !(s.phase is .Exchange) || s.answered || !s.server.rx.is_empty() || s.setup <= now || s.client.stuck_since != NEVER { return false }
     let count = IntOption { value: 0 }
-    if Sockets.outq(s.server.fd, 0x5411, mut count) != 0 { return false }
+    if Sockets.outq(s.server.fd, TIOCOUTQ, mut count) != 0 { return false }
     let left = count.value.to_u64()
     if left > 0 && s.work[0].look.mark == s.mark && left >= s.work[0].look.left { return false }
-    // tcpi_last_data_sent, in milliseconds.
-    let .Some(ago) = tcp_info(s.server.fd, 44) else { return false }
+    let .Some(ago) = tcp_info(s.server.fd, TCPI_LAST_DATA_SENT_MS) else { return false }
     let sent = now - std.num.min(now, ago * 1_000_000)
     // The kernel's clock is coarse.
     if sent < s.mark + 50_000_000 { return false }
