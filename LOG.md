@@ -723,6 +723,29 @@ tunnels. S1 on two cores shows nothing in these blocks. The p99 of S1 moved both
 ways, 3.4 to 4.1 ms with the delay and 2.0 to 1.4 ms without, over blocks that
 differ by more than that. Only the laptop can judge it.
 
+The race on the laptop compares `9746f0c` with `f217b1b`, the same branch without the
+idea. 12 blocks, new over old. For requests a second more is better, for the rest less.
+
+| Metric | One core | Two cores | One core, delay of 500 µs |
+| --- | --- | --- | --- |
+| S1max, requests a second | 1.299 [1.285, 1.303] | not run | not run |
+| S1max CPU | 0.768 [0.767, 0.777] | not run | not run |
+| S1 CPU | 0.976 [0.956, 1.015] | 0.981 [0.966, 1.001] | 0.966 [0.930, 0.992] |
+| S1 p99 | 1.060 [0.970, 1.162] | 1.045 [1.016, 1.149] | 0.997 |
+| S2 CPU | 1.013 [1.003, 1.029] | 0.989 | 1.013 |
+| S3 CPU, download | 1.002 | not run | not run |
+| S3 CPU, upload | 1.007 [1.000, 1.060] | not run | not run |
+| S4 | 1.012 [0.986, 1.021] | 1.016 [1.005, 1.022], its time | not run |
+| S5 control group, S6 peak, S8 start | 0.998, 1.000, 1.003 | not run | not run |
+
+- **The gain.** S1max went from 120,500 to 156,700 requests a second, and its CPU for
+  1,000 requests from 8.28 to 6.36 ms. S1 CPU with the delay gained 3 %, too little
+  to name it for the acceptance race.
+- **Small losses.** Three intervals lie above 1: S2 CPU on one core by 1.3 %, the
+  time of S4 on two cores by 1.6 %, and the p99 of S1 on two cores by 4.5 %, 0.333
+  to 0.336 ms in the medians. All are inside the limits. Neither S2 nor S4 passes
+  through the new code, and nobody has looked for the cause.
+
 - **How plain requests get into the loop.** A client starts in the general path.
   After four plain requests in a row its two sockets move to an event loop. The
   loop knows a request that has arrived whole and an answer with a plain head and
