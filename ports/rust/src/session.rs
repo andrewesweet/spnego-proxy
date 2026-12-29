@@ -30,7 +30,7 @@ use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
-use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, committed};
+use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked};
 
 mod short;
 
@@ -261,13 +261,14 @@ impl Session<'_, '_> {
                 let upstream = (!self.bypass).then(|| Arc::clone(&self.config.upstream.address));
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
-                committed(&client, &server.stream, &activity);
+                let peer = Some((self.client_addr, target, upstream));
+                let relay = Relay::commit(&client, &server.stream, &activity, &answer, peer);
                 return Some(Box::new(Tunnel {
                     client: Some(Prefixed::new(buf, client)),
                     server: Some(Prefixed::new(server.buf, server.stream)),
                     activity,
                     idle: self.config.idle_timeout,
-                    relay: Relay::new(&answer, Some((self.client_addr, target, upstream))),
+                    relay,
                 }));
             }
             Next::ClientOnly | Next::Continue | Next::Drop => {}
@@ -948,14 +949,14 @@ const MOST_MESSAGES_AT_REST: u8 = 8;
 impl Resting {
     #[cfg(test)]
     pub(crate) fn new(client: TcpStream, server: TcpStream, idle: Option<Duration>) -> Self {
-        committed(&client, &server, &Activity::new());
+        let relay = Relay::commit(&client, &server, &Activity::new(), &[], None);
         Self {
             client: client.into_std().unwrap(),
             server: server.into_std().unwrap(),
             last: Instant::now(),
             idle,
             messages_without_pause: 0,
-            relay: Relay::new(&[], None).pause(),
+            relay: relay.pause(),
         }
     }
 
@@ -1112,13 +1113,15 @@ mod tests {
             "a.test:443".into(),
             None,
         );
+        let none = Vec::new();
+        let relay = Relay::commit(&none, &none, &Activity::new(), &[], Some(peer));
         let mut resting = Resting {
             client: no_socket(),
             server: no_socket(),
             last: Instant::now(),
             idle: None,
             messages_without_pause: 0,
-            relay: Relay::new(&[], Some(peer)).pause(),
+            relay: relay.pause(),
         };
         let left = resting.pass(Side::Client, Duration::ZERO).expect("a fault");
         assert!(resting.wake(left).is_err());

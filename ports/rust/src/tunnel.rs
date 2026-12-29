@@ -671,12 +671,6 @@ fn abortive(s: &impl Socket, arm: bool) {
     }
 }
 
-pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &Activity) {
-    abortive(client, true);
-    abortive(server, true);
-    activity.start();
-}
-
 fn acknowledged(tcp: &TcpStream) -> bool {
     let mut pending: libc::c_int = 0;
     // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
@@ -790,7 +784,21 @@ fn aborted(side: Side) -> &'static str {
 }
 
 impl Relay {
-    pub(crate) fn new(answer: &[u8], peer: Option<Names>) -> Self {
+    /// From here on a drop resets both connections, and the idle limit counts.
+    pub(crate) fn commit(
+        client: &impl Socket,
+        server: &impl Socket,
+        activity: &Activity,
+        answer: &[u8],
+        peer: Option<Names>,
+    ) -> Self {
+        abortive(client, true);
+        abortive(server, true);
+        activity.start();
+        Self::new(answer, peer)
+    }
+
+    fn new(answer: &[u8], peer: Option<Names>) -> Self {
         let mut down = Flow::new(Side::Client);
         down.waiting = BytesMut::from(answer);
         Self {
@@ -968,8 +976,7 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Socket,
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
-    committed(&client, &server, activity);
-    Relay::new(&[], None)
+    Relay::commit(&client, &server, activity, &[], None)
         .run(&mut Some(client), &mut Some(server), activity, idle, None)
         .await
 }
