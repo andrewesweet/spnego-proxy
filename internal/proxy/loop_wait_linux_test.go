@@ -40,7 +40,8 @@ func TestLoopWaitDecision(t *testing.T) {
 			t.Fatal("a second wait right after one in vain")
 		}
 		skipped := 0
-		for ; !next(w, false, 1); skipped++ {
+		for !next(w, false, 1) {
+			skipped++
 		}
 		if skipped != want {
 			t.Fatalf("%d waits left out, want %d", skipped, want)
@@ -68,9 +69,9 @@ func TestLoopWaitPoll(t *testing.T) {
 		t.Fatal(err)
 	}
 	var w loopWait
-	events := make([]syscall.EpollEvent, 4)
+	var events [4]syscall.EpollEvent
 	start := time.Now()
-	if n := w.poll(ep, events); n != 0 || time.Since(start) < loopWaitOnce/2 && !w.never {
+	if n := w.poll(ep, events[:]); n != 0 || time.Since(start) < loopWaitOnce/2 && !w.never {
 		t.Errorf("%d events of a silent set after %v", n, time.Since(start))
 	}
 	if w.never {
@@ -79,11 +80,11 @@ func TestLoopWaitPoll(t *testing.T) {
 	if _, err := syscall.Write(fds[1], []byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	if n := w.poll(ep, events); n != 1 || events[0].Fd != 7 {
+	if n := w.poll(ep, events[:]); n != 1 || events[0].Fd != 7 {
 		t.Errorf("%d events, first %+v, want one with 7", n, events[0])
 	}
 	_ = syscall.Close(ep)
-	if n := w.poll(ep, events); n != 0 || !w.never {
+	if n := w.poll(ep, events[:]); n != 0 || !w.never {
 		t.Errorf("%d events of a closed set, never = %v", n, w.never)
 	}
 }
