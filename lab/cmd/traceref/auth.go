@@ -26,36 +26,44 @@ type ticket struct {
 	start, end time.Time
 	renewable  bool
 
-	renewed bool
-	served  bool
-	doubted bool // KDC error 31 or 44, and no login since
-	early   bool
+	renewed      bool
+	served       bool
+	doubted      bool // KDC error 31 or 44, and no login since
+	onlyUntilOld bool
 }
 
 func (t *ticket) usable() bool {
-	return t != nil && time.Now().Before(t.end) && !(t.early && t.old())
+	return t != nil && time.Now().Before(t.end) && !(t.onlyUntilOld && t.old())
 }
 
 func (t *ticket) old() bool { return !time.Now().Before(t.end.Add(-t.end.Sub(t.start) / 6)) }
 
 func (t *ticket) due() bool { return !t.usable() || t.old() }
 
+type passwordVerdict int
+
+const (
+	unjudged passwordVerdict = iota
+	accepted
+	rejected
+)
+
 type attempt struct {
-	refusal refusal
-	named   bool
-	over    chan struct{}
-	ok      bool
-	refresh bool
-	value   string
-	sent    bool
-	mine    int
-	due     bool
-	mark    int
-	ends    time.Time
-	silent  bool
-	nobody  chan struct{}
-	left    sync.Once
-	why     string
+	refusal       refusal
+	named         bool
+	over          chan struct{}
+	ok            bool
+	refresh       bool
+	password      string
+	sent          bool
+	countedProofs int
+	due           bool
+	verdict       passwordVerdict
+	ends          time.Time
+	unanswered    bool
+	nobody        chan struct{}
+	left          sync.Once
+	why           string
 }
 
 type auth struct {
@@ -65,28 +73,28 @@ type auth struct {
 	serviceRealm                           string
 	skew                                   time.Duration
 
-	goOn bool
+	outlastsSilence bool
 
 	n, m     int
 	c, z     time.Duration
 	lifetime time.Duration
 
-	mu       sync.Mutex
-	now      *attempt
-	tgt      *ticket
-	service  *ticket
-	marked   string
-	count    int
-	open     time.Time
-	resume   time.Time
-	proofs   int
-	free     time.Time
-	last     time.Time
-	seen     string
-	first    []byte
-	watching bool
-	log      *slog.Logger
-	warned   bool
+	mu         sync.Mutex
+	now        *attempt
+	tgt        *ticket
+	service    *ticket
+	marked     string
+	count      int
+	closedFrom time.Time
+	resume     time.Time
+	proofs     int
+	free       time.Time
+	last       time.Time
+	seen       string
+	first      []byte
+	watching   bool
+	log        *slog.Logger
+	warned     bool
 }
 
 var (
@@ -94,7 +102,7 @@ var (
 )
 
 func (a *auth) configure(path string) error {
-	a.goOn = a.variant == "old-tgt"
+	a.outlastsSilence = a.variant == "old-tgt"
 	conf, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -230,7 +238,7 @@ func (a *auth) get(halt <-chan struct{}) (c credential, ok bool) {
 }
 
 func (a *auth) mayRefresh() bool {
-	return a.now == nil && !time.Now().Before(a.open) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
+	return a.now == nil && !time.Now().Before(a.closedFrom) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
 		(a.fault == "empty-refresh" || a.canLogin() || a.tgt.usable() && a.tgt.renewable && !a.tgt.renewed)
 }
 
@@ -241,11 +249,11 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 		if a.now == nil {
 			value := a.password()
 			switch {
-			case !a.tgt.usable() && (value != "" && value == a.marked || a.spent()), time.Now().Before(a.open):
+			case !a.tgt.usable() && (value != "" && value == a.marked || a.spent()), time.Now().Before(a.closedFrom):
 				if a.fault == "count-refusals" {
 					a.failed()
 				}
-				if time.Now().Before(a.open) && (a.tgt.usable() || !a.barred(value)) {
+				if time.Now().Before(a.closedFrom) && (a.tgt.usable() || !a.barred(value)) {
 					return credential{refusal: a.refusal(value, false), why: "breaker"}, false
 				}
 				return credential{refusal: a.refusal(value, false), why: "credential"}, false
@@ -261,7 +269,7 @@ func (a *auth) judge(halt <-chan struct{}) (credential, bool) {
 			return credential{token: a.token(), from: a.service, was: true}, true
 		case a.fault == "path-refresh" && a.service.usable():
 			return credential{token: a.token(), from: a.service, was: true}, true
-		case a.fault == "burst-retry" && time.Now().After(a.open):
+		case a.fault == "burst-retry" && time.Now().After(a.closedFrom):
 			continue
 		}
 		return credential{was: true, why: at.why, refusal: at.refusal}, false
@@ -308,7 +316,7 @@ func (a *auth) again(had credential, halt <-chan struct{}) (credential, bool) {
 }
 
 func (a *auth) replaceable() bool {
-	return a.now == nil && !time.Now().Before(a.open) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
+	return a.now == nil && !time.Now().Before(a.closedFrom) && (!time.Now().Before(a.resume) || a.fault == "refresh-each") &&
 		(a.tgt.usable() || a.canLogin()) && a.fault != "no-refresh"
 }
 
@@ -332,9 +340,9 @@ func (a *auth) watch() {
 }
 
 func (a *auth) start(refresh bool) {
-	a.now = &attempt{over: make(chan struct{}), refresh: refresh, value: a.password(), due: a.tgt.due(),
+	a.now = &attempt{over: make(chan struct{}), refresh: refresh, password: a.password(), due: a.tgt.due(),
 		ends: time.Now().Add(limitL), nobody: make(chan struct{}), why: "credential"}
-	if a.warned && a.now.value != a.marked {
+	if a.warned && a.now.password != a.marked {
 		a.warned = false
 		a.log.Info("password changed; resuming Kerberos logins")
 	}
@@ -357,23 +365,23 @@ func (a *auth) run(at *attempt) {
 	switch {
 	case at.ok:
 		a.count = 0
-	case at.sent && (at.value != "" || a.fault != "missing-void") || a.fault == "count-missing":
+	case at.sent && (at.password != "" || a.fault != "missing-void") || a.fault == "count-missing":
 		a.failed()
-		if a.fault == "count-twice" && at.silent {
+		if a.fault == "count-twice" && at.unanswered {
 			a.failed()
 		}
 	}
 	switch {
-	case at.mark > 0 && a.fault != "forget-rejection":
-		a.marked, a.warned = at.value, true
+	case at.verdict == rejected && a.fault != "forget-rejection":
+		a.marked, a.warned = at.password, true
 		a.log.Warn("KDC rejected the configured password; refusing Kerberos logins until the password changes")
-	case at.mark < 0:
+	case at.verdict == accepted:
 		a.marked = ""
 	}
 	if at.refresh {
 		a.resume = time.Now().Add(a.span(a.c, "half-refresh", 1, 2))
 	}
-	if at.mine > 0 || a.fault == "extend-pause" && at.value == "" {
+	if at.countedProofs > 0 || a.fault == "extend-pause" && at.password == "" {
 		a.free = time.Now().Add(a.span(a.span(a.z, "pause-half", 1, 2), "pause-two-thirds", 2, 3))
 		if a.fault == "short-pause" {
 			a.free = time.Now().Add(a.z / 4)
@@ -381,7 +389,7 @@ func (a *auth) run(at *attempt) {
 	}
 	a.now = nil
 	if !at.ok {
-		at.refusal = a.refusal(at.value, at.named)
+		at.refusal = a.refusal(at.password, at.named)
 	}
 	close(at.over)
 	if a.fault == "leave-relogin" {
@@ -391,7 +399,7 @@ func (a *auth) run(at *attempt) {
 		default:
 		}
 	}
-	if a.fault == "late-login" && at.silent && a.count == 1 {
+	if a.fault == "late-login" && at.unanswered && a.count == 1 {
 		time.AfterFunc(600*time.Millisecond, func() {
 			a.mu.Lock()
 			defer a.mu.Unlock()
@@ -404,7 +412,7 @@ func (a *auth) run(at *attempt) {
 
 func (a *auth) failed() {
 	if a.count++; a.count >= a.n {
-		a.open = time.Now().Add(a.span(a.c, "half-open", 1, 2))
+		a.closedFrom = time.Now().Add(a.span(a.c, "half-open", 1, 2))
 	}
 }
 
@@ -419,7 +427,7 @@ func (a *auth) seek(at *attempt) *ticket {
 			switch code := a.renew(at); {
 			case code == 0:
 				fresh = true
-			case code < 0 && !(a.goOn && at.silent) || retires(code) && !a.tgt.served:
+			case code < 0 && !(a.outlastsSilence && at.unanswered) || retires(code) && !a.tgt.served:
 				a.forget(code)
 				return nil
 			default:
@@ -429,7 +437,7 @@ func (a *auth) seek(at *attempt) *ticket {
 				}
 			}
 		}
-		if !fresh && !(a.fault == "old-tgt" && a.tgt.usable()) && !a.login(at) && (at.silent && !a.goOn || !a.tgt.usable()) {
+		if !fresh && !(a.fault == "old-tgt" && a.tgt.usable()) && !a.login(at) && (at.unanswered && !a.outlastsSilence || !a.tgt.usable()) {
 			return nil
 		}
 	}
@@ -438,7 +446,7 @@ func (a *auth) seek(at *attempt) *ticket {
 			return nil
 		}
 		if a.tgt.doubted {
-			if a.login(at); at.silent && !a.goOn {
+			if a.login(at); at.unanswered && !a.outlastsSilence {
 				return nil
 			}
 		}
@@ -477,14 +485,14 @@ func (a *auth) forget(code int64) {
 
 func (a *auth) login(at *attempt) bool {
 	ok := a.prove(at)
-	if !ok && at.silent && at.mine > 0 {
+	if !ok && at.unanswered && at.countedProofs > 0 {
 		switch a.fault {
 		case "prove-again":
 			return a.prove(at)
 		case "refund-lost":
 			a.mu.Lock()
 			a.proofs--
-			at.mine--
+			at.countedProofs--
 			a.mu.Unlock()
 		}
 	}
@@ -493,13 +501,13 @@ func (a *auth) login(at *attempt) bool {
 
 func (a *auth) prove(at *attempt) bool {
 	a.mu.Lock()
-	stop := a.barred(at.value) || a.spent()
+	stop := a.barred(at.password) || a.spent()
 	if a.tgt != nil {
 		a.tgt.doubted = a.tgt.doubted && stop && a.fault != "forget-doubt"
 	}
 	a.mu.Unlock()
 	if stop {
-		if a.fault == "ask-missing" && at.value == "" {
+		if a.fault == "ask-missing" && at.password == "" {
 			a.askBare(at)
 			at.sent = false
 		}
@@ -516,13 +524,13 @@ func (a *auth) prove(at *attempt) bool {
 	if a.fault == "edit-clears" && value != a.seen {
 		a.proofs = 0
 	}
-	if at.value = value; a.barred(value) || a.spent() {
+	if at.password = value; a.barred(value) || a.spent() {
 		a.mu.Unlock()
 		return false
 	}
 	a.seen = value
 	a.proofs++
-	at.mine++
+	at.countedProofs++
 	a.mu.Unlock()
 	key, err := krb.PasswordKey(value, a.realm+a.user)
 	if err != nil {
@@ -535,14 +543,14 @@ func (a *auth) prove(at *attempt) bool {
 	defer a.mu.Unlock()
 	if tgt == nil {
 		if code == errRejected {
-			at.mark = 1
+			at.verdict = rejected
 		}
 		return false
 	}
-	at.mark = -1
+	at.verdict = accepted
 	if a.fault != "count-accepted" {
 		a.proofs--
-		at.mine--
+		at.countedProofs--
 	}
 	a.tgt = tgt
 	return true
@@ -705,7 +713,7 @@ func (a *auth) askRealm(realm string, at *attempt, msg []byte, want byte, key []
 		if want == krb.TagASRep && a.fault == "hide-login-name" {
 			at.named = false
 		}
-		if a.variant != "slow-kdc" || !at.silent || time.Since(start) > patience || time.Until(at.ends) < 2*pause {
+		if a.variant != "slow-kdc" || !at.unanswered || time.Since(start) > patience || time.Until(at.ends) < 2*pause {
 			return t, code
 		}
 		if want == krb.TagASRep && key != nil && !a.countCopy(at) {
@@ -721,7 +729,7 @@ func (a *auth) countCopy(at *attempt) bool {
 		return false
 	}
 	a.proofs++
-	at.mine++
+	at.countedProofs++
 	return true
 }
 
@@ -755,7 +763,7 @@ func (a *auth) askOnce(realm string, at *attempt, msg []byte, want byte, key []b
 		}
 		return t, code
 	}
-	at.silent, at.sent = true, a.fault != "unreached"
+	at.unanswered, at.sent = true, a.fault != "unreached"
 	return nil, -1
 }
 
@@ -780,7 +788,7 @@ func (a *auth) exchangeKDC(c net.Conn, addr string, limit time.Duration, at *att
 		}
 	}()
 	_ = c.SetDeadline(time.Now().Add(min(limit, time.Until(at.ends))))
-	at.sent, at.silent = true, true
+	at.sent, at.unanswered = true, true
 	if _, err := c.Write(append(binary.BigEndian.AppendUint32(nil, uint32(len(msg))), msg...)); err != nil {
 		return nil, -1
 	}
@@ -792,7 +800,7 @@ func (a *auth) exchangeKDC(c net.Conn, addr string, limit time.Duration, at *att
 	if _, err := io.ReadFull(c, reply); err != nil {
 		return nil, -1
 	}
-	at.silent = false
+	at.unanswered = false
 	tag, content, _, ok := krb.DER(reply)
 	seq := krb.Inside(content, 0x30)
 	switch {
@@ -813,7 +821,7 @@ func (a *auth) exchangeKDC(c net.Conn, addr string, limit time.Duration, at *att
 		t, _ := time.Parse("20060102150405Z", string(krb.Inside(krb.Field(part, n), 0x18)))
 		return t
 	}
-	t := &ticket{der: bytes.Clone(krb.Field(seq, 5)), key: krb.Inside(krb.Field(krb.Inside(krb.Field(part, 0), 0x30), 1), 0x04), start: when(6), end: when(7), early: a.variant == "early-retire"}
+	t := &ticket{der: bytes.Clone(krb.Field(seq, 5)), key: krb.Inside(krb.Field(krb.Inside(krb.Field(part, 0), 0x30), 1), 0x04), start: when(6), end: when(7), onlyUntilOld: a.variant == "early-retire"}
 	if t.start.IsZero() {
 		t.start = when(5)
 	}
