@@ -103,8 +103,15 @@ struct Notice {
 }
 
 fn Mailbox.post(m: Mailbox, move mail: Mail) {
-    let _ = m.letters.send(mail)
+    match move m.letters.send(mail) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard_mail(item),
+    }
     m.waker.wake()
+}
+
+fn discard_mail(move mail: Mail) {
+    if move mail is .Tunnels { slots } { slots.drain_with { move s => forget(s) } }
 }
 
 @derive(Copy)
@@ -238,7 +245,7 @@ pub fn free_boxes(move boxes: Vec<Mailbox>) {
     boxes.drain_with { move b =>
         let Mailbox { letters, waker, home } = move b
         std.sync.Channel.release(move home)
-        std.sync.Channel.release(move letters)
+        std.sync.Channel.close_drain(move letters) { move mail => discard_mail(mail) }
         waker.release()
     }
 }
@@ -409,11 +416,22 @@ fn Dialing.failed(mut d: Dialing, reply: Reply, text: str) {
     }
 }
 
+/// A client that the hub counts, either among those with a place or among those that wait for one.
+linear struct Place { queued: bool }
+
 struct Slot {
-    live: bool
+    place: Option<Place>
     session: Session
     queued: u64
 }
+
+/// Ends a slot whose client has left, or one whose hub ends with it.
+fn forget(move s: Slot) {
+    let Slot { place, .. } = move s
+    if move place is .Some(p) { let Place { .. } = move p }
+}
+
+fn Slot.is_live(s: Slot) -> bool { s.place is .Some(_) }
 
 @derive(Copy, Eq, Ord)
 struct Due {
@@ -577,10 +595,16 @@ pub fn run_lane(hub: Hub, id: u64)
             },
         }
     }
-    std.sys.Poll.close(mut l.poller) ?? ()
-    l.pipes.close()
+    l.end()
     let _ = hub.ended.fetch_add(1, .SeqCst)
     let _ = hub.finished.send(())
+}
+
+fn Lane.end(move l: Lane) needs { std.sys.Net, std.sys.Poll } {
+    let Lane { poller, pipes, slots, .. } = move l
+    std.sys.Poll.close(mut poller) ?? ()
+    pipes.close()
+    slots.drain_with { move s => forget(s) }
 }
 
 fn Lane.is_needed(l: Lane, hub: Hub) -> bool { !l.stopping || l.live > 0 || hub.expects_tunnels(l.id) }
@@ -634,7 +658,7 @@ fn Lane.leave_listener(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll,
 
 fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     for i in 0..l.slots.len() {
-        if l.slots[i].live { l.close(hub, i, !hub.force.load(.SeqCst)) }
+        if l.slots[i].is_live() { l.close(hub, i, !hub.force.load(.SeqCst)) }
     }
     if !l.stopping { l.leave_listener(hub) }
     while hub.expects_tunnels(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
@@ -658,13 +682,13 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, st
         l.load.counting = true
         return
     }
-    flows.retain { f => l.slots[f.slot].live && l.slots[f.slot].session.client.serial == f.serial }
+    flows.retain { f => l.slots[f.slot].is_live() && l.slots[f.slot].session.client.serial == f.serial }
     let chosen = half_of(flows)
     if chosen.is_empty() { return }
     let .Some(id) = hub.sleeper(l.id, now) else { return }
     let slots: Vec<Slot> = []
     for i in chosen {
-        if l.slots[i].live && l.slots[i].session.phase is .Tunnel { slots.push(l.lift(i)) }
+        if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { slots.push(l.lift(i)) }
     }
     hub.boxes[id].post(.Tunnels { slots })
 }
@@ -710,7 +734,7 @@ fn Lane.lift(mut l: Lane, i: u64) -> Slot needs { std.sys.Net, std.sys.Poll, Soc
     forget_wire(mut l.poller, mut l.pipes, mut l.slots[i].session.server)
     l.closed.push(i)
     l.live -= 1
-    std.mem.replace(mut l.slots[i], Slot { live: false, session: Session.ended(), queued: NEVER })
+    std.mem.replace(mut l.slots[i], Slot { place: .None, session: Session.ended(), queued: NEVER })
 }
 
 fn forget_wire(mut poller: std.sys.Poller, mut pipes: Pipes, mut w: Wire) needs { std.sys.Net, std.sys.Poll, Sockets } {
@@ -727,7 +751,7 @@ fn Lane.settle(mut l: Lane, hub: Hub, move slots: Vec<Slot>) -> Vec<u64> {
         slot.queued = NEVER
         slot.session.client.serial = l.next_serial()
         slot.session.server.serial = l.next_serial()
-        places.push(l.place(slot))
+        places.push(l.seat(slot))
     }
     places
 }
@@ -747,12 +771,12 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
     if !l.stopping && hub.stopping.load(.SeqCst) {
         l.leave_listener(hub)
         for i in 0..l.slots.len() {
-            if l.slots[i].live { l.serve(hub, i, now) }
+            if l.slots[i].is_live() { l.serve(hub, i, now) }
         }
     }
     if !l.stopping && hub.extra.load(.SeqCst) > 0 {
         for i in 0..l.slots.len() {
-            if l.slots[i].live && l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { l.serve(hub, i, now) }
+            if l.slots[i].is_live() && l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { l.serve(hub, i, now) }
         }
     }
     let free = hub.config.max_conns == 0 || hub.active.load(.SeqCst) < hub.config.max_conns
@@ -790,7 +814,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
 }
 
 fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
-    l.slots[slot].live && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
+    l.slots[slot].is_live() && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
 }
 
 /// Whether another client may wait.
@@ -804,36 +828,27 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         if hub.extra.load(.SeqCst) < QUEUE_PLACES || hub.active.load(.SeqCst) < max { l.watch_listener(hub, true) }
         return false
     }
-    let took = hub.take_place()
-    if !took && !reserve(hub.extra, QUEUE_PLACES) { return false }
+    let .Some(place) = hub.take_place() else { return false }
     let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
-    let more = outcome is .Client { .. }
-    if !more {
-        if took { l.give_back(hub) } else { hub.free_extra() }
+    if outcome is .Client(fd) {
+        l.admit(hub, fd, now, place)
+        return true
     }
+    hub.give_back(place)
     match outcome {
-        .Client(fd) => l.admit(hub, fd, now, !took),
-        .Nobody => (),
+        .Client(_) | .Nobody => (),
         .Wait(until) => l.pause_accepting(hub, until),
         .Failed { kind, delay } => {
             Log.event(.Error, "accept error", [attr("error", io_text(kind)), attr("retry_in", show_duration(delay.to_i64()))])
             l.pause_accepting(hub, now + delay)
         },
     }
-    more
+    false
 }
 
 fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {
     l.watch_listener(hub, false)
     l.accept_at = until
-}
-
-fn Lane.give_back(l: Lane, hub: Hub) {
-    let before = hub.active.fetch_sub(1, .SeqCst)
-    if hub.config.max_conns == 0 || before != hub.config.max_conns { return }
-    for b in hub.boxes {
-        b.waker.wake()
-    }
 }
 
 fn reserve(counter: Atomic<u64>, limit: u64) -> bool {
@@ -846,47 +861,48 @@ fn reserve(counter: Atomic<u64>, limit: u64) -> bool {
     false
 }
 
-fn Hub.take_place(h: Hub) -> bool { reserve(h.active, h.config.max_conns) }
+fn Hub.take_place(h: Hub) -> Option<Place> {
+    if reserve(h.active, h.config.max_conns) { return .Some(Place { queued: false }) }
+    if reserve(h.extra, QUEUE_PLACES) { .Some(Place { queued: true }) } else { .None }
+}
 
-fn Hub.free_extra(h: Hub) {
-    if h.extra.fetch_sub(1, .SeqCst) == QUEUE_PLACES {
-        for b in h.boxes {
-            b.waker.wake()
-        }
+fn Hub.give_back(h: Hub, move p: Place) {
+    let Place { queued } = move p
+    let before = if queued { h.extra.fetch_sub(1, .SeqCst) } else { h.active.fetch_sub(1, .SeqCst) }
+    if before != (if queued { QUEUE_PLACES } else { h.config.max_conns }) { return }
+    for b in h.boxes {
+        b.waker.wake()
     }
 }
 
 fn Lane.promote(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool {
-    if hub.stopping.load(.SeqCst) || !hub.take_place() { return false }
-    hub.free_extra()
-    l.slots[i].session.above = false
-    l.slots[i].session.phase = .Head
-    l.slots[i].session.mark = now
+    if hub.stopping.load(.SeqCst) || !reserve(hub.active, hub.config.max_conns) { return false }
+    if std.mem.replace(mut l.slots[i].place, .Some(Place { queued: false })) is .Some(old) { hub.give_back(old) }
+    l.slots[i].session.leave_queue(now)
     true
 }
 
-fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, above: bool)
+fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, move place: Place)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let peer = peer_of(fd)
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
     Log.event(.Debug, "new client", [attr("client_addr", peer.text())])
-    session.above = above
-    if above { session.phase = .Queue }
+    if place.queued { session.wait_in_queue() }
     if !hub.config.allowed.allows(ip) {
         Log.event(.Warn, "client IP not in allowlist", [attr("client_addr", peer.text())])
         session.refuse(.ClientDenied, now)
     }
-    let i = l.place(Slot { live: true, session, queued: NEVER })
+    let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
     l.serve(hub, i, now)
 }
 
-fn Lane.place(mut l: Lane, move slot: Slot) -> u64 {
+fn Lane.seat(mut l: Lane, move slot: Slot) -> u64 {
     l.live += 1
     match try l.free.pop() {
         .Ok(i) => {
-            l.slots[i] = slot
+            forget(std.mem.replace(mut l.slots[i], slot))
             i
         },
         .Err(_) => {
@@ -905,7 +921,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
-    if i >= l.slots.len() || !l.slots[i].live { return }
+    if i >= l.slots.len() || !l.slots[i].is_live() { return }
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
@@ -970,7 +986,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let need = l.slots[i].session.drive(hub.config, stopping, now)
         let asked = !(need is .Nothing)
         l.meet(hub, i, move need, now)
-        if !l.slots[i].live { return }
+        if !l.slots[i].is_live() { return }
         l.close_retired(i)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()
@@ -1066,35 +1082,35 @@ fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
 fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, Sockets, OpenSsl, Log } {
     l.slots[i].session.retire_parked()
     l.close_retired(i)
-    let ended = Slot { live: false, session: Session.ended(), queued: NEVER }
-    let old = std.mem.replace(mut l.slots[i], ended)
-    if old.session.ending != .Completed && old.session.phase is .Tunnel | .Cut {
-        if old.session.ending is .Open { old.session.ending = .Shutdown }
-        old.session.client.reset()
-        old.session.server.reset()
-    } else if reset || (old.session.answered && (old.session.phase is .Exchange || old.session.client.waiting() > 0)
-        && !(old.session.cut_short() is .Close(false))) {
-        old.session.client.reset()
+    let ended = Slot { place: .None, session: Session.ended(), queued: NEVER }
+    let Slot { place, session, .. } = std.mem.replace(mut l.slots[i], ended)
+    if session.ending != .Completed && session.phase is .Tunnel | .Cut {
+        if session.ending is .Open { session.ending = .Shutdown }
+        session.client.reset()
+        session.server.reset()
+    } else if reset || (session.answered && (session.phase is .Exchange || session.client.waiting() > 0)
+        && !(session.cut_short() is .Close(false))) {
+        session.client.reset()
     }
-    Log.event(.Debug, "stop processing request", [attr("client_addr", old.session.peer)])
-    l.pipes.drop(mut old.session.client)
-    l.pipes.drop(mut old.session.server)
-    let down = old.session.client.passed
-    let up = old.session.server.passed
-    close_wire(old.session.client)
-    close_wire(old.session.server)
-    if !(old.session.ending is .Open) {
+    Log.event(.Debug, "stop processing request", [attr("client_addr", session.peer)])
+    l.pipes.drop(mut session.client)
+    l.pipes.drop(mut session.server)
+    let down = session.client.passed
+    let up = session.server.passed
+    close_wire(session.client)
+    close_wire(session.server)
+    if !(session.ending is .Open) {
         let attrs: Vec<Attr> = [
-            attr("client_addr", old.session.peer), attr("target", old.session.target), attr("reason", old.session.ending.text())
+            attr("client_addr", session.peer), attr("target", session.target), attr("reason", session.ending.text())
             Attr { key: "bytes_up", value: .Number(up) }
-            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, old.session.before_tunnel)) }
+            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, session.before_tunnel)) }
         ]
-        if !old.session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
+        if !session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
         Log.event(.Info, "tunnel closed", attrs)
     }
     l.closed.push(i)
     l.live -= 1
-    if old.session.above { hub.free_extra() } else { l.give_back(hub) }
+    if move place is .Some(p) { hub.give_back(p) }
 }
 
 fn Wire.reset(mut w: Wire) needs { Sockets, OpenSsl } {
@@ -1378,7 +1394,7 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     while l.timers.peek_cloned() is .Some(top) && top.value.at <= now {
         let _ = l.timers.pop()
         let i = top.value.slot
-        if !l.slots[i].live || l.slots[i].queued != top.value.at { continue }
+        if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
         l.slots[i].queued = NEVER
         if l.due_of(hub, i) > now {
             l.arm(hub, i)
@@ -1409,7 +1425,7 @@ fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
             // After the end of TLS 1.2 no more of the upload may go.
             let need = l.slots[i].session.drive(hub.config, l.stopping, now)
             l.meet(hub, i, move need, now)
-            if !l.slots[i].live { return }
+            if !l.slots[i].is_live() { return }
         }
         if l.presses_on(i, now) {
             l.serve(hub, i, now)
@@ -1418,7 +1434,7 @@ fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
         if l.due_of(hub, i) <= now {
             let need = l.slots[i].session.expire(hub.config, now)
             l.meet(hub, i, move need, now)
-            if !l.slots[i].live { return }
+            if !l.slots[i].is_live() { return }
         }
     }
     l.serve(hub, i, now)

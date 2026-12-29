@@ -139,7 +139,7 @@ fn new_rig() -> Rig
     }
     let l = Lane.new(0, poller)
     let _ = hub.active.fetch_add(1, .SeqCst)
-    l.admit(hub, client_side, 0, false)
+    l.admit(hub, client_side, 0, Place { queued: false })
     l.slots[0].session.server = server
     l.slots[0].session.work = []
     l.slots[0].session.phase = .Tunnel
@@ -163,8 +163,7 @@ fn Rig.is_live(r: Rig) -> bool { r.l.live == 1 }
 fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     let Rig { hub, l, client, peer, inner, outer, .. } = move r
     if !l.stopping { l.abandon(hub) }
-    l.pipes.close()
-    std.sys.Poll.close(mut l.poller) ?? ()
+    l.end()
     close_wire(client)
     close_wire(peer)
     close_wire(inner)
@@ -499,7 +498,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         let second = wire_on(near)
         let _ = r.hub.active.fetch_add(1, .SeqCst)
         say(mut second, ask)
-        r.l.admit(r.hub, side, 300 * MS, false)
+        r.l.admit(r.hub, side, 300 * MS, Place { queued: false })
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
             r.turn()
@@ -557,9 +556,9 @@ test "only the first free place wakes the loops" {
         let r = new_rig()?
         r.hub.config.max_conns = 1
         let _ = r.hub.active.fetch_add(1, .SeqCst)
-        r.l.give_back(r.hub)
+        r.hub.give_back(Place { queued: false })
         assert r.woken() == 0
-        r.l.give_back(r.hub)
+        r.hub.give_back(Place { queued: false })
         assert r.woken() == 1
         r.end()
     }
@@ -1130,7 +1129,7 @@ fn new_pair(tunnels: u64) -> Pair
         let (client, client_side) = socket_pair()
         let (server, server_side) = socket_pair()
         let _ = p.hub.active.fetch_add(1, .SeqCst)
-        p.one.admit(p.hub, client_side, 0, false)
+        p.one.admit(p.hub, client_side, 0, Place { queued: false })
         p.one.slots[i].session.server = wire_on(server_side)
         p.one.slots[i].session.server.serial = p.one.next_serial()
         p.one.slots[i].session.direct = true
@@ -1210,10 +1209,8 @@ fn Pair.end(move p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, L
     two.abandon(hub)
     assert hub.active.load(.SeqCst) == 0
     for l in 0..hub.lanes { assert !hub.expects_tunnels(l) }
-    one.pipes.close()
-    two.pipes.close()
-    std.sys.Poll.close(mut one.poller) ?? ()
-    std.sys.Poll.close(mut two.poller) ?? ()
+    one.end()
+    two.end()
     clients.drain_with { move w => close_wire(move w) }
     servers.drain_with { move w => close_wire(move w) }
     Hub.free(move hub)
@@ -1253,7 +1250,7 @@ test "a busy loop gives half of a flood to one that sleeps" {
         }
         p.hub.boxes[0].waker.wake()
         assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
-        for ev in p.ready { assert ev.token.raw == WAKE || p.one.slots[ev.token.raw & ((1 << SLOT_BITS) - 1)].live }
+        for ev in p.ready { assert ev.token.raw == WAKE || p.one.slots[ev.token.raw & ((1 << SLOT_BITS) - 1)].is_live() }
         p.flood(9, true)
         for i in 0..p.servers.len() {
             let sent = p.clients[i].passed + p.clients[i].waiting()
@@ -1495,7 +1492,7 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
         close_wire(door)
         let r = new_rig()?
         let _ = r.hub.active.fetch_add(1, .SeqCst)
-        r.l.admit(r.hub, guest.fd, 0, false)
+        r.l.admit(r.hub, guest.fd, 0, Place { queued: false })
         say(mut client, GET_ONE)
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
@@ -1634,7 +1631,7 @@ test "a tunnel that is at its end does not change its loop" {
 fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log } {
     let (near, side) = socket_pair()
     let _ = p.hub.active.fetch_add(1, .SeqCst)
-    p.one.admit(p.hub, side, 0, false)
+    p.one.admit(p.hub, side, 0, Place { queued: false })
     p.clients.push(wire_on(near))
 }
 
@@ -1644,10 +1641,10 @@ test "a slot takes no new client before the round is over" {
             let p = new_pair(1)?
             if moves { p.hand_over() } else { p.one.close(p.hub, 0, false) }
             p.newcomer()
-            assert !p.one.slots[0].live && p.one.slots[1].live
+            assert !p.one.slots[0].is_live() && p.one.slots[1].is_live()
             p.go_on()
             p.newcomer()
-            assert p.one.slots[0].live && p.one.slots.len() == 2
+            assert p.one.slots[0].is_live() && p.one.slots.len() == 2
             p.end()
         }
     }
@@ -1697,10 +1694,10 @@ test "a full house stops listening until the first place in the queue is free" {
         r.hub.extra.store(QUEUE_PLACES, .SeqCst)
         r.l.accept(r.hub, 0)
         assert !r.l.accepting && r.woken() == 0
-        r.hub.free_extra()
+        r.hub.give_back(Place { queued: true })
         r.turn()
         assert r.l.accepting
-        r.hub.free_extra()
+        r.hub.give_back(Place { queued: true })
         assert r.woken() == 0
         r.end()
     }

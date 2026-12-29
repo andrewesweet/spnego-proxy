@@ -201,6 +201,17 @@ pub fn Session.new(fd: i32, serial: u64, peer: str, client_ip: str, now: u64) ->
     Session { client, server: Wire.new(), peer: peer.clone(), work: [Work.new(client_ip)], retired: [], mark: now }
 }
 
+fn Session.wait_in_queue(mut s: Session) {
+    s.above = true
+    s.phase = .Queue
+}
+
+fn Session.leave_queue(mut s: Session, now: u64) {
+    s.above = false
+    s.phase = .Head
+    s.mark = now
+}
+
 fn Session.ended() -> Session {
     Session { client: Wire.new(), server: Wire.new(), work: [], retired: [], mark: 0 }
 }

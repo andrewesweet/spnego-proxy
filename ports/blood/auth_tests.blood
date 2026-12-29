@@ -327,12 +327,16 @@ fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
         })
         let auth = fork { token_task(hub) }
         while results.len() < n {
-            match hub.boxes[0].letters.recv_timeout(10 * SECOND) {
-                .Ok(.Token { result, joined, .. }) => {
+            let .Ok(mail) = hub.boxes[0].letters.recv_timeout(10 * SECOND) else { break }
+            match move mail {
+                .Token { result, joined, .. } => {
                     assert joined
                     results.push(result)
                 },
-                _ => break,
+                other => {
+                    discard_mail(other)
+                    break
+                },
             }
         }
         hub.dismiss()
@@ -884,18 +888,20 @@ test "a request for a token gets one answer and starts at most one attempt" {
             g.busy = c.busy
             let generation = if c.older { g.generation + 1 } else { g.generation }
             g.request(hub, work, TokenAsk { lane: 0, slot: 4, serial: 5, generation, joined: c.joined, retry: c.retry, report: c.report })
-            let got = match move hub.boxes[0].letters.try_recv() {
-                .Ok(.Token { slot, serial, result, joined, .. }) => {
-                    assert slot == 4 && serial == 5 && !joined
-                    if result.is_ok() { "token" } else { "error" }
-                },
-                _ => "",
+            let got = ""
+            while hub.boxes[0].letters.try_recv() is .Ok(mail) {
+                match move mail {
+                    .Token { slot, serial, result, joined, .. } => {
+                        assert slot == 4 && serial == 5 && !joined
+                        got.push(if result.is_ok() { "token" } else { "error" })
+                    },
+                    other => discard_mail(other),
+                }
             }
             let job = work.try_recv().is_ok()
             std.sync.Channel.release(move work)
-            let more = hub.boxes[0].letters.try_recv().is_ok()
             Hub.free(move hub)
-            assert got == c.letter && !more
+            assert got == c.letter
             assert job == c.job && g.joined.len() == (if c.waits { 1 } else { 0 })
         }
     }
