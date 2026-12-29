@@ -1,6 +1,3 @@
-/* MIT owns the protocol, credentials and authenticators. Blood owns admission
- * and the password policy. A step stops between challenge and proof so that
- * Blood can re-read the file. Each output packet is sent once, over TCP. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -30,26 +27,18 @@ typedef struct {
     int proving;
     krb5_data reply;
     krb5_creds *creds;
-    /* How much space a token for this ticket needs at most. */
     size_t room;
-    /* What stays the same in every AP-REQ for this ticket, or NULL. */
     struct pattern *pattern;
 } ticket;
 
-/* A piece of a message in DER, and room to parse or repeat it. */
 typedef struct {
     const uint8_t *at;
     size_t len;
 } piece;
 
-/* The first AP-REQ for a ticket comes from the library, and all later ones
- * repeat its bytes. Only the time, the subkey, the sequence number and the
- * encryption change. */
 struct pattern {
     krb5_key key;
-    /* Up to the ticket, and the encryption type behind it. */
     piece request, etype;
-    /* Up to the checksum, and the subkey, whose last bytes are the key. */
     piece who, subkey;
     size_t key_len;
     uint8_t bytes[];
@@ -61,7 +50,6 @@ static uint64_t now_ns(void) {
     return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-/* Nonblocking throughout. Each poll uses the same absolute deadline. */
 static int transfer(int fd, int writing, void *data, size_t n, uint64_t until) {
     struct pollfd p = {fd, writing ? POLLOUT : POLLIN, 0};
     while (n) {
@@ -79,8 +67,6 @@ static int transfer(int fd, int writing, void *data, size_t n, uint64_t until) {
     return 0;
 }
 
-/* A stalled resolver cannot own the attempt. It holds only a copy of
- * the address, never tickets or passwords. The last party frees it. */
 struct lookup {
     char host[1025], port[6];
     pthread_mutex_t lock;
@@ -360,7 +346,6 @@ static int send_packet(ticket *t, krb5_data *realm, krb5_data *packet,
         if (fd < 0) continue;
         rc = exchange(t, fd, packet, login_proof ? until : due, sent);
         if (!rc && !values) t->discovered->first = i;
-        /* Never fail over with a password proof already sent. */
         if (!rc || (login_proof && *sent)) break;
     }
 done:
@@ -376,8 +361,7 @@ static void krb_error(krb5_context ctx, krb5_error_code rc, const char *what, ch
     if (msg) krb5_free_error_message(ctx, msg);
 }
 
-/* Points MIT Kerberos at the operator's krb5.conf and checks that it loads.
- * Runs before any thread starts, because setenv is not thread-safe. */
+/* setenv is not thread-safe; runs before any thread starts. */
 int32_t proxy_krb_setup(const char *config, char *err, size_t cap) {
     krb5_context ctx = NULL;
     if (setenv("KRB5_CONFIG", config, 1) != 0) {
@@ -410,8 +394,7 @@ int32_t proxy_krb_free(uint64_t handle) {
     return rc;
 }
 
-/* Keep KDC errors intact even if MIT would otherwise try another mechanism
- * or turn a refused TGT into a generic cache failure. */
+/* Keep KDC errors intact; MIT falls back to another mechanism or generic cache failure. */
 static int reply_error(ticket *t) {
     krb5_error *e = NULL;
     if (krb5_rd_error(t->ctx, &t->reply, &e)) return 0;
@@ -446,8 +429,6 @@ int32_t proxy_krb_begin(const char *principal, uint64_t budget, uint64_t *out, c
     if (!rc) rc = krb5_get_init_creds_opt_alloc(t->ctx, &t->opts);
     if (!rc) krb5_get_init_creds_opt_set_renew_life(t->opts, 0);
     if (!rc) rc = krb5_init_creds_init(t->ctx, t->who, NULL, NULL, 0, t->opts, &t->login);
-    /* On failure return whether the AS request crossed the wire. A
-     * dropped answer after a doubtful TGT still counts as a login. */
     int64_t sent = 0;
     if (!rc) rc = step(t, NULL, until, &sent, &more);
     if (!rc) {
@@ -483,8 +464,6 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
         rc = step(t, NULL, until, &times[2], &more);
         if (!rc && more) {
             rc = reply_error(t);
-            /* A further round of the same pre-authentication method is
-             * one proof. Never restart it on rejection or new hints. */
             if (rc == KRB5KDC_ERR_MORE_PREAUTH_DATA_REQUIRED) rc = 0;
         }
     }
@@ -493,7 +472,6 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
     krb5_init_creds_free(t->ctx, t->login);
     t->login = NULL;
     if (!rc) {
-        /* A local failure after a verified grant costs no failed proof. */
         if (times[2]) times[2] = 2;
         krb5_context local = NULL;
         rc = krb5_init_context(&local);
@@ -515,16 +493,11 @@ int32_t proxy_krb_login(uint64_t handle, const uint8_t *password, size_t length,
 static int ap_req(ticket *t, krb5_data *req);
 static struct pattern *learn(ticket *t, const krb5_data *req);
 
-/* The caller's buffer for a token, and a bound on what goes around the
- * AP-REQ. TOKEN_ROOM is the same in krb5.blood. */
 #define TOKEN_ROOM 65536
 #define TOKEN_WRAP 96
-/* Tokens for one ticket differ by a few bytes: DER shortens the numbers in the
- * authenticator, and a cipher may pad it. */
+/* Tokens for one ticket vary in length: DER shortens numbers and a cipher may pad. */
 #define TOKEN_SPREAD 256
 
-/* The cache holds just the TGT. A different context owns the service
- * ticket, so the token task can use it while this task gets another. */
 int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
                           uint64_t *out, int64_t *times, char *err, size_t cap) {
     uint64_t until = now_ns() + budget;
@@ -550,8 +523,6 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     if (!rc && !(s->creds = calloc(1, sizeof *s->creds))) rc = KRB5_CC_NOMEM;
     if (!rc) rc = krb5_tkt_creds_get_creds(t->ctx, service, s->creds);
     if (!rc) rc = check_start(s->ctx, s->creds);
-    /* A grant that makes no token would refuse every request until it
-     * ends. The trial stays here and needs no unique time. */
     krb5_data trial = {0};
     if (!rc) rc = ap_req(s, &trial);
     if (!rc && trial.length > TOKEN_ROOM - TOKEN_WRAP) rc = KRB5KRB_ERR_FIELD_TOOLONG;
@@ -577,7 +548,6 @@ int32_t proxy_krb_service(uint64_t handle, const char *spn, uint64_t budget,
     return rc;
 }
 
-/* Puts a DER header for len bytes before p and returns its start. */
 static uint8_t *der_wrap(uint8_t *p, uint8_t tag, size_t len) {
     if (len < 0x80) {
         *--p = (uint8_t)len;
@@ -596,7 +566,6 @@ static const uint8_t ap_req_start[] = "\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\
 /* NegTokenInit offers just the Kerberos mechanism, as in RFC 4178. */
 static const uint8_t mechs[] = "\xa0\x0d\x30\x0b\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
 
-/* Takes the element with this tag off the front of from. */
 static int der_take(piece *from, uint8_t tag, piece *body) {
     const uint8_t *p = from->at;
     size_t left = from->len, len;
@@ -617,7 +586,6 @@ static int der_take(piece *from, uint8_t tag, piece *body) {
 
 static uint8_t *put(uint8_t *p, piece what) { return memcpy(p - what.len, what.at, what.len); }
 
-/* [tag] INTEGER for a number below 2^31, before p. */
 static uint8_t *put_number(uint8_t *p, uint8_t tag, uint32_t value) {
     uint8_t *end = p;
     do *--p = (uint8_t)value; while (value >>= 8);
@@ -626,7 +594,6 @@ static uint8_t *put_number(uint8_t *p, uint8_t tag, uint32_t value) {
     return der_wrap(p, tag, (size_t)(end - p));
 }
 
-/* The authenticator, before p. The key fills the end of the subkey. */
 static uint8_t *put_authenticator(uint8_t *p, const struct pattern *a, int64_t at,
                                   const uint8_t *key, uint32_t number) {
     uint8_t *end = p;
@@ -646,7 +613,6 @@ static uint8_t *put_authenticator(uint8_t *p, const struct pattern *a, int64_t a
     return der_wrap(p, 0x62, (size_t)(end - p));
 }
 
-/* Puts the rest of the AP-REQ before len bytes of ciphertext at p. */
 static uint8_t *put_request(uint8_t *p, const struct pattern *a, size_t len) {
     uint8_t *end = p + len;
     p = der_wrap(p, 0x04, len);
@@ -659,9 +625,6 @@ static uint8_t *put_request(uint8_t *p, const struct pattern *a, size_t len) {
     return der_wrap(p, 0x6e, (size_t)(end - p));
 }
 
-/* Finds the parts that stay in an AP-REQ of the library. It then puts the same
- * message together from them. If that is not the same to the last byte, there
- * is no pattern, and the library makes every token for this ticket. */
 static struct pattern *learn(ticket *t, const krb5_data *req) {
     piece all = {(const uint8_t *)req->data, req->length}, rest, body, inner, cipher, etype;
     if (der_take(&all, 0x6e, &rest) || all.len || der_take(&rest, 0x30, &body) || rest.len) return NULL;
@@ -674,7 +637,6 @@ static struct pattern *learn(ticket *t, const krb5_data *req) {
     etype.len -= inner.len;
     if (der_take(&inner, 0xa2, &rest) || inner.len || der_take(&rest, 0x04, &cipher) || rest.len) return NULL;
 
-    /* The pattern keeps the plain authenticator behind the request. */
     struct pattern *a = calloc(1, sizeof *a + req->length + cipher.len);
     uint8_t *again = malloc(req->length + cipher.len + TOKEN_SPREAD);
     int good = 0;
@@ -736,12 +698,9 @@ done:
     return a;
 }
 
-/* An AP-REQ that ends at end, made from the pattern. The library chooses the
- * random parts and encrypts. NULL if anything fails. */
 static uint8_t *repeat(ticket *t, int64_t at, uint8_t *start, uint8_t *end) {
     const struct pattern *a = t->pattern;
     krb5_enctype etype = t->creds->keyblock.enctype;
-    /* The key, the number behind it, and the authenticator from the end. */
     uint8_t random[64 + 4], keys[64], plain[2048], *req = NULL;
     size_t key_bytes, key_len, len;
     if (krb5_c_keylengths(t->ctx, etype, &key_bytes, &key_len) || key_bytes > 64 || key_len > 64 ||
@@ -778,7 +737,6 @@ static int64_t clock_usec(krb5_context ctx) {
     return (int64_t)(uint32_t)sec * 1000000 + usec;
 }
 
-/* An AP-REQ for the ticket. The caller owns req, also after an error. */
 static int ap_req(ticket *t, krb5_data *req) {
     /* RFC 4121, 4.1.1: 16 bytes for channel bindings, of which there are none,
      * and the flags: confidentiality, integrity and transferable. */
@@ -795,7 +753,6 @@ static int ap_req(ticket *t, krb5_data *req) {
 
 size_t proxy_krb_room(uint64_t handle) { return ((ticket *)(uintptr_t)handle)->room; }
 
-/* Puts the framing of GSS-API and SPNEGO before the AP-REQ from p to end. */
 static uint8_t *put_framing(uint8_t *p, const uint8_t *end) {
     memcpy(p -= sizeof ap_req_start - 1, ap_req_start, sizeof ap_req_start - 1);
     p = der_wrap(p, 0x60, (size_t)(end - p));
@@ -808,8 +765,6 @@ static uint8_t *put_framing(uint8_t *p, const uint8_t *end) {
     return der_wrap(p, 0x60, (size_t)(end - p));
 }
 
-/* Blood chooses the time of the authenticator. It lies between first and
- * last in Unix microseconds. */
 int64_t proxy_krb_token(uint64_t handle, int64_t first, int64_t *last,
                         uint8_t *out, size_t out_cap, char *err, size_t cap) {
     ticket *t = (ticket *)(uintptr_t)handle;

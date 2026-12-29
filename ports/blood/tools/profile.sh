@@ -1,16 +1,9 @@
 #!/bin/sh
-# Takes the profile that the release build uses, and writes it to proxy.profdata.
-# Run it on Linux after every change of the code, with nothing else running.
-#
-# It builds a proxy that counts, puts it under the load of the lab, one core and
-# one scenario after the other, and merges what they counted. The run needs what
-# the lab needs, and also clang 20 with its runtime and llvm-profdata 20 (Debian
-# and Ubuntu: clang-20, libclang-rt-20-dev and llvm-20). LLVM_PROFDATA names
-# another llvm-profdata. LAB_GENERATOR_CPUS and LAB_UPSTREAM_CPUS choose the
-# CPUs of the helpers on a machine with fewer than 12.
+# Needs Linux, the lab, clang 20 with runtime and llvm-profdata 20 (clang-20, libclang-rt-20-dev, llvm-20; LLVM_PROFDATA overrides).
+# LAB_GENERATOR_CPUS and LAB_UPSTREAM_CPUS choose helper CPUs under 12.
 set -eu
 cd "$(dirname "$0")/.."
-# So blood takes the newest clang that it finds, as the lab does.
+# Without it blood takes the newest clang that it finds, as the lab does.
 unset BLOOD_CC
 merge=${LLVM_PROFDATA:-llvm-profdata-20}
 command -v "$merge" >/dev/null || { echo "no $merge" >&2; exit 1; }
@@ -19,8 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/raw"
 blood build proxy.main --pgo "generate=$tmp/raw" -o "$tmp/proxy"
 
-# The lab ends a proxy with SIGKILL, and then no counts are written. So each one
-# gets SIGTERM while its load still runs. The rows of the lab do not count.
+# The lab sends SIGKILL, which writes no counts; give each proxy SIGTERM while its load runs.
 cat >"$tmp/counted" <<END
 #!/bin/sh
 export LLVM_PROFILE_FILE='$tmp/raw/%p-%m.profraw'
@@ -29,8 +21,6 @@ exec '$tmp/proxy' "\$@"
 END
 chmod +x "$tmp/counted"
 
-# With 512 connections the loop finds many more events in a round than with the
-# 64 of S1max.
 echo '{"name":"crowd","conns":512}' >"$tmp/crowd.json"
 
 had=0

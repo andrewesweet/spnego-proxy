@@ -1,5 +1,4 @@
-/// TLS to the upstream proxy, through the system's OpenSSL 3. A connection is
-/// used by one event loop only; the context is shared, which OpenSSL allows.
+/// TLS to the upstream proxy through OpenSSL 3; one SSL_CTX is shared across loops, which OpenSSL allows.
 namespace proxy
 
 pub shareable extern service OpenSsl {
@@ -57,11 +56,9 @@ const CLEAN_END: i32 = 6
 /// The most plain text in one TLS record.
 const RECORD: u64 = 16384
 
-/// How to reach the upstream proxy. Without a context the connection is plain.
 @derive(Eq, Show)
 pub struct Secure {
     pub context: u64 = 0
-    /// The host name or address that the certificate must be for.
     pub name: str = ""
     pub verify: bool = true
 }
@@ -73,8 +70,6 @@ pub struct TlsError {
     pub text: str
 }
 
-/// Prepares TLS for the life of the process. `ca` is a PEM file; without one
-/// the system's certificates count.
 pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl } fails { TlsError } {
     let ctx = OpenSsl.ctx_new(OpenSsl.method())
     if ctx == 0 { fail TlsError { text: first_error() } }
@@ -106,7 +101,6 @@ pub fn Secure.open(name: str, ca: str, verify: bool) -> Secure needs { OpenSsl }
 
 pub fn Secure.free(s: Secure) needs { OpenSsl } { OpenSsl.ctx_free(s.context) }
 
-/// A TLS connection over `fd`, before its handshake.
 fn Secure.start(s: Secure, fd: i32) -> u64 needs { OpenSsl } fails { TlsError } {
     OpenSsl.forget_errors()
     let ssl = OpenSsl.new(s.context)
@@ -118,7 +112,7 @@ fn Secure.start(s: Secure, fd: i32) -> u64 needs { OpenSsl } fails { TlsError } 
     fail TlsError { text }
 }
 
-/// Says who the peer must be. An address is not sent as a server name.
+/// An address is not sent as a server name.
 fn Secure.set_name(s: Secure, ssl: u64) -> bool needs { OpenSsl } {
     // OpenSSL treats an empty name as no check and a leading dot as a suffix.
     if s.name.is_empty() || s.name.starts_with(".") { return false }
@@ -151,7 +145,6 @@ fn first_error() -> str needs { OpenSsl } {
     c_text(buf)
 }
 
-/// The event that OpenSSL waits for, or 0 when the connection is lost.
 fn awaited(code: i32) -> u8 {
     match code {
         WANTS_READ => READ,
@@ -160,7 +153,6 @@ fn awaited(code: i32) -> u8 {
     }
 }
 
-/// Goes on with the handshake. Answers whether it is complete.
 fn Wire.shake(mut w: Wire, verify: bool) -> bool needs { OpenSsl } fails { TlsError } {
     OpenSsl.forget_errors()
     w.write_waits = 0
@@ -177,11 +169,8 @@ fn Wire.shake(mut w: Wire, verify: bool) -> bool needs { OpenSsl } fails { TlsEr
     fail TlsError { text: if verdict == 0 { text } else { "$text (verify result $verdict)" } }
 }
 
-/// Reads what has arrived, up to `READ_SIZE`. Answers whether data came in, or
-/// octets of a record that is not complete yet. A record without data, such as a
-/// session ticket, a key update or the end, is no progress of a tunnel.
-/// Each read has room for a whole record and OpenSSL does not read ahead, so no
-/// plain text stays behind that no event would announce.
+/// A record without data (session ticket, key update, end) is no progress of a tunnel.
+/// Each read holds a whole record; OpenSSL does not read ahead.
 fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
     let bio = OpenSsl.read_bio(w.tls)
     let before = OpenSsl.bytes_read(bio)
@@ -213,14 +202,11 @@ fn Wire.read_tls(mut w: Wire) -> bool needs { OpenSsl } {
     OpenSsl.bytes_read(bio) != before && !w.eof && !w.broken && in_record(w.tls)
 }
 
-/// Whether a part of a record has arrived. Right after its header OpenSSL holds
-/// no octets, and only its state tells.
+/// Right after a record header OpenSSL holds no octets; only its state tells.
 fn in_record(tls: u64) -> bool needs { OpenSsl } {
     OpenSsl.has_pending(tls) != 0 || (OpenSsl.read_state(tls).to_str() ?? "") == "RB"
 }
 
-/// Writes what the connection takes, then close_notify when the stream is to
-/// end. Answers whether anything changed.
 fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
     if w.waiting() == 0 && (!w.finish || w.fin) { return false }
     let bio = OpenSsl.write_bio(w.tls)
@@ -253,7 +239,6 @@ fn Wire.flush_tls(mut w: Wire) -> bool needs { OpenSsl } {
     OpenSsl.bytes_written(bio) != before
 }
 
-/// Ends TLS on a connection that is about to close.
 fn Wire.end_tls(mut w: Wire) needs { OpenSsl } {
     if w.tls == 0 { return }
     OpenSsl.forget_errors()

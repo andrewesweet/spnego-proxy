@@ -1,6 +1,5 @@
 namespace proxy
 
-/// The trimmed, non-empty members of a comma-separated option.
 pub fn split_csv(s: str) -> Vec<str> {
     let out: Vec<str> = []
     for part in s.split(",") {
@@ -16,8 +15,6 @@ pub struct HostPort {
     pub port: str
 }
 
-/// Splits `host:port` or `[v6]:port`. A missing port, or an IPv6 address
-/// without brackets, answers `None`.
 pub fn split_host_port(s: str) -> Option<HostPort> {
     let colon = std.text.rfind(s, ":") catch { NotFound { .. } => return .None }
     let bracketed = s.starts_with("[")
@@ -29,7 +26,6 @@ pub fn split_host_port(s: str) -> Option<HostPort> {
     .Some(HostPort { host, port })
 }
 
-/// The host of `host:port`, or the whole text when it has no port.
 pub fn host_of(s: str) -> str {
     match split_host_port(s) {
         .Some(hp) => hp.host.clone(),
@@ -46,7 +42,6 @@ pub fn join_host_port(host: str, port: str) -> str {
     if host.contains(":") { "[$host]:$port" } else { "$host:$port" }
 }
 
-/// One spelling for every way to write the same host and port.
 pub fn canonical_host(s: str, default_port: str) -> str {
     let low = std.text.ascii_lower_str(s.trim())
     match split_host_port(low) {
@@ -59,14 +54,12 @@ pub fn same_host(a: str, b: str, default_port: str) -> bool {
     canonical_host(a, default_port) == canonical_host(b, default_port)
 }
 
-/// A port from 1 to 65535 in decimal digits.
 pub fn parse_port(s: str) -> Option<u16> {
     let n = decimal(s) catch { std.Malformed { .. } => return .None }
     if n == 0 || n > 65535 { return .None }
     .Some(n.to_u16())
 }
 
-/// An address range. An IPv4 address is the first 32 bits of `hi`.
 @derive(Copy, Eq, Show)
 pub struct Block {
     v4: bool
@@ -75,12 +68,9 @@ pub struct Block {
     bits: u64
 }
 
-/// Which form an IPv4-mapped IPv6 address keeps.
 @derive(Copy, Eq)
 pub enum Mapped {
-    /// `::ffff:1.2.3.4` is the IPv4 address `1.2.3.4`.
     AsV4
-    /// `::ffff:1.2.3.4` stays an IPv6 address.
     AsV6
 }
 
@@ -94,7 +84,6 @@ pub fn Block.address(ip: std.sys.IpAddr) -> Block {
     }
 }
 
-/// Parses an address or a CIDR range.
 pub fn Block.parse(s: str, mapped: Mapped) -> Option<Block> {
     let slash = s.find("/") catch { NotFound { .. } => s.len() }
     let ip = std.sys.IpAddr.parse(s[0..slash]) catch { std.Malformed { .. } => return .None }
@@ -114,7 +103,6 @@ fn Block.unmapped(b: Block) -> Block {
     Block { v4: true, hi: (b.lo & 0xffff_ffff) << 32, lo: 0, bits: b.bits - 96 }
 }
 
-/// Whether the range `b` holds the single address `ip`.
 pub fn Block.covers(b: Block, ip: Block) -> bool {
     if b.v4 != ip.v4 { return false }
     let high = std.num.min(b.bits, 64)
@@ -126,12 +114,10 @@ fn same_prefix(a: u64, b: u64, bits: u64) -> bool {
     bits == 0 || ((a ^ b) >> (64 - bits)) == 0
 }
 
-/// Who may connect: everybody when the list is empty.
 pub struct AllowList {
     blocks: Vec<Block>
 }
 
-/// `entry` is the member that is neither an address nor a range.
 @derive(Eq, Show)
 pub struct BadAddress {
     pub entry: str
@@ -169,7 +155,6 @@ struct Pattern {
     rule: Rule
 }
 
-/// The hosts that are reached directly and not through the upstream proxy.
 pub struct NoProxy {
     patterns: Vec<Pattern>
 }
@@ -193,7 +178,6 @@ pub fn NoProxy.parse(s: str) -> NoProxy {
     NoProxy { patterns }
 }
 
-/// The pattern that matches `target`, which may carry a port.
 pub fn NoProxy.matched(m: NoProxy, target: str) -> Option<str> {
     if m.patterns.len() == 0 { return .None }
     let host = std.text.ascii_lower_str(host_of(target))
@@ -212,7 +196,6 @@ pub fn NoProxy.matched(m: NoProxy, target: str) -> Option<str> {
     .None
 }
 
-/// Whether CONNECT may reach `port`. Only `*` allow every port.
 pub fn port_allowed(port: str, allowed: Vec<str>) -> bool {
     let .Some(n) = parse_port(port) else { return false }
     for p in allowed {

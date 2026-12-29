@@ -1,28 +1,18 @@
 namespace proxy
 
-/// A wire stops taking more to send once this much is waiting.
 pub const HIGH_WATER: u64 = 262_144
-/// The most that is held for one direction, with the last transfer on top of
-/// what was waiting. This is the bound B of the contract.
 pub const MOST_HELD: u64 = 524_288
-/// The same for a tunnel, where one transfer through a pipe can use more.
 pub const MOST_TUNNELLED: u64 = 1_048_576
-/// What the client of a long answer may leave waiting at first, in the proxy and
-/// once more in its socket. [[Session.pace]] adapts it.
 const FIRST_ROOM: u64 = 65_536
-/// A client keeps its room if that is what it takes in about this time.
 const TENTH: u64 = 100_000_000
-/// A request head up to this size stays for a comparison with the next one.
 const LAST_HEAD: u64 = 4096
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
 
-/// What every session reads and none changes.
 pub struct Config {
     pub upstream: str
     pub pseudonym: str
-    /// Nanoseconds; `0` means no limit in each of these.
     pub tunnel_setup_timeout: u64 = 0
     pub dial_timeout: u64 = 0
     pub read_timeout: u64 = 0
@@ -33,54 +23,38 @@ pub struct Config {
     pub connect_ports: Vec<str>
     pub allowed: AllowList
     pub noproxy: NoProxy
-    /// TLS to the upstream proxy.
     pub secure: Secure = Secure {}
     pub forwarded: bool = false
     pub x_forwarded_for: bool = false
 }
 
-/// One connection and the bytes on their way in and out of it.
 pub struct Wire {
     pub fd: i32 = -1
-    /// Unique within an event loop, so that a late event for a closed
-    /// connection is never taken for one of its successor.
     pub serial: u64 = 0
     pub rx: std.bytes.Bytes
     pub tx: std.bytes.Bytes
     pub sent: u64 = 0
     passed: u64 = 0
-    /// The peer has ended its stream.
     pub eof: bool = false
-    /// End our stream once `tx` is out.
     pub finish: bool = false
-    /// Our stream has ended.
     pub fin: bool = false
-    /// End the transport under TLS as well.
     hang_up: bool = false
-    /// Reading or writing failed.
     pub broken: bool = false
-    /// Writing failed. What the peer sent before that may still be read.
     pub deaf: bool = false
-    /// The interest that the poller holds: 1 for reading and 2 for writing.
     pub watched: u8 = 0
-    /// Bytes came although nobody was to read them, and the poller would say so
-    /// again and again.
     pub nagged: bool = false
     /// The OpenSSL connection, or 0 when the bytes are plain.
     pub tls: u64 = 0
     tls_failure: Reply = .ConnectionTerminated
     tls12: bool = false
-    /// The event that a TLS read or write waits for, as in `watched`, when it
-    /// is not the obvious one.
+    /// The event that a TLS read or write waits for, as in `watched`, when it is not the obvious one.
     pub read_waits: u8 = 0
     pub write_waits: u8 = 0
-    /// The last read filled its buffer, so more is likely to be there.
     pub bulky: bool = false
     /// Bytes in the kernel that go out after `tx`. Nothing may be added to `tx`
     /// before they are gone. Only a tunnel keeps some from one event to the next.
     pub piped: u64 = 0
     pub pipe: Option<Pipe> = .None
-    /// Since when the peer has taken nothing of what a tunnel holds for it, or NEVER.
     stuck_since: u64 = NEVER
 }
 
@@ -94,14 +68,11 @@ pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
 
 pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent + w.piped }
 
-/// Notes how a write to one side of a tunnel went. `moved` says that some bytes got out.
 fn Wire.note_write(mut w: Wire, moved: bool, now: u64) {
     let owes = w.waiting() > 0 || (w.finish && !w.fin)
     if !owes { w.stuck_since = NEVER } else if moved || w.stuck_since == NEVER { w.stuck_since = now }
 }
 
-/// Drops the bytes that have been sent once they are at least half of the
-/// buffer, so that it stays small and moving the rest stays cheap.
 fn Wire.forget_sent(mut w: Wire) {
     if w.sent > 0 && w.sent >= w.tx.len() - w.sent {
         w.tx.consume(w.sent)
@@ -109,7 +80,6 @@ fn Wire.forget_sent(mut w: Wire) {
     }
 }
 
-/// The connection cannot be written to any more.
 fn Wire.lose(mut w: Wire) {
     w.broken = true
     w.tx.clear()
@@ -121,34 +91,22 @@ fn Wire.has_room(w: Wire) -> bool { w.piped == 0 && w.waiting() < HIGH_WATER }
 
 @derive(Copy, Eq, Show)
 pub enum Phase {
-    /// Waiting for a request.
     Head
-    /// Waiting for the authentication task.
     Token
-    /// Resolving, connecting to or shaking hands with the next hop.
     Dial
-    /// A request and its response are in flight, in both directions at once.
     Exchange
     Tunnel
-    /// Deliver held bytes to a survivor and wait for TCP acknowledgements.
     Cut
-    /// One of the extra connections waiting for a place.
     Queue
-    /// The last bytes go out, and then the client connection ends.
     Closing
 }
 
-/// What a session needs from the event loop before it can go on.
 pub enum Need {
     Nothing
     Token
     Report
     Dial { host: str }
-    /// Look whether the idle server connection has anything to say, and answer
-    /// with [[Session.reuse]].
     Probe
-    /// Close both connections. `reset` makes sure that the client cannot take
-    /// a response that was cut short for a complete one.
     Close { reset: bool }
 }
 
@@ -159,13 +117,11 @@ struct Request {
     sent_token: bool = false
 }
 
-/// The request target for a log, without any user name and password.
 fn Request.shown_uri(r: Request) -> str {
     if !(r.target.form is .Absolute) { return r.head.text(r.head.second) }
     "${r.target.scheme}://${r.target.host}${r.head.text(r.target.path)}"
 }
 
-/// Why a tunnel ended.
 @derive(Copy, Eq)
 pub enum Ending { Open, Completed, Shutdown, ClientAborted, RemoteAborted, IdleTimeout, WriteTimeout }
 
@@ -181,41 +137,28 @@ fn Ending.text(e: Ending) -> str {
     }
 }
 
-/// What a session needs until its tunnel is open: one request, its response and
-/// the way to the next hop.
 pub struct Work {
-    /// The client address for X-Forwarded-For.
     client_ip: str = ""
-    /// Where `server` goes when that is not the upstream proxy.
     pub bound: str = ""
-    /// At most one idle upstream connection, kept while a direct one is in use.
     pub parked: Vec<Wire>
     request: Option<Box<Request>> = .None
-    /// The head of the request before, unless it was large.
     last: Option<Head> = .None
     date: DateText = DateText {}
     token: str = ""
-    /// The head of a chunked response, which decides about its trailers.
     response: Option<Box<Head>> = .None
     upload: Body
     download: Body
-    /// Bytes sent or queued before this final response, including interim replies.
     final_start: u64 = 0
     scanned: u64 = 0
     served: u64 = 0
     retry_at: u64 = 0
     pending: u64 = 0
     generation: u64 = 0
-    /// How much may wait for the client, or 0 while no answer was long. Since
-    /// `paced_at` the client was sent everything from byte `paced_from` on.
     room: u64 = 0
     paced_at: u64 = NEVER
     paced_from: u64 = 0
-    /// The limit for unsent bytes that the socket of the client has, or 0 for none.
     unsent: u32 = 0
-    /// The last look at a request that the kernel had not sent in full.
     look: Look = Look {}
-    /// One entry while the session dials, and none otherwise.
     dialing: Vec<Dialing>
 }
 
@@ -225,26 +168,16 @@ fn Work.new(client_ip: str) -> Work {
     }
 }
 
-/// One client connection and everything that is done for it. It reads and
-/// writes buffers only; the event loop moves them. What an open tunnel does not
-/// need is in `work`, so that thousands of quiet ones stay small.
 pub struct Session {
     pub phase: Phase = .Head
     pub client: Wire
     pub server: Wire
-    /// The client address, for logs.
     pub peer: str = ""
-    /// One entry until a tunnel opens, and none from then on. So nothing may
-    /// use it in the phases `.Tunnel` and `.Cut`, nor in a `.Closing` after them.
     work: Vec<Work>
-    /// Connections the event loop has to close.
     pub retired: Vec<Wire>
-    /// `server` goes straight to its target and not to the upstream proxy.
     pub direct: bool = false
-    /// The current request is a HEAD, so nothing that answers it has a body.
     to_head: bool = false
     answered: bool = false
-    /// The server has asked for the body with a 100 response.
     invited: bool = false
     keep: bool = false
     stopping: bool = false
@@ -255,12 +188,9 @@ pub struct Session {
     joined: bool = false
     ending: Ending = .Open
     setup: u64 = NEVER
-    /// The target of a CONNECT.
     target: str = ""
-    /// What the client still had to get before the first byte of the tunnel.
     head_left: u64 = 0
     check_at: u64 = NEVER
-    /// When the current wait began.
     pub mark: u64
 }
 
@@ -271,20 +201,16 @@ pub fn Session.new(fd: i32, serial: u64, peer: str, client_ip: str, now: u64) ->
     Session { client, server: Wire.new(), peer: peer.clone(), work: [Work.new(client_ip)], retired: [], mark: now }
 }
 
-/// What a slot holds that no connection uses.
 fn Session.ended() -> Session {
     Session { client: Wire.new(), server: Wire.new(), work: [], retired: [], mark: 0 }
 }
 
 enum Turn {
-    /// Something changed, so look again.
     Again
-    /// Only new input, output or time can change anything.
     Wait
     Ask { need: Need }
 }
 
-/// Goes as far as the buffered bytes allow.
 pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log, std.sys.Clock } {
     s.stopping = stopping
     loop {
@@ -305,7 +231,6 @@ pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> N
     }
 }
 
-/// Whether the session wants to read from the client.
 pub fn Session.reads_client(s: Session) -> bool {
     if s.client.eof || s.client.broken { return false }
     match s.phase {
@@ -318,8 +243,6 @@ pub fn Session.reads_client(s: Session) -> bool {
     }
 }
 
-/// Whether the session wants to read from the server. An idle one is read too,
-/// to notice when it closes.
 pub fn Session.reads_server(s: Session) -> bool {
     if s.server.eof || s.server.broken { return false }
     match s.phase {
@@ -331,11 +254,8 @@ pub fn Session.reads_server(s: Session) -> bool {
     }
 }
 
-/// Whether the next bytes from the server begin or go on with a response head.
 pub fn Session.awaits_head(s: Session) -> bool { s.phase is .Exchange && !s.answered }
 
-/// How many bytes from the client may go to the server without a look at them.
-/// Both of these ask about a side that the session wants to read from.
 pub fn Session.plain_up(s: Session) -> u64 {
     if !s.server.is_open() || s.client.tls != 0 || s.server.tls != 0 || s.server.broken { return 0 }
     match s.phase {
@@ -345,7 +265,6 @@ pub fn Session.plain_up(s: Session) -> u64 {
     }
 }
 
-/// How many bytes from the server may go to the client without a look at them.
 pub fn Session.plain_down(s: Session) -> u64 {
     if s.client.tls != 0 || s.server.tls != 0 { return 0 }
     match s.phase {
@@ -355,15 +274,12 @@ pub fn Session.plain_down(s: Session) -> u64 {
     }
 }
 
-/// How many bytes may wait for the server.
 pub fn Session.most_up(s: Session) -> u64 { if s.phase is .Tunnel { MOST_TUNNELLED } else { MOST_HELD } }
 
-/// How many bytes may wait for the client.
 pub fn Session.most_down(s: Session) -> u64 {
     if s.is_paced() { s.work[0].room } else { s.most_up() }
 }
 
-/// Whether the client of a long answer gets less room than there is.
 fn Session.is_paced(s: Session) -> bool {
     s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD
 }
@@ -372,32 +288,21 @@ fn Session.client_has_room(s: Session) -> bool {
     s.client.has_room() && (!s.is_paced() || s.client.waiting() < s.work[0].room)
 }
 
-/// How many bytes the socket of the client may hold that are not on their way, or
-/// 0 for any number.
 fn Session.most_unsent(s: Session) -> u32 { if s.is_paced() { s.work[0].room.to_u32() } else { 0 } }
 
-/// The new value of [[Session.most_unsent]] if the socket does not have it yet. No
-/// tunnel starts with a limit, because it ends with the answer.
 pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
     if s.work.is_empty() || s.work[0].unsent == s.most_unsent() { return .None }
     s.work[0].unsent = s.most_unsent()
     .Some(s.work[0].unsent)
 }
 
-/// Fits the room of the client to its speed. Without this, a client that reads
-/// slowly makes the proxy hold all that the buffers of two sockets take, and that
-/// is megabytes. The room doubles when it was used up within a tenth of a second,
-/// and halves when that took over four tenths. A client that proves fast has the
-/// full room for good.
 fn Session.pace(mut s: Session, now: u64) {
     if !(s.phase is .Exchange) || !s.answered { return }
     if s.work[0].paced_at == NEVER {
         if s.work[0].room == 0 {
-            // Short answers go out at once and need none of this.
             if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
             s.work[0].room = FIRST_ROOM
         }
-        // The first bytes only fill the socket.
         s.work[0].paced_at = now
         s.work[0].paced_from = s.client.passed + s.work[0].room
         return
@@ -415,7 +320,6 @@ fn Session.pace(mut s: Session, now: u64) {
     }
 }
 
-/// `n` bytes went from one connection into the pipe of the other.
 pub fn Session.piped_up(mut s: Session, n: u64) {
     s.server.piped = n
     if s.phase is .Exchange { s.work[0].upload.passed(n) }
@@ -426,27 +330,21 @@ pub fn Session.piped_down(mut s: Session, n: u64) {
     if s.phase is .Exchange { s.work[0].download.passed(n) }
 }
 
-/// Whether time counts against the response timeout: the server has everything
-/// it was sent or has begun its answer, and the client is not what holds it up.
 fn Session.awaits_server(s: Session) -> bool {
     if s.phase != .Exchange || !s.client_has_room() { return false }
     if s.answered {
         if s.is_connect() { return s.client.waiting() == 0 }
-        // After the whole answer only the rest of the upload can be late.
         return !s.fully_answered() || s.server.waiting() > 0
     }
-    // Part of a head: the rest must come, whatever the upload does.
     if !s.server.rx.is_empty() { return true }
     s.server.waiting() == 0 && (s.work[0].upload.done || s.work[0].upload.stopped || (s.work[0].upload.untouched() && s.expects_continue() && !s.invited))
 }
 
-/// The last byte of the final response has come in.
 fn Session.fully_answered(s: Session) -> bool {
     s.answered && (s.work[0].download.done || (s.work[0].download.may_end() && s.server.eof && s.server.rx.is_empty()))
 }
 
-/// Whether the server still has to get the rest of the upload after its whole
-/// answer. A server may end its own stream and go on reading.
+/// A server may end its own stream and go on reading.
 fn Session.still_uploading(s: Session) -> bool {
     if s.work[0].upload.framing is .Empty || s.work[0].upload.stopped || s.server.broken || (s.server.tls12 && s.server.eof) { return false }
     if s.server.waiting() > 0 { return true }
@@ -457,7 +355,6 @@ fn Session.still_uploading(s: Session) -> bool {
 /// The most plain bytes in one TLS record.
 const TLS_RECORD: u64 = 16_384
 
-/// The server has refused the request, so it gets nothing more.
 fn Session.stop_upload(mut s: Session) {
     s.work[0].upload.stopped = true
     if s.server.write_waits != 0 {
@@ -471,16 +368,13 @@ fn Session.stop_upload(mut s: Session) {
 }
 
 /// When a server that refused an upload gets to see the end of our stream. It may
-/// read to that end before it goes on with its answer. But another server
-/// drops the rest of its answer there, so the answer has to pause first. An
-/// answer that only the end of the connection ends would then look complete.
+/// read to that end, but another server drops the rest of its answer there.
 fn Session.hang_up_at(s: Session, cfg: Config) -> u64 {
     if !(s.phase is .Exchange) || !s.work[0].upload.stopped || !s.answered || s.server.finish || s.server.deaf || !s.awaits_server() { return NEVER }
     if s.work[0].download.framing is .UntilClose { return NEVER }
     s.mark + (if cfg.response_timeout > 0 { std.num.min(cfg.response_timeout / 2, LINGER) } else { LINGER })
 }
 
-/// Ends our stream to the server if [[Session.hang_up_at]] has come.
 pub fn Session.hang_up(mut s: Session, cfg: Config, now: u64) -> bool {
     if s.hang_up_at(cfg) > now { return false }
     s.server.hang_up = s.server.tls != 0
@@ -488,16 +382,12 @@ pub fn Session.hang_up(mut s: Session, cfg: Config, now: u64) -> bool {
     true
 }
 
-/// The event loop could not write to a server that may have answered first.
-/// Its answer still counts, up to the end that its reset left us.
 pub fn Session.server_deaf(mut s: Session) {
     if !s.server.deaf || !(s.phase is .Exchange) || s.is_connect() { return }
     s.server.broken = false
     s.work[0].upload.stopped = true
 }
 
-/// The rest of the upload will never come. An answer that is complete still
-/// goes out in full.
 fn Session.lose_upload(mut s: Session, move need: Need, now: u64) -> Turn {
     if !s.fully_answered() { return .Ask(need) }
     s.begin_closing(now)
@@ -511,31 +401,23 @@ fn Session.expects_continue(s: Session) -> bool {
     }
 }
 
-/// Called before the event loop moves any bytes. A wait that does not count
-/// starts again from now.
 pub fn Session.touch(mut s: Session, now: u64) {
     if s.phase is .Exchange && !s.awaits_server() { s.mark = now }
     if s.phase is .Head && s.client.waiting() > 0 { s.mark = now }
 }
 
-/// Called when bytes moved on the server side, or either side of a tunnel.
 pub fn Session.progress(mut s: Session, now: u64) {
     if s.phase is .Exchange | .Tunnel { s.mark = now }
 }
 
-/// How many bytes were left to send, and the [[Session.mark]] set then.
 @derive(Copy)
 struct Look { mark: u64 = NEVER, left: u64 = 0 }
 
-/// Which sides of a session took bytes, or the end of the stream.
 @derive(Copy)
 pub struct Taken { pub server: bool, pub client: bool }
 
-/// Called after each attempt to write to both sides.
 pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
-    // What a server that refused an upload still takes is no part of its answer.
     let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.deaf
-    // The agreement is no part of the tunnel, so its bytes only restart the write clock.
     let heard = taken.client && s.phase is .Tunnel && s.client.passed > s.head_left
     if (taken.server && !refused) || heard { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
@@ -550,48 +432,34 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     }
 }
 
-/// Whether a client that takes nothing is about to lose part of its answer.
 pub fn Session.owes_answer(s: Session) -> bool {
     s.client.waiting() > 0 && (s.phase is .Closing || (s.phase is .Exchange && s.client.stuck_since != NEVER))
 }
 
-/// Whether another look at the session would change nothing after its bytes went out:
-/// it only waits for a request, or for the start of an answer.
 pub fn Session.is_settled(s: Session) -> bool {
     if s.client.broken || s.client.deaf || s.server.broken || s.server.deaf { return false }
     if !s.client.rx.is_empty() || !s.server.rx.is_empty() || s.client.eof || s.server.eof { return false }
     s.phase is .Head || (s.phase is .Exchange && !s.answered && s.work[0].upload.done)
 }
 
-/// The start of the wait that `-idle-timeout` limits. A side that takes nothing
-/// ends the tunnel even while the other direction moves.
 fn Session.quiet_since(s: Session) -> u64 {
     std.num.min(s.mark, std.num.min(s.server.stuck_since, s.client.stuck_since))
 }
 
-/// Whether a side has taken nothing for longer than the tunnel was silent.
 pub fn Session.is_stuck(s: Session) -> bool { s.quiet_since() < s.mark }
 
-/// Whether a side has taken nothing for at least as long as the tunnel was silent.
 pub fn Session.is_blocked(s: Session) -> bool { std.num.min(s.server.stuck_since, s.client.stuck_since) <= s.mark }
 
-/// Whether the limit for setting a tunnel up has passed without an outcome. Then
-/// nothing that comes from the other side counts any more, and the timer, which
-/// is due as well, gives the answer. The clock is read anew, because a turn of
-/// the event loop may take a while.
 pub fn Session.is_late(s: Session) -> bool needs { std.sys.Clock } {
     s.setup != NEVER && s.setup <= std.sys.Clock.now()
 }
 
-/// When [[Session.expire]] is due, if at all. The event loop times a dial itself.
 pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     let limit = match s.phase {
-        // The wait for the next request starts when the last response is out.
         .Head => if s.client.waiting() > 0 { 0 } else { cfg.read_timeout },
         .Token | .Dial => 0,
         .Exchange => if s.awaits_server() { cfg.response_timeout } else { 0 },
         .Tunnel => cfg.idle_timeout,
-        // More of an upload may be on its way, and must not reset the answer.
         .Closing => if s.work.is_empty() || s.connect_head || s.above || s.work[0].upload.stopped || (s.answered && !s.work[0].upload.done) { LINGER } else { SECOND },
         .Queue => 3 * SECOND,
         .Cut => return .Some(std.num.min(s.mark + LINGER, s.check_at)),
@@ -603,7 +471,6 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     if due == NEVER { .None } else { .Some(due) }
 }
 
-/// The wait that [[Session.deadline]] limits has lasted too long.
 pub fn Session.expire(mut s: Session, cfg: Config, now: u64) -> Need needs { Log } {
     if s.setup <= now {
         let why: Reply = match s.phase {
@@ -642,13 +509,11 @@ pub fn Session.expire(mut s: Session, cfg: Config, now: u64) -> Need needs { Log
     .Nothing
 }
 
-/// Ends the session when a response cannot be completed.
 fn Session.cut_short(s: Session) -> Need {
     let ends_by_close = !s.work[0].download.rechunk || s.work[0].download.framing is .UntilClose
     .Close { reset: ends_by_close }
 }
 
-/// Lets the server connection go, with anything still in its buffers.
 fn Session.retire_server(mut s: Session) {
     let old = std.mem.replace(mut s.server, Wire.new())
     if old.is_open() { s.retired.push(old) }
@@ -657,13 +522,11 @@ fn Session.retire_server(mut s: Session) {
 
 fn Session.has_parked(s: Session) -> bool { !s.work.is_empty() && !s.work[0].parked.is_empty() }
 
-/// Closes the parked connection, if there is one.
 pub fn Session.retire_parked(mut s: Session) {
     if s.work.is_empty() { return }
     if (try s.work[0].parked.pop()).ok() is .Some(old) { s.retired.push(old) }
 }
 
-/// Ends the client connection once everything for it has been sent.
 fn Session.begin_closing(mut s: Session, now: u64) {
     s.retire_server()
     s.retire_parked()
@@ -673,7 +536,6 @@ fn Session.begin_closing(mut s: Session, now: u64) {
     s.mark = now
 }
 
-/// A local error leaves the stream usable only at a known request boundary.
 pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
     let reuse = s.keep && s.work[0].upload.done && !s.interim && !s.stopping && !s.answered && !(reply is .BadRequest)
     let retry = if s.work[0].retry_at > now { (s.work[0].retry_at - now + SECOND - 1) / SECOND } else { 1 }
@@ -715,14 +577,12 @@ fn Session.on_closing(mut s: Session) -> Turn {
     if s.client.fin && s.client.eof { .Ask(.Close { reset: false }) } else { .Wait }
 }
 
-/// Answers a request whose head arrived whole and cannot be served.
 fn Session.bad_request(mut s: Session, why: str, now: u64) -> Turn needs { Log } {
     s.refuse_request(why, now)
     .Again
 }
 
-/// The head of a request did not arrive whole. Only the first one on a
-/// connection is answered: a client may end the connection after any response.
+/// Only the first request on a connection is answered: a client may end the connection after any response.
 fn Session.no_request(mut s: Session, why: str, now: u64) -> Turn needs { Log } {
     if s.work[0].served > 0 {
         Log.event(.Debug, "keep-alive loop ended", [attr("error", why), attr("client_addr", s.peer)])
@@ -736,20 +596,16 @@ fn Session.no_request(mut s: Session, why: str, now: u64) -> Turn needs { Log } 
 fn Session.on_head(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log } {
     if s.server.is_open() && (s.server.eof || s.server.broken || !s.server.rx.is_empty()) { s.retire_server() }
     if stopping {
-        // Responses that are already written still go out in full.
         if s.client.waiting() == 0 { return .Ask(.Close { reset: false }) }
         s.begin_closing(now)
         return .Again
     }
-    // An answer to this request may not overtake the end of the last one.
     if s.client.piped > 0 { return .Wait }
     let blank = leading_blank(s.client.rx.view_of())
     if blank > 0 {
         s.client.rx.consume(blank)
         s.work[0].scanned = 0
     }
-    // A malformed or forbidden CONNECT needs the same final drain as
-    // a refusal after the request has been admitted.
     s.connect_head = std.bytes.starts_with(s.client.rx.view_of(), "CONNECT ")
     s.to_head = std.bytes.starts_with(s.client.rx.view_of(), "HEAD ")
     let complete = head_end(s.client.rx.view_of(), s.work[0].scanned)
@@ -806,7 +662,6 @@ fn read_request(bytes: [u8], move last: Option<Head>) -> Request fails { Unreada
     Request { head, target, framing }
 }
 
-/// Checks a request and decides which way it goes.
 fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn needs { Log } {
     let connect = r.target.form is .Authority
     s.keep = !connect && !r.head.wants_close()
@@ -865,7 +720,6 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     s.work[0].request = .Some(Box.new(r))
     if !connect {
         if s.direct { s.leave_server() }
-        // The parked connection goes to the upstream proxy, so this comes first.
         s.direct = false
         if !s.server.is_open() && (try s.work[0].parked.pop()).ok() is .Some(old) { s.server = old }
         if s.server.is_open() { return .Ask(.Probe) }
@@ -877,8 +731,6 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     .Ask(.Token)
 }
 
-/// Sends the request on the idle server connection, or asks for a new one. Bytes
-/// that no request asked for may never pass for the answer to this one.
 pub fn Session.reuse(mut s: Session, idle: bool, cfg: Config, now: u64) -> Need needs { Log, std.sys.Random } {
     if idle {
         s.joined = false
@@ -896,8 +748,6 @@ pub fn Session.reuse(mut s: Session, idle: bool, cfg: Config, now: u64) -> Need 
     .Token
 }
 
-/// Makes room for another server connection. An upstream one is parked,
-/// because using it again costs no token.
 fn Session.leave_server(mut s: Session) {
     if s.server.is_open() && !s.direct {
         s.retire_parked()
@@ -927,7 +777,6 @@ fn log_conflict(direction: str, h: Head) needs { Log } {
     ])
 }
 
-/// The authentication task has answered.
 pub fn Session.token_ready(mut s: Session, move result: Result<str, TokenError>, cfg: Config, now: u64) -> Need needs { Log } {
     match move result {
         .Ok(token) => {
@@ -955,7 +804,6 @@ fn Session.request_names(s: Session) -> (str, str) {
     }
 }
 
-/// The next hop could not be reached.
 pub fn Session.dial_failed(mut s: Session, cfg: Config, reply: Reply, why: str, now: u64) needs { Log } {
     let timed_out = reply is .ConnectionTimeout | .DnsTimeout
     if s.direct {
@@ -981,7 +829,6 @@ fn Session.is_connect(s: Session) -> bool {
     }
 }
 
-/// The next hop is connected, so the request can go out.
 pub fn Session.server_ready(mut s: Session, cfg: Config, now: u64) needs { Log, std.sys.Random } {
     if !s.direct || !s.is_connect() {
         s.begin_exchange(cfg, now)
@@ -997,8 +844,6 @@ pub fn Session.server_ready(mut s: Session, cfg: Config, now: u64) needs { Log, 
 }
 
 fn Session.commit(mut s: Session, now: u64) {
-    // The client connection never comes back from a tunnel, so a parked
-    // connection has no more use either.
     s.retire_parked()
     s.work = []
     s.setup = NEVER
@@ -1058,13 +903,11 @@ fn Session.on_exchange(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
             s.client.rx.consume(taken)
             if s.work[0].upload.done && s.work[0].upload.framing is .Chunked { s.server.tx.push_str("0\r\n\r\n") }
         }
-        // The client left in the middle of its request.
         if !s.work[0].upload.done && s.client.eof && s.client.rx.is_empty() { return s.lose_upload(.Close { reset: false }, now) }
     }
     if s.answered { s.relay_body(cfg, now) } else { s.read_answer(cfg, stopping, now) }
 }
 
-/// Reads one interim or final response head from the server.
 fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Turn needs { Log, std.sys.Clock } {
     let end = match head_end(s.server.rx.view_of(), s.work[0].scanned) {
         .Some(n) => {
@@ -1114,8 +957,6 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
             s.phase = .Token
             return .Ask(.Token)
         }
-        // A 407 on a reused connection says nothing about the previous token.
-        // Decide before the refusal clears the request.
         let report = !connect && s.work[0].request is .Some(r) && r.view().sent_token
         let refused = s.bad_response(.UpstreamRejectedAuth, "upstream answered 407", cfg, now)
         return if report { .Ask(.Report) } else { refused }
@@ -1131,7 +972,6 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         FramingError.BadCoding => return s.bad_response(.UnparseableResponse, "unsupported transfer encoding", cfg, now),
     }
     if framing is .Chunked && head.has(CONTENT_LENGTH) { log_conflict("response", head) }
-    // An answer that overtakes its request may leave the rest of it unread.
     let early = !s.work[0].upload.done || s.server.waiting() > 0
     if head.wants_close() || framing is .UntilClose || early || stopping || s.server.deaf { s.keep = false }
     if early && head.status >= 400 { s.stop_upload() }
@@ -1164,15 +1004,12 @@ fn Session.bad_response(mut s: Session, reply: Reply, why: str, cfg: Config, now
     .Again
 }
 
-/// A CONNECT refusal is settled by its head (TUNNEL-9). For ordinary HTTP
-/// we can replace a queued response up to the first write of its status.
+/// A CONNECT refusal is settled by its head (TUNNEL-9).
 fn Session.bad_body(mut s: Session, cfg: Config, now: u64) -> Turn needs { Log } {
     if s.client.passed > s.work[0].final_start || s.is_connect() { return .Ask(s.cut_short()) }
-    // The buffer may have dropped a sent prefix since we queued the head.
     let earlier = s.work[0].final_start - s.client.passed
     s.client.tx.truncate(s.client.sent + earlier)
     s.answered = false
-    // The discarded response's Connection field no longer governs reuse.
     s.keep = s.work[0].request is .Some(r) && !r.view().head.wants_close()
     s.bad_response(.UnparseableResponse, "malformed or incomplete response body", cfg, now)
 }
@@ -1236,8 +1073,6 @@ fn Session.on_tunnel(mut s: Session, now: u64) -> Turn {
     .Wait
 }
 
-/// Neither direction can report a clean end after a cut. The lane moves
-/// the last received bytes into the send buffers before its first drain.
 fn Session.cut(mut s: Session, why: Ending, now: u64) {
     s.client.finish = false
     s.server.finish = false
@@ -1246,7 +1081,6 @@ fn Session.cut(mut s: Session, why: Ending, now: u64) {
     s.mark = now
 }
 
-/// Moves what one side of a tunnel sent to the other side, and its end of stream after it.
 fn pass_on(mut from: Wire, mut to: Wire) {
     if !from.rx.is_empty() && to.has_room() {
         if to.waiting() == 0 {
@@ -1261,7 +1095,6 @@ fn pass_on(mut from: Wire, mut to: Wire) {
     if from.eof && from.rx.is_empty() { to.finish = true }
 }
 
-/// `n` random bytes in lower-case hexadecimal.
 pub fn random_hex(n: u64) -> str needs { std.sys.Random, Log } {
     let bytes = std.sys.Random.bytes(n) catch {
         std.os.Errno { .. } => {

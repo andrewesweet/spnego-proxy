@@ -1,23 +1,13 @@
-/// A model of the two promises that the event loops make to each other in
-/// `lane.blood`: with `-max-conns` a free place is always noticed, and a
-/// shutdown closes the shared listener once, after the last loop has left it.
-/// Model one bounded counter at a time, with other capacity exhausted.
-/// An unsuccessful compare-exchange leaves no state change.
 namespace proxy
 
 const DOORS: u64 = 2
 
-/// Where a loop stands between two steps.
 @derive(Copy, Eq, Hash)
 enum At {
     Idle
-    /// It has counted itself in and will accept now.
     Counted
-    /// It has found the house full and is about to stop listening.
     Full
-    /// It has to give a place back.
     Leaving
-    /// It gave the last place back and wakes the loops from this one on.
     Waking { next: u64 }
 }
 
@@ -34,15 +24,12 @@ struct Door {
 struct House {
     doors: [Door; 2]
     active: u64 = 0
-    /// Clients in the listener's queue, and all that ever came.
     queue: u64 = 0
     came: u64 = 0
     stopping: bool = false
     released: u64 = 0
     closed: u64 = 0
-    /// A loop used the listener after it was closed.
     misused: bool = false
-    /// A loop woke the others without a free place, which would never end.
     noisy: bool = false
 }
 
@@ -50,16 +37,11 @@ struct House {
 enum HouseMove {
     Come
     Stop
-    /// The loop takes its next step, or looks at the listener when idle.
     Go { door: u64 }
-    /// An idle loop answers its waker.
     Wake { door: u64 }
-    /// A guest of an idle loop leaves.
     Close { door: u64 }
 }
 
-/// When a loop that gives a place back wakes the others. The proxy does the
-/// first; the other two show that the check can fail.
 @derive(Copy, Eq)
 enum Wakes {
     FirstFree
@@ -94,7 +76,6 @@ fn go(m: HouseModel, s: House, i: u64) -> Option<House> {
         .Full => {
             d.at = .Idle
             d.listening = s.active < m.places
-            // Negative control: the old increment followed by a rollback.
             if m.wakes == .AnyFull { d.at = .Leaving }
         },
         .Leaving => {

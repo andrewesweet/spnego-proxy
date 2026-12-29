@@ -16,7 +16,6 @@ fn client_says(text: str) -> Session {
     s
 }
 
-/// Takes what a connection was given to send, as the event loop does.
 fn drain(mut w: Wire) -> str {
     let out = std.text.from_utf8_lossy(w.tx.view_range(w.sent, w.tx.len()))
     w.passed += w.tx.len() - w.sent
@@ -32,7 +31,6 @@ fn connect_server(mut s: Session, cfg: Config) needs { Log, std.sys.Random } {
     s.server_ready(cfg, 0)
 }
 
-/// Lets a request through to a new upstream connection.
 fn forward(mut s: Session, cfg: Config) needs { Log, std.sys.Random, std.sys.Clock } {
     assert s.drive(cfg, false, 0) is .Token
     assert s.token_ready(.Ok("dG9rZW4="), cfg, 0) is .Dial(host) && host == cfg.upstream
@@ -45,7 +43,6 @@ const GET_TWO: str = "GET http://a.example/2 HTTP/1.1\r\nHost: a.example\r\n\r\n
 const OK_ONE: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none"
 const OK_BAD: str = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nbad"
 
-/// A response head of `size` bytes, whose fields are one long line or many.
 fn head_of(status: str, size: u64, many: bool) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_str("HTTP/1.1 $status\r\n")
@@ -60,7 +57,6 @@ fn head_of(status: str, size: u64, many: bool) -> std.bytes.Bytes {
     b
 }
 
-/// A session whose request has gone out in full.
 fn sent(request: str, cfg: Config, upstream: bool) -> Session needs { Log, std.sys.Random, std.sys.Clock } {
     let s = client_says(request)
     if upstream { forward(mut s, cfg) } else {
@@ -77,7 +73,6 @@ test "each response head has a budget of 1 MiB on every route" {
             let cfg = test_config(route)
             let connect = first == CONNECT_A
             for many in [false, true] {
-                // Two heads of exactly 1 MiB do not share one budget.
                 let full = sent(first, cfg, route.is_empty())
                 full.server.rx.push_bytes(head_of("103 Early Hints", 1_048_576, many).view_of())
                 full.server.rx.push_bytes(head_of("204 No Content", 1_048_576, many).view_of())
@@ -88,7 +83,6 @@ test "each response head has a budget of 1 MiB on every route" {
 
                 let cases: Vec<(str, u64)> = [("204 No Content", 0), ("103 Early Hints", 0), ("204 No Content", 4)]
                 for (status, cut) in cases {
-                    // An unfinished head is refused without waiting for its end.
                     let s = sent(first, cfg, route.is_empty())
                     let big = head_of(status, 1_048_577 + cut, many)
                     s.server.rx.push_bytes(big.view_range(0, 1_048_577))
@@ -123,7 +117,6 @@ test "a pipelined request survives a write that failed before it" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
         let s = sent("$GET_ONE$GET_TWO", cfg, true)
-        // As the event loop leaves it after a failed write.
         s.server.deaf = true
         s.server.broken = true
         s.server_deaf()
@@ -151,13 +144,11 @@ test "an early 2xx or 3xx leaves the upload whole" {
                 assert s.drive(cfg, false, 0) is .Nothing
                 let up = if taken { drain(mut s.server) } else { "" }
                 s.server.rx.push_str("HTTP/1.1 $status\r\nContent-Length: 3\r\n\r\none")
-                // The server may end its own stream and still read.
                 s.server.eof = eof
                 assert s.drive(cfg, false, 0) is .Nothing
                 let answer = drain(mut s.client)
                 assert answer.contains("Connection: close") && answer.ends_with("one")
                 assert s.phase is .Exchange && s.server.is_open() && s.reads_client()
-                // Only a server that takes nothing runs into the timeout.
                 s.touch(5)
                 assert (s.deadline(cfg) is .None) == taken
 
@@ -197,10 +188,8 @@ test "the rest of an upload that nobody takes does not hold up the end" {
                 _ => (),
             }
             assert s.drive(cfg, false, 1) is .Nothing
-            // The answer goes out whole, and nothing else after it.
             assert s.phase is .Closing && !s.server.is_open()
             assert drain(mut s.client).ends_with("\r\n\r\none")
-            // Bytes that still come may not reset it for five seconds.
             s.mark = 0
             assert s.deadline(cfg) is .Some(at) && at == LINGER
         }
@@ -233,7 +222,6 @@ test "an early error ends the upload at once and is passed on whole" {
             let _ = drain(mut s.server)
             s.client.rx.push_str("def")
             assert s.drive(cfg, false, 0) is .Nothing
-            // These three were still waiting. The error arrives in two parts.
             s.server.rx.push_str("HTTP/1.1 507 Insufficient Storage\r\nContent-Length: 6\r\n\r\nful")
             assert s.drive(cfg, false, 0) is .Nothing
             assert s.server.waiting() == 0 && s.server.is_open()
@@ -318,7 +306,6 @@ test "an answer that arrives with the next request is not given to it either" {
             assert s.drive(cfg, false, 0) is .Nothing
             s.client.rx.push_str(GET_TWO)
             assert s.drive(cfg, false, 0) is .Probe
-            // The event loop read the connection and found the surplus answer.
             s.server.rx.push_str(OK_BAD)
             let next = s.reuse(false, cfg, 0)
             if noproxy.is_empty() { assert next is .Token } else { assert next is .Dial(_) }
@@ -346,7 +333,6 @@ test "an idle connection that is still silent carries the next request" {
 test "an answer that overtakes its upload ends both connections" {
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("")
-        // The client has sent 2 of 9 bytes, and then all 9 while the server took none.
         for body in ["ab", "abcdefghi"] {
             let s = client_says("POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 9\r\n\r\n$body")
             forward(mut s, cfg)
@@ -373,7 +359,6 @@ fn open_tunnel() -> Session {
 }
 
 test "an open tunnel keeps nothing of its setup" {
-    // One gigabyte of memory holds two million of these.
     assert std.mem.size_of<Slot>() <= 448
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         let cfg = test_config("direct.example")
@@ -383,7 +368,6 @@ test "an open tunnel keeps nothing of its setup" {
             let _ = s.drive(cfg, false, 0)
             let _ = drain(mut s.client)
             assert s.phase is .Head && s.server.is_open()
-            // A direct request parks the connection to the upstream proxy.
             s.client.rx.push_str("GET http://direct.example/ HTTP/1.1\r\nHost: direct.example\r\n\r\n")
             assert s.drive(cfg, false, 0) is .Dial(_) && s.has_parked()
             connect_server(mut s, cfg)
@@ -404,7 +388,6 @@ test "an open tunnel keeps nothing of its setup" {
                 let _ = s.drive(cfg, false, 0)
             }
             assert s.phase is .Tunnel && s.work.is_empty() && !s.has_parked()
-            // The connection to the direct server, and then the parked one.
             assert s.retired.len() == 2
         }
     }
@@ -503,7 +486,6 @@ test "a one-way transfer outlasts the idle timeout with every byte intact" {
             let s = open_tunnel()
             let got = ""
             let sent = ""
-            // Twenty steps of 200 ms are thirteen times the timeout.
             for step in 1..=20 {
                 let now = step * 200 * MS
                 assert s.deadline(cfg) is .Some(due) && due > now
@@ -523,7 +505,6 @@ test "a stalled reader stops the other side and then ends both directions" {
     let cfg = test_config("")
     provide { std.sys.Stdio.Capture, std.sys.Clock.Test, Log.Live(true) } {
         let s = open_tunnel()
-        // The client takes nothing, so what it is owed piles up to a limit.
         while s.reads_server() {
             s.server.rx.resize(READ_SIZE, 'x')
             assert s.drive(cfg, false, 0) is .Nothing
@@ -540,7 +521,6 @@ test "a side that takes nothing ends the tunnel although the other direction mov
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, Log.Live(false) } {
         for server_stalls in [true, false] {
             let s = open_tunnel()
-            // Long after the start, so that the wait begins with the first byte that is stuck.
             let start = 100 * SECOND
             s.progress(start)
             if server_stalls { s.client.rx.push_str("stuck") } else { s.server.rx.push_str("stuck") }
@@ -554,7 +534,6 @@ test "a side that takes nothing ends the tunnel although the other direction mov
                 s.wrote(Taken { server: !server_stalls, client: server_stalls }, now)
                 assert s.deadline(cfg) is .Some(due) && due == start + cfg.idle_timeout
             }
-            // One byte that gets out starts the wait again.
             let later = start + 250 * MS
             if server_stalls { s.server.sent += 1 } else { s.client.sent += 1 }
             if server_stalls { s.server.passed += 1 } else { s.client.passed += 1 }
@@ -595,15 +574,12 @@ test "lengths go up to 63 bits and no further" {
     assert (try parse_duration("9223372036854775808ns")).is_err()
 }
 
-/// One direction of a tunnel as its two peers see it. The sender's bytes are
-/// numbered, so a lost, doubled or swapped byte shows.
 @derive(Eq, Hash)
 struct Way {
     rx: Vec<u8>
     tx: Vec<u8>
     made: u8 = 0
     taken: u8 = 0
-    /// The receiver got something else than the next number.
     wrong: bool = false
     ended: bool = false
     finish: bool = false
@@ -617,7 +593,6 @@ struct Ways {
     closed: bool = false
 }
 
-/// What a peer or the network can do to the direction that `up` selects.
 @derive(Copy, Eq, Ord, Hash)
 struct Act {
     up: bool
@@ -626,25 +601,19 @@ struct Act {
 
 @derive(Copy, Eq, Ord, Hash)
 enum ActKind {
-    /// One more byte arrives.
     Arrive
-    /// The sender ends its stream.
     End
-    /// The receiver's socket takes one byte, or the end of the stream after the last one.
     Take
 }
 
 @derive(Copy)
 struct RelayModel {
-    /// Bytes that each peer sends at most.
     most: u8
-    /// Closes the tunnel at the first end of a stream, to show that the check can fail.
     hasty: bool = false
 }
 
 fn bytes_of(w: std.bytes.Bytes) -> Vec<u8> { std.bytes.Bytes.into_vec(w.clone()) }
 
-/// The session that ships, with the buffers of `s`.
 fn tunnel_in(s: Ways) -> Session {
     let t = open_tunnel()
     t.client.rx.push_bytes(s.up.rx)
@@ -954,7 +923,6 @@ test "a bad body preserves queued earlier answers and an interim response" {
         let _ = drain(mut s.server)
         s.server.rx.push_str("HTTP/1.1 103 Early Hints\r\n\r\n$CHUNKED_OK")
         assert s.drive(cfg, false, 0) is .Nothing
-        // A short write stops in the earlier response. The final head is still queued.
         s.client.sent = 8
         s.client.passed = 8
         s.server.rx.push_str("3\r\none\r\n0\r\nbad trailer\r\n\r\n")
@@ -1008,7 +976,6 @@ test "a malformed later request is answered and an unfinished one is not" {
             assert drain(mut ended.client) == "" && ended.client.fin
             let late = after_one_exchange(cfg)
             late.client.rx.push_str(text)
-            // The deadline runs from the end of the exchange, whatever has arrived since.
             late.touch(20 * SECOND)
             assert late.drive(cfg, false, 20 * SECOND) is .Nothing
             assert late.deadline(cfg) is .Some(due) && due == cfg.read_timeout
@@ -1052,7 +1019,6 @@ test "an error for a HEAD request has no body, wherever it arises" {
         let cfg = test_config("")
         for method in ["HEAD", "GET"] {
             let ask = "$method http://a.example/ HTTP/1.1\r\nHost: a.example\r\n"
-            // On a kept connection, so that the flag follows each request.
             let looped = after_one_exchange(cfg)
             looped.client.rx.push_str("${ask}Via: 1.1 ${cfg.pseudonym}\r\n\r\n")
             let _ = looped.drive(cfg, false, 0)
@@ -1127,7 +1093,6 @@ test "a terminal TRACE keeps line octets and strips sensitive names" {
     }
 }
 
-/// A request target with these octets after `before`.
 fn target_of(before: str, octets: [u8]) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     b.push_str(before)
@@ -1135,9 +1100,6 @@ fn target_of(before: str, octets: [u8]) -> std.bytes.Bytes {
     b
 }
 
-/// The octets of every kind that a path or query may hold: each one that is
-/// neither a control nor a space, dots, doubled slashes, escapes and lone percent signs.
-/// All but the question mark come before the query and again in it.
 fn odd_octets() -> std.bytes.Bytes {
     let b = target_of("//a/./../%41%7e%2F%zz|%", [])
     for c in 33..=255 {
@@ -1338,7 +1300,6 @@ test "a CONNECT refused before admission still drains for five seconds" {
     }
 }
 
-/// The client has taken `n` more bytes.
 fn takes(mut s: Session, n: u64, now: u64) {
     s.client.passed += n
     s.wrote(Taken { server: false, client: true }, now)
@@ -1354,24 +1315,20 @@ test "the client of a long answer gets the room that fits its speed" {
         assert s.most_down() == MOST_HELD && s.most_unsent() == 0
         takes(mut s, HEAD_READ, 0)
         assert s.most_down() == FIRST_ROOM && s.most_unsent() == 65_536
-        // One octet below the room there is still some left.
         s.client.tx.resize(FIRST_ROOM - 1, 'x')
         assert s.reads_server()
         s.client.tx.resize(FIRST_ROOM, 'x')
         assert !s.reads_server()
         s.client.tx.clear()
 
-        // The first bytes fill the socket and say nothing about the client.
         takes(mut s, 2 * FIRST_ROOM - 1, 0)
         assert s.most_down() == FIRST_ROOM
         takes(mut s, 1, 0)
         assert s.most_down() == 2 * FIRST_ROOM
-        // The same again, but over a second: it is a slow one after all.
         takes(mut s, 3 * FIRST_ROOM, SECOND)
         assert s.most_down() == FIRST_ROOM
         takes(mut s, FIRST_ROOM, 5 * SECOND)
         assert s.most_down() == FIRST_ROOM
-        // In between nothing changes.
         takes(mut s, FIRST_ROOM, 5 * SECOND + 200 * MS)
         assert s.most_down() == FIRST_ROOM
         for step in 0..8 {
@@ -1402,7 +1359,6 @@ test "the room of a client counts from one long answer to the next only if it is
             assert (s.most_unsent() == 0) == fast
             s.server.rx.resize(3_000_000 - 45 * FIRST_ROOM, 'x')
             assert s.drive(cfg, false, 0) is .Nothing
-            // Between two answers, and for a tunnel, the socket has no limit.
             assert s.phase is .Head && s.most_unsent() == 0
             let _ = drain(mut s.client)
             s.client.rx.push_str(GET_TWO)
@@ -1413,11 +1369,9 @@ test "the room of a client counts from one long answer to the next only if it is
             assert s.drive(cfg, false, 900 * SECOND) is .Nothing
             let _ = drain(mut s.client)
             s.wrote(Taken { server: false, client: true }, 900 * SECOND)
-            // The start of an answer sets no limit, because it may be a short one.
             assert s.most_unsent() == 0
             takes(mut s, HEAD_READ, 900 * SECOND)
             assert s.most_down() == (if fast { MOST_HELD } else { FIRST_ROOM })
-            // The pause between the answers says nothing about the client.
             takes(mut s, MOST_HELD - 1, 900 * SECOND)
             if fast { assert s.most_down() == MOST_HELD }
         }

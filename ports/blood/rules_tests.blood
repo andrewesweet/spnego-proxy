@@ -61,7 +61,6 @@ test "request target forms keep their authority scheme and path" {
     assert at.host == "example.com:8080"
     assert abs.bytes(at.path).eq("/path?q=1")
 
-    // User information stays behind because a next hop has no use for it.
     let ui = rt_request("GET http://user:pass@example.com/secret HTTP/1.1\r\nHost: other.com\r\n\r\n")?
     let ut = Target.of(ui)?
     assert ut.form is .Absolute
@@ -127,12 +126,10 @@ test "target host validation takes ports and IPv6 brackets" {
     let t = Target.of(h)?
     assert t.host == "[::1]:8080"
 
-    // A CONNECT uses its target and not the received Host field.
     let c = rt_request("CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n\r\n")?
     let ct = Target.of(c)?
     assert ct.host == "example.com:443"
 
-    // The scheme of an absolute target is kept as received.
     let a = rt_request("GET https://Example.COM:443/x?y=z HTTP/1.1\r\nHost: other\r\n\r\n")?
     let at = Target.of(a)?
     assert at.scheme == "https"
@@ -568,9 +565,7 @@ test "a final response without a Date gets the time it arrived" {
     let own = "Date: Tue, 15 Nov 1994 08:12:31 GMT\r\n"
     let cases: Vec<(str, str)> = [
         ("", own.clone()), ("date: Mon, 01 Jan 2001 00:00:00 GMT\r\n", "date: Mon, 01 Jan 2001 00:00:00 GMT\r\n")
-        // Even one that is wrong is the server's own.
         ("Date: yesterday\r\n", "Date: yesterday\r\n")
-        // Connection takes the server's away.
         ("Connection: Date\r\nDate: Mon, 01 Jan 2001 00:00:00 GMT\r\n", own)
     ]
     for (sent, expected) in cases {
@@ -688,8 +683,6 @@ test "write_trailers refuses malformed and folded trailer lines" {
     assert ctl is .Err(.BadField)
 }
 
-/// Whether the next hop reads a forwarded request as this proxy did: the same
-/// body framing, one Host, and a head that ends where the proxy ended it.
 priv fn rt_means_the_same(raw: [u8]) -> bool {
     let h = Head.request(raw) catch { HeadError.Malformed | HeadError.BadField => return true }
     let framing = h.request_framing() catch { FramingError.BadCoding | FramingError.BadLength => return true }

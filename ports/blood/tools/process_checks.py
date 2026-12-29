@@ -100,7 +100,6 @@ def start_proxy(binary, kdc_dir, cert, upstream_port, idle, host="127.0.0.1", mo
             "-password-file", kdc_dir + "/password.txt", "-idle-timeout", idle,
             "-dial-timeout", "5s", "-tunnel-setup-timeout", "10s", "-response-timeout", "10s", *more]
     if host.rstrip(".").endswith(".test"):
-        # Only this proxy sees the test name. The host's files stay untouched.
         hosts = kdc_dir + "/hosts"
         with open(hosts, "w") as f:
             f.write("127.0.0.1 localhost foo.tls.test foo.tls.test.\n")
@@ -289,7 +288,6 @@ def tls13(tmp, binary):
         for idle, body in (("10s", tls13_reply), ("1s", tls13_silent_timeout), ("1s", tls13_stopped_reader)):
             tls13_case(tmp, binary, d, root[0], ctx, idle, body)
         print("PASS tls13: close_notify on half-close, reverse reply whole, idle timeout on silent and non-reading peers")
-        # Supply the issuing CA alone, with no root on either side.
         tls_identity(tmp, binary, d, certificate(tmp, "issuer", root))
     finally:
         subprocess.run([kdc, "stop", d], stdout=subprocess.DEVNULL)
@@ -338,7 +336,6 @@ def password_wait(tmp):
     d = tmp + "/kdc"
     subprocess.run([kdc, "start", d], check=True, stdout=subprocess.DEVNULL)
     try:
-        # Give the last sixth three seconds, including the KDC's rounding.
         config = d + "/krb5.conf"
         with open(config) as f:
             text = f.read().replace("[libdefaults]", "[libdefaults]\n ticket_lifetime = 18s")
@@ -352,7 +349,6 @@ def password_wait(tmp):
                     "-spn", "HTTP/localhost", "-user", "alice", "-realm", "TEST.LOCAL",
                     "-config", config, "-drain-timeout", "1s", "-password-file"]
             env = dict(os.environ, BLOOD_THREADS="1", NO_PROXY="", no_proxy="")
-            # A pipe with a writer is valid input at start-up, as in process substitution.
             r, w = os.pipe()
             with os.fdopen(w, "wb") as writer:
                 writer.write(PASSWORD)
@@ -382,7 +378,6 @@ def password_wait(tmp):
 
             try:
                 read_until(p.stderr.fileno(), b"listening")
-                # With no tickets, the first reader must time out on its own.
                 os.rename(path, path + ".saved")
                 os.mkfifo(path, 0o600)
                 start = time.monotonic()
@@ -461,10 +456,7 @@ def agreement(tmp):
                                 assert b'"bytes_up":4,"bytes_down":0' in log
                                 print("PASS agreement: reset starts the five-second drain", flush=True)
                             else:
-                                # Drain enough to wake a writer, for longer than T.
-                                # Its write clock has to restart, or the tunnel ends after
-                                # 3 s. The head is no progress for the idle clock of
-                                # TUNNEL-16, so the client keeps that one going.
+                                # Drain longer than T to restart the write clock; a head is no progress for TUNNEL-16's idle clock.
                                 for _ in range(3):
                                     time.sleep(1.2)
                                     assert read_exact(client, 300_000).endswith(b"a")
@@ -507,8 +499,6 @@ def tunnel(tmp, idle, keepalive):
         s = connect(port, f"127.0.0.1:{ls.getsockname()[1]}")
         with open(trace) as f:
             setup = f.readlines()
-        # Both sockets start with keep-alive off. Count distinct descriptors
-        # so that setting one end twice cannot stand in for setting both.
         enabled = set(re.findall(r"setsockopt\((\d+), SOL_SOCKET, SO_KEEPALIVE, \[1\]", "".join(setup)))
         assert len(enabled) == (0 if keepalive == "0" else 2), (keepalive, enabled)
         payload = os.urandom(MIB)
@@ -523,8 +513,7 @@ def tunnel(tmp, idle, keepalive):
         os.killpg(p.pid, signal.SIGKILL)
         p.wait()
     writes = sum(bool(re.search(r"\b(write|writev|sendto|sendmsg)\(", x)) for x in lines)
-    # The proxy keeps its time limits itself and passes the next one to the wait,
-    # which `std.sys.Poll` cuts to one second at most, with or without a limit.
+    # The proxy keeps its time limits; `std.sys.Poll` cuts the wait to one second at most.
     waits = sum(bool(re.search(r"epoll_p?wait2?\(", x)) for x in lines)
     timers = sum(bool(re.search(r"timer|alarm", x)) for x in lines)
     print(f"idle-timeout={idle} writes={writes} waits={waits} timer_calls={timers}")
@@ -629,7 +618,6 @@ def clocks_case(binary, d, root, ctx, loaded):
     listener.settimeout(15)
     p, port = start_proxy(binary, d, root, listener.getsockname()[1], "1s", more=(
         "-noproxy", "127.0.0.1", "-connect-ports", "*", "-response-timeout", "1s", "-drain-timeout", "1s"))
-    # The proxy logs to a pipe, which must not fill up.
     threading.Thread(target=p.stderr.read, daemon=True).start()
     load = None
     try:
@@ -654,8 +642,6 @@ def clocks_case(binary, d, root, ctx, loaded):
             tls.sendall(b"y" * size)
             close_notify(tls)
             took[name] = answer_end(client, size, pause)
-        # At the signal one such tunnel is open, and one has ended on the far
-        # side while its client reads nothing.
         still = tls12_tunnel(port, listener, ctx)
         half = tls12_tunnel(port, listener, ctx)
         half[1].setblocking(False)
@@ -808,7 +794,6 @@ def refused(tmp):
             results.append(ok)
             print(f"{'ok  ' if ok else 'FAIL'} {name}, limit {limit}, {path}: {took:.2f} s {got[-12:]!r}")
 
-        # One route after the other. All at once would keep the clients too busy.
         for route in dict.fromkeys(case[0] for case in cases):
             threads = [threading.Thread(target=run, args=case) for case in cases if case[0] == route]
             for t in threads:
@@ -847,7 +832,6 @@ def slow(tmp):
             time.sleep(max(0, start + got / rate - time.monotonic()))
         if got == size:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-        # The second request gets no answer.
         while c.recv(65536):
             pass
 

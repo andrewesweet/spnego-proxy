@@ -83,7 +83,6 @@ priv fn h1_encode_chunked(body: [u8], cap: u64, upper: bool, extra: bool) -> std
     out
 }
 
-/// Decodes complete data chunks from the bytes; a terminating zero chunk is optional.
 priv fn h1_decode_chunks(bytes: [u8]) -> Option<Vec<u8>> {
     let out = std.bytes.Bytes.new()
     let at: u64 = 0
@@ -415,11 +414,9 @@ test "bad field lines are refused and response colon whitespace is stripped" {
     assert (try h1_resp("HTTP/1.1 200 OK\r\n: v\r\n\r\n")) is .Err(.BadField)
     assert (try h1_resp("HTTP/1.1 200 OK\r\nX@Y: v\r\n\r\n")) is .Err(.BadField)
     assert (try Head.request(b"GET / HTTP/1.1\r\nX\x00: v\r\n\r\n")) is .Err(.BadField)
-    // The log names a continuation line as a broken request, and not as a bad name.
     assert (try Head.request(b"GET / HTTP/1.1\r\nX: v\r\n Y: v\r\n\r\n")) is .Err(.Malformed)
     assert (try Head.response(b"HTTP/1.1 200 OK\r\nX\x00: v\r\n\r\n")) is .Err(.BadField)
 
-    // Request folded lines are refused; response folded lines are joined.
     assert (try h1_req("GET / HTTP/1.1\r\nX-A: one\r\n two\r\n\r\n")) is .Err(.Malformed)
     assert (try h1_req("GET / HTTP/1.1\r\n continuation\r\n\r\n")) is .Err(.Malformed)
     assert (try h1_req("GET / HTTP/1.1\r\nX-A: one\r\n\ttwo\r\n\r\n")) is .Err(.Malformed)
@@ -462,7 +459,6 @@ test "control octets in field values are refused" {
     assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x07b\r\n\r\n")) is .Err(.BadField)
     assert (try Head.response(b"HTTP/1.1 200 OK\r\nX: a\x7fb\r\n\r\n")) is .Err(.BadField)
 
-    // Obs-text above 0x7f is kept in values.
     let b = std.bytes.Bytes.new()
     b.push_str("GET / HTTP/1.1\r\nX-Raw: a")
     b.push_byte(0xFF)
@@ -844,7 +840,6 @@ test "chunked bodies refuse bad sizes lines and trailers" {
     assert h1_body_refused(.Chunked, b"0\r\n\n")
     assert h1_body_refused(.Chunked, b"FFFFFFFFFFFFFFFFF\r\n")
 
-    // Sixteen digits still fit in 64 bits.
     let widest = Body.new(.Chunked, false)
     let widest_out = std.bytes.Bytes.new()
     assert (widest.relay(b"FFFFFFFFFFFFFFFF\r\nab", mut widest_out)?) == 20
@@ -1004,7 +999,6 @@ test "known names are found in any case, and near misses are not" {
     }
 }
 
-/// Two heads that no caller can tell apart.
 fn same_head(a: Head, b: Head) -> bool {
     if a.raw.view_of() != b.raw.view_of() || a.fields.len() != b.fields.len() { return false }
     for i in 0..a.fields.len() {
@@ -1030,9 +1024,7 @@ test "a request head after another one is read as if it came alone" {
     let sections = [
         "Host: a.example\r\n", "host: a.example\r\n", "Host: a.example\r\nX: 1\r\n", "Host: a.example\r\nX: 2\r\n", "", "X:\r\n"
         "Host: a.example\r\nContent-Length: 3 \r\nConnection: \tclose\r\n", "Host: a.example\n", "Host : a.example\r\n", "X: a\x07b\r\n", " X: 1\r\n"
-        // As long as others above, and still not the same.
         "Hos: aa.example\r\n", "Host: a.exa\r\nX:\r\n", "Host: a.example\r\nX 1:\r\n", "X: acb\r\n", "Host: a.example\r\nX:\x012\r\n", "X: 11\r\n"
-        // One line changed, longer, new or gone, before others that stay.
         "Host: a.example\r\nX: 1\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nX: 2\r\nVia: b\r\nDate: c\r\n"
         "Host: a.example\r\nX: 123\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nVia: b\r\nDate: c\r\n"
         "Host: a.example\r\nX: 1\r\nY: 1\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nX: \x01\r\nVia: b\r\nDate: c\r\n"
@@ -1067,7 +1059,6 @@ test "a request head with random changes is read as if it came alone" {
             before.push_bytes(std.bytes.of_str(lines[p]))
         }
         before.push_bytes(std.bytes.of_str("\r\n"))
-        // The next head keeps most lines, and leaves out, changes or adds some.
         let after = std.bytes.of_str(if t.pick(2) == 0 { "GET / HTTP/1.1\r\n" } else { "GET /longer HTTP/1.1\r\n" })
         for p in picks {
             let what = t.pick(12)

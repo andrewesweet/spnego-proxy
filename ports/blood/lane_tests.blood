@@ -30,7 +30,6 @@ test "a stalled address leaves time for fallback on a short dial" {
     assert address_deadline(after_lookup, NEVER, NEVER, 2) == NEVER
 }
 
-/// What the tests need from C beyond what the proxy uses.
 shareable extern service TestC {
     fn method() -> u64 = "TLS_server_method";
     fn ciphers(ctx: u64, list: std.ffi.CStr) -> i32 = "SSL_CTX_set_cipher_list";
@@ -49,8 +48,7 @@ const AF_UNIX: i32 = 1
 /// SOCK_STREAM with SOCK_NONBLOCK and SOCK_CLOEXEC.
 const STREAM: i32 = 1 | 0o4000 | 0o2000000
 
-/// Two connected sockets that do not block. Bytes written to one can be read
-/// from the other at once, which loopback TCP does not promise.
+/// Bytes written to one end appear at the other at once; loopback TCP does not promise this.
 fn socket_pair() -> (i32, i32) needs { TestC } {
     let pair = FdPair { near: -1, far: -1 }
     assert TestC.socketpair(AF_UNIX, STREAM, 0, mut pair) == 0
@@ -63,32 +61,26 @@ fn wire_on(fd: i32) -> Wire {
     w
 }
 
-/// Sends `text` on a plain socket, or with TLS.
 fn say(mut w: Wire, text: str) needs { std.sys.Net, Sockets, OpenSsl } {
     w.tx.push_str(text)
     let _ = flush(mut w)
 }
 
-/// One event loop with one tunnel through a TLS upstream. The peer's TLS goes
-/// through a relay, so that a test decides which bytes arrive when.
 struct Rig {
     hub: Hub
     l: Lane
     ready: Vec<std.sys.PollEvent>
     client: Wire
     peer: Wire
-    /// The relay's ends: one towards the peer and one towards the proxy.
     inner: Wire
     outer: Wire
 }
 
-/// Both ends use a cipher without certificates, so that the test needs no files.
 fn anonymous(ctx: u64) needs { OpenSsl, TestC } {
     assert TestC.ciphers(ctx, std.ffi.cstr_static("AECDH-AES256-SHA:@SECLEVEL=0")) == 1
     assert OpenSsl.ctx_ctrl(ctx, CTRL_MAX_VERSION, TLS_1_2, 0) == 1
 }
 
-/// Moves up to `most` bytes from one end of the relay to the other.
 fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, Sockets, OpenSsl } {
     let _ = read_wire(mut from)
     let n = std.num.min(most, from.rx.len())
@@ -154,7 +146,6 @@ fn Rig.turn(mut r: Rig)
     assert done.is_ok()
 }
 
-/// Puts the session where it was before the tunnel.
 fn Rig.go_back(mut r: Rig, phase: Phase) {
     r.l.slots[0].session.work = [Work.new("127.0.0.1")]
     r.l.slots[0].session.phase = phase
@@ -187,7 +178,6 @@ test "a TLS 1.2 upload ends without close_notify and the reply comes back whole"
             let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
             let _ = read_wire(mut r.peer)
         }
-        // `eof` without `broken` means that OpenSSL saw close_notify.
         assert !r.peer.eof && !r.peer.broken
         assert (r.peer.rx.to_str() ?? "") == "question"
         assert r.is_live()
@@ -201,7 +191,6 @@ test "a TLS 1.2 upload ends without close_notify and the reply comes back whole"
         assert !r.is_live()
         let _ = read_wire(mut r.client)
         assert (r.client.rx.to_str() ?? "") == "the whole answer"
-        // The peer has sent its alert. Only now should it see the reply.
         let _ = relay(mut r.outer, mut r.inner, READ_SIZE)
         let _ = read_wire(mut r.peer)
         assert r.peer.eof && !r.peer.broken
@@ -213,7 +202,6 @@ test "a TLS peer that never reads cannot hold the tunnel open" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.client.tx.resize(32 * 1024 * 1024, 'x')
-        // Nobody moves the relay, so the socket to the peer fills up.
         let quiet: u64 = 0
         for _ in 0..100_000 {
             let sent = flush(mut r.client)
@@ -294,8 +282,6 @@ test "a reset preserves a banner read with a blocked agreement" {
 
 test "writes of the agreement restart the write clock and not the idle clock" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        // At 200 of 300 ms part of the agreement goes out. Then nothing, or a byte from the
-        // client that restarts the idle clock.
         for (speaks, limit) in [(false, 300 * MS), (true, 500 * MS)] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
@@ -337,7 +323,6 @@ test "bytes in the middle of a TLS record keep the tunnel open" {
         let r = new_rig()?
         let text = "0123456789".repeat(100)
         say(mut r.peer, text)
-        // 200 ms between the pieces is two thirds of the idle timeout.
         let pieces: u64 = 0
         while relay(mut r.inner, mut r.outer, 100) > 0 {
             pieces += 1
@@ -357,8 +342,7 @@ test "a TLS message without data leaves the idle clock alone" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         std.sys.Clock.Test.advance(std.time.Duration { ns: 200 * MS.to_i64() })
-        // OpenSSL has no other message of its own after a handshake in TLS 1.2.
-        // A ticket or a key update of TLS 1.3 comes in the same way.
+// OpenSSL has no other message of its own after a TLS 1.2 handshake; a TLS 1.3 ticket or key update comes the same way.
         assert TestC.renegotiate(r.peer.tls) == 1 && TestC.handshake(r.peer.tls) == 1
         assert relay(mut r.inner, mut r.outer, READ_SIZE) > 0
         assert r.woken() > 0
@@ -378,7 +362,6 @@ test "a byte that waits when the idle limit runs out counts" {
             let far = r.without_tls()
             if from_client { say(mut r.client, "late") } else { say(mut far, "late") }
             std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
-            // The loop has not heard of the byte yet, as with many events at once.
             r.l.fire_timers(r.hub, std.sys.Clock.now())
             assert r.is_live()
             if from_client {
@@ -428,7 +411,6 @@ test "a loop whose poller fails gives its connections and their places back" {
     }
 }
 
-/// How many events the loop would wake up for now.
 fn Rig.woken(mut r: Rig) -> u64 needs { std.sys.Poll } {
     std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(0)) ?? 0
 }
@@ -446,8 +428,6 @@ test "a loop with a good ticket makes the token itself" {
         }
         r.l.meet(r.hub, 0, .Token, 0)
         assert r.l.slots[0].session.phase is .Dial && r.hub.tokens.try_recv().is_err()
-        // An answer to a 407 is the business of the authentication task.
-        // It has to hear which ticket was refused.
         let lent = r.l.slots[0].session.work[0].generation
         assert lent > 0
         r.l.slots[0].session.phase = .Token
@@ -472,7 +452,6 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
             r.l.serve(r.hub, 0, 0)
             assert read_wire(mut far)
             say(mut far, "HTTP/1.1 200 OK\r\n\r\n")
-            // The answer and the end of the limit wait for the same turn.
             std.sys.Clock.Test.advance(std.time.Duration { ns: (if late { SECOND } else { SECOND - MS }).to_i64() })
             r.turn()
             assert read_wire(mut r.client)
@@ -483,7 +462,6 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
     }
 }
 
-/// Gives slot `i` a server that has the request already, and answers its far end.
 fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
     needs { TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let (far, near) = socket_pair()
@@ -505,10 +483,8 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         say(mut r.client, ask)
         r.go_on()
         let first_far = r.meet_server(0)
-        // The heap may still hold the idle limit of the tunnel before it.
         std.sys.Clock.Test.advance(std.time.Duration { ns: (300 * MS).to_i64() })
         r.l.fire_timers(r.hub, 300 * MS)
-        // The loop would now sleep until the first limit.
         assert r.l.next_timeout(300 * MS) == .Some(10 * SECOND - 300 * MS)
 
         r.hub.config.tunnel_setup_timeout = SECOND
@@ -524,7 +500,6 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         let second_far = r.meet_server(1)
         assert r.l.next_timeout(300 * MS) == .Some(SECOND)
 
-        // Both servers agree in the turn in which the second limit ends.
         say(mut first_far, "HTTP/1.1 200 OK\r\n\r\n")
         say(mut second_far, "HTTP/1.1 200 OK\r\n\r\n")
         std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() })
@@ -542,11 +517,9 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
 test "a cut that comes between the look at the clock and the wait ends the tunnel" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        // The loop has looked at the clock, and would sleep until the idle limit.
         assert r.l.next_timeout(std.sys.Clock.now()) is .Some(wait) && wait > 0
         r.hub.force.store(true, .SeqCst)
         r.hub.boxes[0].waker.wake()
-        // The clock stands still, so no timer can end the tunnel in place of the cut.
         r.turn()
         assert !r.is_live()
         assert !read_wire(mut r.client) && (r.client.eof || r.client.broken)
@@ -576,7 +549,6 @@ test "only the first free place wakes the loops" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.hub.config.max_conns = 1
-        // The house is full, and a loop that found it full counts itself out again.
         let _ = r.hub.active.fetch_add(1, .SeqCst)
         r.l.give_back(r.hub)
         assert r.woken() == 0
@@ -602,7 +574,6 @@ test "a request that comes before the letter about the end is not admitted" {
     }
 }
 
-/// Makes the upstream of the tunnel a plain socket, and returns its far end.
 fn Rig.without_tls(mut r: Rig) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, TestC, Kdc, Log } {
     let (far, near) = socket_pair()
     let server = wire_on(near)
@@ -612,13 +583,11 @@ fn Rig.without_tls(mut r: Rig) -> Wire needs { std.sys.Net, std.sys.Poll, std.sy
     wire_on(far)
 }
 
-/// One turn of the loop, unless it would only wait.
 fn Rig.go_on(mut r: Rig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if r.woken() > 0 { r.turn() }
 }
 
-/// `n` bytes in which every place differs from those a few steps away.
 fn pattern(n: u64) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.with_capacity(n)
     for i in 0..n {
@@ -686,7 +655,7 @@ test "one transfer through a pipe fills the bound and never passes it" {
         for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
             let (far, near) = socket_pair()
             let grown = IntOption { value: 4 * 1024 * 1024 }
-            // SO_SNDBUF, so that the peer has more on its way than B.
+// SO_SNDBUF: the peer has more on its way than the bound.
             let _ = Sockets.set_int(far, SOL_SOCKET, 7, grown, 4)
             let source = wire_on(far)
             source.tx.resize(2 * 1024 * 1024, 'x')
@@ -697,7 +666,6 @@ test "one transfer through a pipe fills the bound and never passes it" {
             to.tx.resize(waiting, 'y')
             let pipes = Pipes { empty: [], open: 0 }
             let ends = pipes.lend() ?? Pipe { out: -1, into: -1 }
-            // A mark from the pipe before must not hold this one up.
             to.piped = pipes.fill(mut from, mut to, ends, std.u64.MAX, bound)
             assert to.piped > 0 && to.waiting() <= bound
             // A user with many pipes gets small ones from the kernel.
@@ -717,7 +685,6 @@ test "the last words of a lost side fit into the bound" {
             let far = r.without_tls()
             say(mut far, "x".repeat(50_000))
             close_wire(far)
-            // The client has stopped reading, so all of the rest waits for it.
             r.l.slots[0].session.client.tx.resize(4 * 1024 * 1024, 'y')
             let _ = flush(mut r.l.slots[0].session.client)
             r.l.slots[0].session.client.sent = 0
@@ -767,7 +734,6 @@ test "bulk data arrives in order before the end of the stream with or without sp
                 let _ = flush(mut r.client)
                 r.go_on()
                 most_held = std.num.max(most_held, r.l.slots[0].session.server.piped)
-                // A slow reader leaves bytes in the pipe between two turns.
                 if step % 7 == 6 { let _ = read_wire(mut far) }
             }
             assert far.eof
@@ -776,7 +742,6 @@ test "bulk data arrives in order before the end of the stream with or without sp
             assert r.l.pipes.empty.len() == r.l.pipes.open
             if refused { assert r.l.pipes.open == 0 }
             if !r.l.pipes.refused { assert most_held > 0 && r.l.pipes.open == 1 }
-            // The other direction is still open.
             say(mut far, "bye")
             far.finish = true
             for _ in 0..RIG_TURNS {
@@ -823,7 +788,6 @@ test "a body goes out before the answer to the next request" {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
-        // The second request is refused, and the client has not read a byte yet.
         say(mut r.client, "${GET_ONE}GET nonsense HTTP/1.1\r\n\r\n")
         for _ in 0..RIG_TURNS {
             if !far.rx.is_empty() { break }
@@ -840,7 +804,6 @@ test "a body goes out before the answer to the next request" {
             r.go_on()
             assert r.l.slots[0].session.client.piped == 0
             if step % 7 == 6 { let _ = read_wire(mut r.client) }
-            // The proxy waits a moment for the client to end its side.
             if r.client.rx.len() > 1_500_000 && r.l.live == 0 { let _ = read_wire(mut r.client) }
         }
         assert r.l.pipes.open == 1
@@ -888,8 +851,6 @@ test "an answer from a server that has closed arrives whole" {
             say(mut r.client, "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 100\r\n\r\nabc")
             r.go_on()
             let _ = read_wire(mut far)
-            // The proxy notices the closed connection when it writes, which is
-            // before it has read any of the answer.
             say(mut r.client, "def")
             let body = pattern(150_000)
             far.tx.push_str("HTTP/1.1 $status\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: $size\r\n\r\n")
@@ -907,7 +868,6 @@ test "an answer from a server that has closed arrives whole" {
             let start = head_end(r.client.rx.view_of(), 0) ?? 0
             assert start > 0 && std.bytes.starts_with(r.client.rx.view_of(), "HTTP/1.1 $status")
             assert r.client.rx.view_range(start, r.client.rx.len()) == body.view_of()
-            // A short body still shows as cut.
             assert (r.l.live == 0) == !whole
             r.end()
         }
@@ -955,7 +915,6 @@ test "a client that is quiet stays watched, and one that sends too early does no
             r.go_on()
             assert r.l.slots[0].session.phase is .Head
         }
-        // The second of these two has to wait, and is reported once at most.
         say(mut r.client, "$GET_ONE$GET_ONE")
         r.go_on()
         say(mut r.client, GET_ONE)
@@ -981,13 +940,11 @@ test "a server that refuses an upload sees its end once its answer pauses" {
             for (limit, pause) in [(0u64, 5 * SECOND), (300 * SECOND, 5 * SECOND), (2 * SECOND, SECOND)] {
                 let r = new_rig()?
                 r.hub.config.response_timeout = limit
-                // The relay stands between the proxy and the TLS peer.
                 let far = if secure { std.mem.replace(mut r.peer, Wire.new()) } else { r.without_tls() }
                 r.go_back(.Head)
                 say(mut r.client, "POST http://peer.example/ HTTP/1.1\r\nHost: peer.example\r\nContent-Length: 1000000\r\n\r\nstart")
                 r.exchange_with(mut far)
                 assert !far.rx.is_empty()
-                // Each part of the answer starts the pause again.
                 for part in ["HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\nr", "e", "f"] {
                     say(mut far, part)
                     r.exchange_with(mut far)
@@ -1032,7 +989,6 @@ test "an answer that only the end of the connection ends gets no early end of th
     }
 }
 
-/// Lets everything arrive that is on its way between the proxy and `far`.
 fn Rig.exchange_with(mut r: Rig, mut far: Wire)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for _ in 0..10 {
@@ -1045,7 +1001,6 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
     }
 }
 
-/// The next connection that waits at this listener.
 fn guest_at(door: Wire) -> Option<Wire> needs { std.sys.Net } {
     let f = std.os.from_raw(door.fd)
     let guest = try std.sys.Net.accept_nonblocking(f)
@@ -1074,9 +1029,7 @@ test "the first bytes to a server carry the last ACK of the handshake" {
             let _ = try std.sys.Net.set_nonblocking(listener, true)
             let door = wire_on(std.os.into_raw(move listener))
             let to = std.sys.SocketAddr.parse_ip(at, port.ok() ?? 0)?
-            // On the loopback device the handshake is over when the call returns.
-            // The kernel holds the ACK back for 40 ms at least, which a busy
-            // machine can miss, but not every time.
+// On loopback the handshake is over when connect returns; the kernel holds the ACK back for 40 ms at least.
             let held = false
             for _ in 0..20 {
                 let fd = match move connect_quietly(to)? { .InProgress { fd } | .Connected { fd } => std.os.into_raw(move fd) }
@@ -1105,7 +1058,6 @@ test "only a server that hears from us first waits for its ACK" {
         let door = wire_on(std.os.into_raw(move listener))
         let here = "127.0.0.1:${port.ok() ?? 0}"
         for direct in [true, false] {
-            // As above, a busy machine can miss it, but not every time.
             let right = false
             for _ in 0..20 {
                 let r = new_rig()?
@@ -1145,7 +1097,6 @@ test "only a server that hears from us first waits for its ACK" {
     }
 }
 
-/// Two event loops of one hub, and the far ends of the tunnels in the first.
 struct Pair {
     hub: Hub
     one: Lane
@@ -1185,25 +1136,21 @@ fn new_pair(tunnels: u64) -> Pair
     p
 }
 
-/// Puts the first tunnel in the letter box of the second loop.
 fn Pair.hand_over(mut p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
     assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
     let slot = p.one.lift(0)
     p.hub.boxes[1].post(.Tunnels { slots: [slot] })
 }
 
-/// Lets both loops handle what is there.
 fn Pair.go_on(mut p: Pair)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for _ in 0..4 {
-        // A letter to itself keeps a loop without events from sleeping.
         for b in p.hub.boxes { b.waker.wake() }
         assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
         assert (try p.two.turn(p.hub, mut p.ready)).is_ok()
     }
 }
 
-/// Sends `rounds` portions through each tunnel from its client.
 fn Pair.flood(mut p: Pair, rounds: u64, read: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for _ in 0..rounds {
@@ -1234,7 +1181,6 @@ fn Pair.end(move p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, L
     Hub.free(move hub)
 }
 
-/// What [[half_of]] chooses when each tunnel moves so many MiB in two steps.
 fn chosen_of(sizes: Vec<u64>) -> Vec<u64> {
     let flows: Vec<Flow> = []
     for part in [1u64, 3] {
@@ -1255,7 +1201,6 @@ test "a busy loop gives half of a flood to one that sleeps" {
         p.flood(2, true)
         p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
         assert p.one.load.counting && p.one.live == 4
-        // Nobody reads any more, so there are bytes in every buffer and pipe.
         p.flood(5, true)
         p.flood(8, false)
         assert p.one.pipes.open > p.one.pipes.empty.len()
@@ -1268,7 +1213,6 @@ test "a busy loop gives half of a flood to one that sleeps" {
         for i in 0..p.servers.len() {
             say(mut p.servers[i], "back")
         }
-        // The first loop hears nothing of a tunnel that it gave away.
         p.hub.boxes[0].waker.wake()
         assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
         for ev in p.ready { assert ev.token.raw == WAKE || p.one.slots[ev.token.raw & ((1 << SLOT_BITS) - 1)].live }
@@ -1290,7 +1234,6 @@ test "a busy loop gives half of a flood to one that sleeps" {
             let _ = read_wire(mut p.clients[i])
             assert std.bytes.eq(p.clients[i].rx.view_of(), "back")
         }
-        // Each loop has its own pipes back, and an end reaches the other side.
         assert p.one.pipes.open == p.one.pipes.empty.len() && p.two.pipes.open == p.two.pipes.empty.len()
         for i in 0..p.clients.len() {
             p.clients[i].finish = true
@@ -1300,7 +1243,6 @@ test "a busy loop gives half of a flood to one that sleeps" {
         for i in 0..p.servers.len() {
             let _ = read_wire(mut p.servers[i])
             assert p.servers[i].eof && !p.servers[i].broken
-            // The other direction goes on.
             p.servers[i].finish = true
             say(mut p.servers[i], " again")
         }
@@ -1338,7 +1280,6 @@ test "a loop that has to end waits for the tunnels that were promised to it" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
-        // The next one finds it chosen already.
         assert p.hub.sleeper(0, 101 * LOOK) is .None
         p.two.leave_listener(p.hub)
         assert p.two.live == 0 && p.hub.expects_tunnels(1) && p.hub.sleeper(0, 200 * LOOK) is .None
@@ -1349,7 +1290,6 @@ test "a loop that has to end waits for the tunnels that were promised to it" {
         assert p.two.live == 1 && !p.hub.expects_tunnels(1) && p.two.is_needed(p.hub)
         p.two.close(p.hub, 0, false)
         assert !p.two.is_needed(p.hub)
-        // The end of the pair counts the open connections and the letters.
         p.end()
     }
 }
@@ -1366,7 +1306,6 @@ test "a tunnel that changes its loop while one side is only watched for errors s
         p.hand_over()
         p.go_on()
         assert p.two.live == 1 && p.two.slots[0].session.client.watched == ERRORS
-        // It leaves with the answer unread, which is an abort.
         close_wire(std.mem.replace(mut p.clients[0], Wire.new()))
         p.go_on()
         assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
@@ -1382,7 +1321,6 @@ test "a limit that passes while a tunnel changes its loop still ends it" {
         assert p.one.slots[0].session.server.waiting() > 0
         p.hand_over()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 500 * MS.to_i64() })
-        // There is room again, but only after the limit.
         while read_wire(mut p.servers[0]) {}
         p.go_on()
         assert p.two.live == 0 || p.two.slots[0].session.phase is .Cut
@@ -1395,7 +1333,6 @@ test "a tunnel that the poller of its new loop refuses ends" {
         let p = new_pair(1)?
         let fd = p.one.slots[0].session.server.fd
         p.hand_over()
-        // The poller has the socket already, so it does not take it again.
         let done = try std.sys.Poll.register(mut p.two.poller, fd, std.sys.Token { raw: WAKE }, std.sys.Interest.of(.Readable))
         assert done.is_ok()
         p.go_on()
@@ -1436,7 +1373,6 @@ test "bytes in a pipe go out at the idle limit if there is room that the loop ha
         std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
         r.l.fire_timers(r.hub, std.sys.Clock.now())
         while read_wire(mut far) {}
-        // All of it, or as much as the socket takes at once.
         let got = far.rx.len() - before
         assert got == held || got > 65_536
         close_wire(far)
@@ -1462,7 +1398,6 @@ test "the end of TLS 1.2 found at the idle limit lets no more of the upload out"
         r.outer.rx.clear()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
         r.l.fire_timers(r.hub, std.sys.Clock.now())
-        // The rest of a record that was out in part, and the reply.
         while read_wire(mut r.outer) {}
         assert r.outer.rx.len() < 2 * RECORD
         r.end()
@@ -1489,7 +1424,6 @@ test "OpenSSL keeps no data back that no event would announce" {
     }
 }
 
-/// The limit that the kernel has for this socket.
 fn unsent_limit(fd: i32) -> u64 needs { Sockets } {
     let found = std.bytes.Bytes.zeroed(4)
     let len = AddrLen { value: 4 }
@@ -1497,7 +1431,6 @@ fn unsent_limit(fd: i32) -> u64 needs { Sockets } {
     std.bytes.load_u32_le(found.view_of(), 0).to_u64()
 }
 
-/// One turn of the loop if something comes within a millisecond.
 fn Rig.soon(mut r: Rig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 { r.turn() }
@@ -1533,7 +1466,6 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
         let far = r.meet_server(1)
         far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 20000000\r\n\r\n")
         far.tx.push_bytes(pattern(20_000_000))
-        // The client reads nothing yet, and its room bounds what is held for it.
         for _ in 0..RIG_TURNS {
             let _ = flush(mut far)
             r.soon()
@@ -1541,7 +1473,6 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
         let room = r.l.slots[1].session.most_down()
         assert room < MOST_HELD && unsent_limit(r.l.slots[1].session.client.fd) == room
         assert r.l.slots[1].session.client.waiting() <= room && far.waiting() > 0
-        // From now on only the socket's own word that it has room moves the answer.
         for _ in 0..20_000 {
             if client.rx.len() > 20_000_000 { break }
             let _ = flush(mut far)
@@ -1559,7 +1490,6 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
 
 test "a client gets the part of a refusal that finds room before the limit" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        // More of the refusal is on its way, the proxy has all of it, or it already closes.
         for (size, closing) in [(3_000_000u64, false), (400_000, false), (400_000, true)] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
@@ -1581,13 +1511,11 @@ test "a client gets the part of a refusal that finds room before the limit" {
             }
             let limit = r.l.due_of(r.hub, 0)
             assert limit == 5 * SECOND
-            // The client makes room, and the loop hears only its clock.
             assert read_wire(mut r.client)
             std.sys.Clock.Test.advance(std.time.Duration { ns: limit.to_i64() })
             r.l.fire_timers(r.hub, limit)
             assert r.is_live() && r.l.slots[0].session.client.passed > before
             assert r.l.due_of(r.hub, 0) == 2 * limit
-            // Nothing gets out before the limit after that.
             std.sys.Clock.Test.advance(std.time.Duration { ns: limit.to_i64() })
             r.l.fire_timers(r.hub, 2 * limit)
             assert !r.is_live()

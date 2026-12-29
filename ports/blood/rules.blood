@@ -1,6 +1,5 @@
 namespace proxy
 
-/// The four forms of a request target (RFC 9112 section 3.2).
 @derive(Copy, Eq, Show)
 pub enum Form {
     Origin
@@ -9,19 +8,14 @@ pub enum Form {
     Asterisk
 }
 
-/// Where a request wants to go.
 pub struct Target {
     pub form: Form
-    /// The scheme of an absolute target, otherwise empty.
     scheme: str
-    /// The host with any port. Empty when neither the target nor Host names one.
     pub host: str
-    /// The path and query, exactly as they were sent.
     path: std.bytes.Span
 }
 
-/// Whether this is a host with an optional port, as RFC 9110 section 7.2 wants
-/// it in Host. The empty text is one.
+/// Whether this is a host with an optional port, as RFC 9110 section 7.2 wants it in Host.
 fn valid_host(s: [u8]) -> bool {
     for c in s {
         if c <= 32 || c >= 127 { return false }
@@ -41,7 +35,6 @@ fn valid_host(s: [u8]) -> bool {
             if c is '[' | ']' { return false }
         }
     }
-    // What follows is the colon and the port, which may be empty.
     for i in stop + 1..std.num.max(s.len, stop + 1) {
         if s[i] < '0' || s[i] > '9' { return false }
     }
@@ -60,7 +53,6 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
         if raw.len == 0 || !valid_host(raw) { fail .Malformed }
         return Target { form: .Authority, scheme: "", host: h.text(h.second), path: span(end, end) }
     }
-    // An asterisk stands for the whole server, which only OPTIONS can ask about.
     if raw[0] == '/' || (raw.eq("*") && h.method_is("OPTIONS")) {
         let host = match named {
             .Some(f) => h.text(f.value),
@@ -68,15 +60,12 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
         }
         return Target { form: if raw[0] == '/' { .Origin } else { .Asterisk }, scheme: "", host, path: h.second }
     }
-    // Absolute form. Its authority replaces Host, and any user information
-    // stays behind, because a next hop has no use for it.
     let colon = std.bytes.find(raw, 0, raw.len, "://")
     if colon >= raw.len || colon == 0 || !is_token(raw[0..colon]) { fail .Malformed }
     let from = colon + 3
     let stop = std.bytes.find_byte3(raw, from, raw.len, '/', '?', '#')
     if stop < raw.len && raw[stop] == '#' { fail .Malformed }
     if std.bytes.rfind_byte(raw[from..stop], '@') is .Some(i) { from += i + 1 }
-    // A port alone names no host.
     if from == stop || raw[from] == ':' { fail .Malformed }
     let seen = named is .Some(f) && h.bytes(f.value) == raw[from..stop]
     if !seen && !valid_host(raw[from..stop]) { fail .Malformed }
@@ -88,14 +77,10 @@ pub fn Target.of(h: Head) -> Target fails { HeadError } {
     }
 }
 
-/// What a Max-Forwards field asks for on TRACE and OPTIONS.
 @derive(Copy, Eq, Show)
 pub enum Hops {
-    /// Absent, not a number, or a method it does not apply to.
     Unlimited
-    /// Answer here and go no further.
     Last
-    /// Forward with this new value.
     Left { n: u64 }
 }
 
@@ -103,14 +88,12 @@ pub fn Head.hops(h: Head) -> Hops {
     if !h.method_is("TRACE") && !h.method_is("OPTIONS") { return .Unlimited }
     let .Some(f) = h.first_known(MAX_FORWARDS) else { return .Unlimited }
     let text = h.text(f.value)
-    // A number below zero has no hops left either.
     let digits = if text.starts_with("-") { text[1..text.len()].clone() } else { text.clone() }
     let n = decimal(digits) catch { std.Malformed { .. } => return .Unlimited }
     if text.starts_with("-") { return .Last }
     if n == 0 { .Last } else { .Left(n - 1) }
 }
 
-/// Whether any Via line already names this proxy.
 pub fn Head.passed_through(h: Head, pseudonym: str) -> bool {
     if !h.has(VIA) { return false }
     for f in h.fields {
@@ -122,12 +105,10 @@ pub fn Head.passed_through(h: Head, pseudonym: str) -> bool {
     false
 }
 
-/// Whether the sender asked for the connection to close after this message.
 pub fn Head.wants_close(h: Head) -> bool { h.minor == 0 || (h.has(CONNECTION) && h.members("connection").contains("close")) }
 
 pub fn Head.expects_continue(h: Head) -> bool { h.has(EXPECT) && h.members("expect").contains("100-continue") }
 
-/// The field names that end at this hop because Connection lists them, sorted.
 fn listed_names(h: Head) -> Vec<str> {
     if !h.has(CONNECTION) { return [] }
     let names = h.members("connection")
@@ -147,13 +128,10 @@ fn is_listed(h: Head, f: Field, names: Vec<str>) -> bool {
     lo < names.len() && names[lo] == name
 }
 
-/// The fields that never go on as they came, in either direction: those of one
-/// hop, and those that the proxy writes itself.
 const HOP_AND_FRAMING: u32 = CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TE | TRAILER | UPGRADE | TRANSFER_ENCODING | CONTENT_LENGTH
 const OWN: u32 = HOP_AND_FRAMING | VIA
 
 fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
-    // Most lines already look like ours, and go out in one piece.
     let (from, colon) = (f.name.off.to_u64(), (f.name.off + f.name.len).to_u64())
     let (value, end) = (f.value.off.to_u64(), (f.value.off + f.value.len).to_u64())
     let raw = h.raw.view_of()
@@ -167,7 +145,6 @@ fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
     out.push_str("\r\n")
 }
 
-/// One line for `name`: every value received, in order, and then `own`.
 fn push_joined(h: Head, name: str, own: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
     out.push_str(name)
     out.push_str(": ")
@@ -197,29 +174,20 @@ fn push_own_via(h: Head, pseudonym: str, mut out: std.bytes.Bytes) {
     out.push_str("\r\n")
 }
 
-/// What the forwarding options add to a request for the upstream proxy.
 pub struct Forwarding {
-    /// The random `for` identifier of a Forwarded entry, or empty for none.
     pub forwarded_id: str = ""
-    /// The client address for X-Forwarded-For, or empty for none.
     pub client_ip: str = ""
 }
 
-/// How a request goes out on its next hop.
 pub struct Onward {
     pub pseudonym: str
-    /// Straight to the target, and not through the upstream proxy.
     pub direct: bool
-    /// The base64 SPNEGO token of a new upstream connection, otherwise empty.
     pub token: str = ""
     pub framing: Framing
     pub close: bool
     pub forwarding: Forwarding = Forwarding {}
 }
 
-/// Appends the head of the request to forward. Everything that belongs to the
-/// client's own hop is left out, and the message framing is written afresh.
-/// Returns whether this head carried a token for the upstream proxy.
 pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) -> bool {
     let listed = listed_names(h)
     out.push_bytes(h.bytes(h.first))
@@ -290,7 +258,6 @@ fn push_length(n: u64, mut out: std.bytes.Bytes) {
     out.push_str("\r\n")
 }
 
-/// How a response goes back to the client.
 pub struct Homeward {
     pub refusal: bool = false
     pub pseudonym: str
@@ -299,7 +266,6 @@ pub struct Homeward {
     pub to_head: bool = false
     pub rechunk: bool = true
     pub close: bool
-    /// The time of its arrival as in a Date field, which it may lack, or empty.
     pub received: str = ""
 }
 
@@ -329,7 +295,6 @@ fn push_http_date(at: std.time.Timestamp, mut out: std.bytes.Bytes) {
     out.push_str(" GMT")
 }
 
-/// Appends the head of a final response that carries `how.framing`.
 pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     push_status(h, mut out)
     let listed = listed_names(h)
@@ -351,8 +316,6 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     out.push_str("\r\n")
 }
 
-/// Announces the trailers that will be passed on: not those that Connection
-/// names, which are for this proxy only.
 fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     let names = h.members("trailer")
     let kept = names.filter { n => !listed.contains(n) }
@@ -365,10 +328,8 @@ fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Whether a response goes on without a Date from the server.
 fn lacks_date(h: Head, listed: Vec<str>) -> bool { !h.has(DATE) || listed.contains("date") }
 
-/// The last time that was written out, because most answers of a second share it.
 struct DateText { second: i64 = 0, text: str = "" }
 
 fn DateText.at(mut d: DateText, now: std.time.Timestamp) -> str {
@@ -382,7 +343,6 @@ fn DateText.at(mut d: DateText, now: std.time.Timestamp) -> str {
     d.text.clone()
 }
 
-/// Appends a Date for a response that lacks one.
 fn push_date(h: Head, listed: Vec<str>, at: std.time.Timestamp, mut out: std.bytes.Bytes) {
     if !lacks_date(h, listed) { return }
     out.push_str("Date: ")
@@ -390,7 +350,6 @@ fn push_date(h: Head, listed: Vec<str>, at: std.time.Timestamp, mut out: std.byt
     out.push_str("\r\n")
 }
 
-/// Appends an interim response, which never has a body. It arrived at `received`.
 pub fn write_interim(h: Head, pseudonym: str, received: std.time.Timestamp, mut out: std.bytes.Bytes) {
     push_status(h, mut out)
     let listed = listed_names(h)
@@ -400,14 +359,11 @@ pub fn write_interim(h: Head, pseudonym: str, received: std.time.Timestamp, mut 
     out.push_str("\r\n")
 }
 
-/// Forward the agreement without framing. The next byte belongs to the tunnel.
 pub fn write_tunnel_open(h: Head, pseudonym: str, received: std.time.Timestamp, mut out: std.bytes.Bytes) {
     if h.status == 200 { out.push_str("HTTP/1.1 200 OK\r\n") } else { push_status(h, mut out) }
     let listed = listed_names(h)
     for f in h.fields {
         if !keep_response_field(h, f, listed) { continue }
-        // Keep even repeated Via lines in place. Preserve the bytes after the
-        // colon, but remove whitespace before it and always end with CRLF.
         let start = (f.name.off + f.name.len).to_u64()
         let colon = std.bytes.find_byte(h.raw.view_of(), start, f.value.off.to_u64(), ':')
         let (end, _) = line_at(h.raw.view_of(), colon)
@@ -421,7 +377,6 @@ pub fn write_tunnel_open(h: Head, pseudonym: str, received: std.time.Timestamp, 
     out.push_str("\r\n")
 }
 
-/// The same answer for a tunnel that the proxy opened itself.
 pub fn write_direct_open(request_minor: u8, pseudonym: str, mut out: std.bytes.Bytes) {
     out.push_str("HTTP/1.1 200 OK\r\nVia: 1.$request_minor $pseudonym\r\n\r\n")
 }
@@ -445,8 +400,6 @@ fn push_response_fields(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     }
 }
 
-/// Appends the trailer section of a chunked response: the fields that Trailer
-/// announced, and none that could change how the message is read.
 pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails { HeadError } {
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(trailers)
