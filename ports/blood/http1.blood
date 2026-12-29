@@ -243,9 +243,11 @@ fn trimmed(buf: [u8], from: u64, to: u64) -> std.bytes.Span {
     span(a, b)
 }
 
-/// Parses a request head that ends with its blank line. Every line has to end
-/// with CR LF: a next hop that does not take a bare LF would see other lines.
-pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
+/// The parts of a request line, and where the line after it starts.
+@derive(Copy)
+struct RequestLine { first: std.bytes.Span, second: std.bytes.Span, third: std.bytes.Span, minor: u8, next: u64 }
+
+fn request_line(bytes: [u8]) -> RequestLine fails { HeadError } {
     let (end, next) = line_at(bytes, 0)
     if end + 2 != next { fail .Malformed }
     let s1 = std.bytes.find_byte(bytes, 0, end, ' ')
@@ -257,11 +259,34 @@ pub fn Head.request(bytes: [u8]) -> Head fails { HeadError } {
         if c <= 32 || c == 127 { fail .Malformed }
     }
     let .Some(minor) = minor_version(bytes[s2 + 1..end]) else { fail .Malformed }
+    RequestLine { first: span(0, s1), second: span(s1 + 1, s2), third: span(s2 + 1, end), minor, next }
+}
+
+/// Parses a request head that ends with its blank line. Every line has to end
+/// with CR LF: a next hop that does not take a bare LF would see other lines.
+/// `last` is the head of the request before it. Most clients repeat their field
+/// lines, and the same bytes give the same fields.
+pub fn Head.request_after(bytes: [u8], move last: Option<Head>) -> Head fails { HeadError } {
+    let RequestLine { first, second, third, minor, next } = request_line(bytes)?
+    if move last is .Some(h) {
+        let old = (h.third.off + h.third.len).to_u64() + 2
+        if h.raw.view_range(old, h.raw.len()) == bytes[next..bytes.len] {
+            h.raw.clear()
+            h.raw.push_bytes(bytes)
+            if next != old {
+                for i in 0..h.fields.len() {
+                    h.fields[i].name.off = (h.fields[i].name.off.to_u64() + next - old).to_u32()
+                    h.fields[i].value.off = (h.fields[i].value.off.to_u64() + next - old).to_u32()
+                }
+            }
+            return Head { raw: h.raw, fields: h.fields, seen: h.seen, first, second, third, minor, status: 0 }
+        }
+    }
     let raw = std.bytes.Bytes.new()
     raw.push_bytes(bytes)
     let fields: Vec<Field> = Vec.with_capacity(16)
     parse_fields(mut raw, next, .Request, mut fields)?
-    Head { raw, seen: all_known(fields), fields, first: span(0, s1), second: span(s1 + 1, s2), third: span(s2 + 1, end), minor, status: 0 }
+    Head { raw, seen: all_known(fields), fields, first, second, third, minor, status: 0 }
 }
 
 /// Parses a response head that ends with its blank line.

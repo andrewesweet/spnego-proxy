@@ -563,7 +563,8 @@ test "write_response writes each framing without stale headers" {
 
 test "a final response without a Date gets the time it arrived" {
     let how = rt_homeward()
-    how.received = .Some(std.time.Timestamp { ns: 784_887_151 * SECOND.to_i64() })
+    let dates = DateText {}
+    how.received = dates.at(std.time.Timestamp { ns: 784_887_151 * SECOND.to_i64() })
     let own = "Date: Tue, 15 Nov 1994 08:12:31 GMT\r\n"
     let cases: Vec<(str, str)> = [
         ("", own.clone()), ("date: Mon, 01 Jan 2001 00:00:00 GMT\r\n", "date: Mon, 01 Jan 2001 00:00:00 GMT\r\n")
@@ -772,4 +773,12 @@ test "a date is written as the general formatter writes it" {
     }
     let late = std.time.Timestamp { ns: 4_107_542_399 * SECOND.to_i64() }
     assert http_date(late) == "Sun, 28 Feb 2100 23:59:59 GMT"
+}
+
+test "the text of a date changes with the second and not before" {
+    let dates = DateText {}
+    let start = 784_887_151 * SECOND.to_i64()
+    for (past, expected) in [(0i64, "31"), (999_999_999i64, "31"), (1_000_000_000i64, "32"), (0i64, "31")] {
+        assert dates.at(std.time.Timestamp { ns: start + past }) == "Tue, 15 Nov 1994 08:12:$expected GMT"
+    }
 }

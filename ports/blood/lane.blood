@@ -1096,7 +1096,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             // while the receiver is slow, so its bytes may not block the way.
             let up_held = unpipe(mut l.slots[i].session.server)
             let down_held = unpipe(mut l.slots[i].session.client)
-            if !asked && !up && !down && !up_held && !down_held { break }
+            if !asked && !up_held && !down_held && (!(up || down) || l.slots[i].session.is_settled()) { break }
         }
     }
     l.spares.take_back(mut l.slots[i].session.client.rx)
