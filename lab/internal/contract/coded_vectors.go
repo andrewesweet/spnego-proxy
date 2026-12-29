@@ -828,9 +828,10 @@ func runStructuredFieldVectors(ctx context.Context, cc *CaseContext) error {
 			if perr == nil {
 				failures = append(failures, fmt.Sprintf("%s: must_fail but parsed %#v", row.Name, got))
 			}
-		} else if row.CanFail && perr != nil {
 		} else if perr != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", row.Name, perr))
+			if !row.CanFail {
+				failures = append(failures, fmt.Sprintf("%s: %v", row.Name, perr))
+			}
 		} else if !reflect.DeepEqual(got, row.Expected) {
 			failures = append(failures, fmt.Sprintf("%s: parsed %#v, expected %#v", row.Name, got, row.Expected))
 		}

@@ -403,8 +403,6 @@ func runCLIStartupFields(ctx context.Context, cc *CaseContext) error {
 	if code != 1 || !strings.Contains(errText, "failed to listen") {
 		return fmt.Errorf("bind failure: want exit 1 with failed to listen, got exit %d stderr %q", code, errText)
 	}
-	var _ = json.Number("")
-	var _ = env.Limits{}
 	return nil
 }
 

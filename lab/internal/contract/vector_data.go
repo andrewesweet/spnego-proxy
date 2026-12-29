@@ -102,7 +102,6 @@ func parseGuardianYAML(data []byte, file string) ([]guardianCase, error) {
 	var out []guardianCase
 	cur := -1
 	inHeaders := false
-	inExpected := false
 	for ln, raw := range lines {
 		line := strings.TrimRight(raw, "\r")
 		if strings.TrimSpace(line) == "" {
@@ -121,7 +120,6 @@ func parseGuardianYAML(data []byte, file string) ([]guardianCase, error) {
 			out = append(out, guardianCase{File: file, Name: v})
 			cur = len(out) - 1
 			inHeaders = false
-			inExpected = false
 			continue
 		}
 		if cur < 0 {
@@ -130,7 +128,6 @@ func parseGuardianYAML(data []byte, file string) ([]guardianCase, error) {
 		switch {
 		case indent == 2:
 			inHeaders = false
-			inExpected = false
 			key, val, ok := splitYAMLKV(trimmed)
 			if !ok {
 				continue
@@ -151,8 +148,6 @@ func parseGuardianYAML(data []byte, file string) ([]guardianCase, error) {
 				}
 			case "headers":
 				inHeaders = true
-			case "expected":
-				inExpected = true
 			}
 		case indent == 4 && inHeaders:
 			if strings.HasPrefix(trimmed, "- name:") {
@@ -171,7 +166,6 @@ func parseGuardianYAML(data []byte, file string) ([]guardianCase, error) {
 				}
 				out[cur].Headers[len(out[cur].Headers)-1].Value = v
 			}
-		case indent >= 4 && inExpected:
 		}
 	}
 	return out, nil

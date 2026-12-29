@@ -170,9 +170,7 @@ func (p *sfParser) parseBoolean() (any, error) {
 
 func (p *sfParser) parseNumber() (any, error) {
 	start := p.pos
-	neg := false
 	if p.peek() == '-' {
-		neg = true
 		p.pos++
 	}
 	intStart := p.pos
@@ -208,8 +206,6 @@ func (p *sfParser) parseNumber() (any, error) {
 	v, err := strconv.ParseInt(p.s[start:p.pos], 10, 64)
 	if err != nil {
 		return nil, err
-	}
-	if neg && v == 0 {
 	}
 	return float64(v), nil
 }

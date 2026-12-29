@@ -351,8 +351,6 @@ func masksBase64(s string) bool {
 }
 
 func ExecuteDeclarative(ctx context.Context, c CaseFile, k *env.KDC, bin string, baseEnv map[string]string) error {
-	if c.Catches == "" {
-	}
 	timeout := time.Duration(c.TimeoutMS) * time.Millisecond
 	if timeout <= 0 {
 		timeout = 30 * time.Second

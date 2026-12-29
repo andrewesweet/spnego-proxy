@@ -45,3 +45,12 @@ func TestStream(t *testing.T) {
 		t.Fatal("two bodies have one proof")
 	}
 }
+
+func TestLongerPoolStartsTheSame(t *testing.T) {
+	short, long := make([]byte, 1000), make([]byte, 4001)
+	Fill(short, 7)
+	Fill(long, 7)
+	if !bytes.HasPrefix(long, short) {
+		t.Fatal("a stream would change when the pool grows")
+	}
+}
