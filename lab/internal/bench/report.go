@@ -71,7 +71,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		fmt.Fprintf(&b, "%s\n", strings.Join(parts, ", "))
 	}
 	var tv []string
-	for _, k := range []string{"go", "rustc", "blood", "oha", "kernel", "git"} {
+	for _, k := range []string{"go", "rustc", "blood", "goose", "oha", "kernel", "git"} {
 		if v, ok := versions[k]; ok {
 			tv = append(tv, fmt.Sprintf("%s=%s", k, v))
 		}

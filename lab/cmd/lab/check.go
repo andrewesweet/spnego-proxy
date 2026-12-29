@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,12 +17,6 @@ import (
 
 func init() {
 	register("check", runCheck)
-}
-
-type toolchain struct {
-	Name string `json:"name"`
-	Run  string `json:"run"`
-	Want string `json:"want"`
 }
 
 func runCheck(args []string) int {
@@ -96,28 +89,21 @@ func checkSteps(steps []env.Step) error {
 }
 
 func checkToolchain(file, name, dir string) error {
-	data, err := os.ReadFile(file)
+	pin, ok, err := env.PinnedToolchain(file, name)
 	if err != nil {
 		return err
 	}
-	var pins []toolchain
-	if err := json.Unmarshal(data, &pins); err != nil {
-		return fmt.Errorf("%s: %w", file, err)
+	if !ok {
+		return fmt.Errorf("no pinned toolchain for %s", name)
 	}
-	for _, p := range pins {
-		if p.Name != name {
-			continue
-		}
-		out, err := runStep(dir, p.Run, time.Minute)
-		if err != nil {
-			return err
-		}
-		if !strings.Contains(out, p.Want) {
-			return fmt.Errorf("want %q, have %q", p.Want, strings.TrimSpace(out))
-		}
-		return nil
+	out, err := runStep(dir, pin.Run, time.Minute)
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("no pinned toolchain for %s", name)
+	if !strings.Contains(out, pin.Want) {
+		return fmt.Errorf("want %q, have %q", pin.Want, strings.TrimSpace(out))
+	}
+	return nil
 }
 
 func runStep(dir, script string, limit time.Duration) (string, error) {

@@ -24,41 +24,58 @@ func (c Contestant) CheckClang(ctx context.Context) error {
 	if c.Clang == 0 {
 		return nil
 	}
-	cc, from := os.Getenv("BLOOD_CC"), "BLOOD_CC"
+	cc, from := c.CC, "--cc"
 	if cc == "" {
-		cc, from = newestClang(filepath.SplitList(os.Getenv("PATH"))), "the newest on PATH"
+		cc, from = bloodClang()
+	}
+	for profile, build := range c.Build {
+		if c.CC != "" && !strings.Contains(build+" ", "--cc "+c.CC+" ") {
+			return fmt.Errorf("contestant %s: the %s build does not use --cc %s", c.Name, profile, c.CC)
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, cc, "--version").Output()
 	if err != nil {
-		return fmt.Errorf("contestant %s: want clang %d, but blood would take %s (%s), which does not run: %w", c.Name, c.Clang, cc, from, err)
+		return fmt.Errorf("contestant %s: want clang %d, but %s would take %s (%s), which does not run: %w", c.Name, c.Clang, c.Name, cc, from, err)
 	}
 	if m := clangVersion.FindStringSubmatch(string(out)); m == nil || m[1] != strconv.Itoa(c.Clang) {
 		first, _, _ := strings.Cut(string(out), "\n")
-		return fmt.Errorf("contestant %s: want clang %d, but blood would take %s (%s), which is %q", c.Name, c.Clang, cc, from, first)
+		return fmt.Errorf("contestant %s: want clang %d, but %s would take %s (%s), which is %q", c.Name, c.Clang, c.Name, cc, from, first)
 	}
 	return nil
 }
 
-func pinnedClang(file, name string) (int, error) {
+func bloodClang() (cc, from string) {
+	if cc := os.Getenv("BLOOD_CC"); cc != "" {
+		return cc, "BLOOD_CC"
+	}
+	return newestClang(filepath.SplitList(os.Getenv("PATH"))), "the newest on PATH"
+}
+
+type Toolchain struct {
+	Name  string `json:"name"`
+	Clang int    `json:"clang"`
+	CC    string `json:"cc"`
+	Run   string `json:"run"`
+	Want  string `json:"want"`
+}
+
+func PinnedToolchain(file, name string) (pin Toolchain, ok bool, err error) {
 	data, err := os.ReadFile(file)
 	if err != nil {
-		return 0, err
+		return pin, false, err
 	}
-	var pins []struct {
-		Name  string `json:"name"`
-		Clang int    `json:"clang"`
-	}
+	var pins []Toolchain
 	if err := json.Unmarshal(data, &pins); err != nil {
-		return 0, fmt.Errorf("%s: %w", file, err)
+		return pin, false, fmt.Errorf("%s: %w", file, err)
 	}
 	for _, p := range pins {
 		if p.Name == name {
-			return p.Clang, nil
+			return p, true, nil
 		}
 	}
-	return 0, nil
+	return pin, false, nil
 }
 
 func newestClang(dirs []string) string {

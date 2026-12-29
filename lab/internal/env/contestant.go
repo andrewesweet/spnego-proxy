@@ -22,7 +22,8 @@ type Contestant struct {
 	EditFrom string            `json:"edit_from"`
 	EditTo   string            `json:"edit_to"`
 
-	Clang int `json:"-"`
+	Clang int    `json:"-"`
+	CC    string `json:"-"`
 
 	Check []Step `json:"check"`
 
@@ -61,9 +62,11 @@ func LoadContestant(name string) (Contestant, error) {
 	if len(c.Build) == 0 {
 		return c, fmt.Errorf("contestant %s: no build profiles", name)
 	}
-	if c.Clang, err = pinnedClang(filepath.Join(root, "lab", "toolchains.json"), name); err != nil {
+	pin, _, err := PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), name)
+	if err != nil {
 		return c, err
 	}
+	c.Clang, c.CC = pin.Clang, pin.CC
 	return c, nil
 }
 

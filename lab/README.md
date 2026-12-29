@@ -39,6 +39,11 @@ builds or checks Blood refuses to if that clang has another major version than `
 A clang in `BLOOD_CC` needs a file name that begins with `clang`. With another name and `--pgo` Blood 0.0.25 stops with an
 error, and 0.0.23 ignored the profile without a word. The lab cannot tell which clang made a finished binary (`-bin`, `-bins`) or took a profile. Take the profile again when the clang changes.
 
+A compiler that gets its clang by `--cc` has the path as `cc` in its entry of `lab/toolchains.json`, beside `clang`. The
+lab then asks that file for its version, and refuses a build that names another one. `lab build` gives Goose an empty
+`GOOSE_HOME` for each clean build, because Goose keeps its compiled runtime there. An empty one has no fetched packages
+either, so a port names its packages by path.
+
 ## Counts without the lock
 
 `LAB_NO_LOCK=1 lab bench` is for counts, such as system calls or CPU time per request, while others
