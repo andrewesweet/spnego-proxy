@@ -10,15 +10,14 @@ import (
 	"time"
 )
 
-// tale builds the record of one life from short lines.
 type tale struct {
 	rec *Record
 	now time.Duration
 	x   int64
-	end time.Duration // of the tickets that are granted from now on, 0 is a day later
+	end time.Duration
 
-	tgt, service string // the names of the newest tickets
-	before       string // the service ticket before
+	tgt, service string
+	before       string
 }
 
 func life1(first string, n int) *tale {
@@ -53,21 +52,17 @@ func (a *tale) retry(i int64, seconds int) *tale {
 	return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvHead, Num: 503, Text: fmt.Sprintf("HTTP/1.1 503 Error\r\nProxy-Status: p; error=proxy_internal_error\r\nRetry-After: %d\r\n\r\n", seconds)})
 }
 
-// refused407 is the refusal of a request that has met a 407.
 func (a *tale) refused407(i int64) *tale {
 	return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvHead, Num: 502,
 		Text: "HTTP/1.1 502 Bad Gateway\r\nProxy-Status: p; error=proxy_internal_error; received-status=407\r\n\r\n"})
 }
 
-// sent is a transmission to the upstream proxy, and denied its 407.
 func (a *tale) sent(i int64) *tale {
 	return a.add(Event{Conn: "u", Kind: EvToken, Num: i, Text: fmt.Sprint("token ", len(a.rec.Events)), Ticket: a.service})
 }
 
 func (a *tale) denied(i int64) *tale { return a.sent(i).add(Event{Conn: "u", Kind: EvDeny, Num: i}) }
 
-// old makes the next transmissions carry the service ticket before the newest
-// one, and renewed the newest one again.
 func (a *tale) old() *tale { a.service, a.before = a.before, a.service; return a }
 
 func (a *tale) renewed() *tale { return a.old() }
@@ -76,7 +71,6 @@ func (a *tale) get(i int64) *tale {
 	return a.add(Event{Conn: fmt.Sprintf("c%d", i), Kind: EvArrive, Num: i, Text: "plain"})
 }
 
-// ends lets the tickets that are granted from now on end after d.
 func (a *tale) ends(d time.Duration) *tale { a.end = a.now + d; return a }
 
 func (a *tale) tries(m int) *tale { a.rec.Tries = m; return a }
@@ -98,7 +92,6 @@ func (a *tale) asks(text string) *tale {
 	return a.add(e)
 }
 
-// ask is a message to the KDC and its answer, which the proxy reads.
 func (a *tale) ask(text, answer string) *tale {
 	a.asks(text)
 	return a.answer(a.x, answer)
@@ -117,7 +110,6 @@ func (a *tale) answer(x int64, text string) *tale {
 	return a.add(e).add(Event{Conn: "k", Kind: EvRead, Num: x})
 }
 
-// login is an AS exchange with a proof from this password. Each one differs.
 func (a *tale) login(value, answer string) *tale {
 	a.ask("as", "25")
 	return a.ask(fmt.Sprintf("proof %s %d", value, a.x), answer)
@@ -127,7 +119,6 @@ func (a *tale) success(i int64) *tale {
 	return a.login("right", "accept").ask("tgs", "service").served(i)
 }
 
-// lone is n lives of one request each, whose proof meets no answer.
 func (a *tale) lone(n int64) *tale {
 	for i := int64(1); i <= n; i++ {
 		a.arrive(i).ask("as", "25").asks(fmt.Sprint("proof right ", i)).wait(20 * ms)
@@ -142,13 +133,10 @@ func (a *tale) lone(n int64) *tale {
 	return a
 }
 
-// inDoubt is a life whose KDC has refused the new TGT with error 44. The second
-// request has arrived.
 func inDoubt() *tale {
 	return life1("right", 3).arrive(1).login("right", "accept").ask("tgs", "44").refused(1).wait(1200 * ms).arrive(2)
 }
 
-// lives are what TLC must explain (want is empty) or must not.
 var lives = []struct {
 	name, want string
 	t          *tale
@@ -267,7 +255,7 @@ func TestModelJudgesLives(t *testing.T) {
 		var got []string
 		for _, f := range js[i].Findings {
 			if f.Verdict != Rejected {
-				continue // the record ends early
+				continue
 			}
 			got = append(got, f.Rule)
 		}
@@ -279,8 +267,6 @@ func TestModelJudgesLives(t *testing.T) {
 	}
 }
 
-// A known difference explains one thing and is named for it. Without it the same
-// life is rejected.
 func TestKnownLives(t *testing.T) {
 	tlc := model(t)
 	all := slices.Concat(Differences, BreakerDifferences)
@@ -313,11 +299,9 @@ func TestKnownLives(t *testing.T) {
 	}
 }
 
-// Beside what a switch excuses there is a fault that it must not excuse. All
-// switches are on, those included that are off by default.
 func TestSwitchesOfTheBreaker(t *testing.T) {
 	tlc := model(t)
-	old := func(d time.Duration) *tale { // a TGT that is due from 10 s on and ends at 12 s
+	old := func(d time.Duration) *tale {
 		return life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(d)
 	}
 	list := []struct {
@@ -351,7 +335,6 @@ func TestSwitchesOfTheBreaker(t *testing.T) {
 	}
 }
 
-// The report names the fewest differences that explain a life.
 func TestFewestKnownLives(t *testing.T) {
 	both := life1("right", 3).arrive(1).ends(12 * time.Second).success(1).wait(11200 * ms).arrive(2).denied(2).refused407(2).wait(3 * time.Second).add(Event{Conn: "-", Kind: EvDone}).rec
 	js, err := JudgeBreaker(t.Context(), model(t), []*Record{both}, slices.Concat(Differences, BreakerDifferences), wide)
@@ -363,7 +346,6 @@ func TestFewestKnownLives(t *testing.T) {
 	}
 }
 
-// Who waits for longer than L may be in a further attempt. Who is forgotten is not.
 func TestWaitForLongerThanL(t *testing.T) {
 	burst := func() *tale {
 		return life1("right", 3).arrive(1).arrive(2).asks("as").wait(20 * time.Second).refused(1)
@@ -387,8 +369,6 @@ func TestWaitForLongerThanL(t *testing.T) {
 	}
 }
 
-// BREAKER-3 lets a proxy give up after a time that it chooses. Then it does not
-// give up sooner than it does in another life of the same run.
 func TestAnAttemptDiesWithItsClient(t *testing.T) {
 	waits := func(d time.Duration, answer string) *tale {
 		return life1("right", 3).arrive(1).login("right", "accept").asks("tgs").wait(d).answer(3, answer)
@@ -428,7 +408,6 @@ func TestAnAttemptDiesWithItsClient(t *testing.T) {
 	}
 }
 
-// The 504 of S is a refusal like the others for what it may not say.
 func TestTheAnswerOfS(t *testing.T) {
 	answer := func(status string) []string {
 		rec := life1("right", 3).arrive(1).ask("as", "25").wait(LimitS).add(Event{Conn: "c1", Kind: EvHead, Num: 504,
@@ -457,8 +436,6 @@ func TestTheAnswerOfS(t *testing.T) {
 	}
 }
 
-// A refusal that counts as a failure is a known difference. It must not hide a
-// proxy that opens without one.
 func TestCountedRefusals(t *testing.T) {
 	tlc := model(t)
 	rec := life1("wrong", 2).arrive(1).login("wrong", "24").refused(1).wait(100*ms).arrive(2).refused(2).
@@ -541,8 +518,6 @@ func TestRelayWhenUDPBusy(t *testing.T) {
 }
 
 func TestNamedCopy(t *testing.T) {
-	// A copy can get the same answer. The model may skip that packet,
-	// but it must retain the cause when the proxy reads the other one.
 	a := life1("right", 3).tries(2).arrive(1).ask("as", "25").
 		asks("proof right p").asks("proof right p").
 		add(Event{Conn: "k", Kind: EvSaid, Num: 2, Text: "named"}).answer(3, "named").

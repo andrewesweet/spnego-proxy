@@ -7,18 +7,13 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// cpuUsed is the CPU time in seconds that each process has used so far.
 type cpuUsed struct{ gen, proxy, up float64 }
 
-// stepCPU is what the processes used in one step, in cores. ok is false if a counter
-// could not be read.
 type stepCPU struct {
 	cpuUsed
 	ok bool
 }
 
-// watchSteps reads the counters at each of the bounds, and returns the cores that were
-// used between them. stop ends it early, and then the rest of the steps is not ok.
 func watchSteps(bounds []time.Time, read func() (cpuUsed, error)) (stop func() []stepCPU) {
 	quit, done := make(chan struct{}), make(chan struct{})
 	steps := make([]stepCPU, len(bounds)-1)
@@ -49,8 +44,6 @@ func watchSteps(bounds []time.Time, read func() (cpuUsed, error)) (stop func() [
 	}
 }
 
-// stepBounds are the start and the ends of the steps. The last one is a little early,
-// because the generator ends soon after it.
 func stepBounds(start time.Time, steps []time.Duration) []time.Time {
 	bounds := []time.Time{start}
 	for _, d := range steps {
@@ -71,9 +64,6 @@ func (r *runner) cpuReader(proxy *env.Proxy) func() (cpuUsed, error) {
 	}
 }
 
-// judge fills in the CPU of a step. A step in which the generator had too
-// little left shows the generator and not the proxy. An average over the whole run hides
-// that, because more than half of the run is at half load.
 func (s *StepRow) judge(cpu stepCPU, genCPUs, upCPUs, budget int) {
 	if !cpu.ok {
 		s.NotMeasured = "the CPU counters could not be read"

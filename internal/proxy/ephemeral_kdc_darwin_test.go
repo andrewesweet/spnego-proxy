@@ -46,32 +46,19 @@ const (
 	ephemeralKDCMasterKey = "masterkey"
 )
 
-// EphemeralKDC manages the lifecycle of a local MIT Kerberos KDC for testing.
-// It requires MIT krb5 utilities (kdb5_util, kadmin.local, krb5kdc, kinit)
-// to be installed, typically via `brew install krb5` on macOS.
 type EphemeralKDC struct {
-	Realm      string // Kerberos realm (e.g. "TEST.SPNEGO")
-	KDCPort    int    // ephemeral port the KDC listens on
-	KRB5Conf   string // path to generated krb5.conf
-	CCachePath string // path to FILE: credential cache
+	Realm      string
+	KDCPort    int
+	KRB5Conf   string
+	CCachePath string
 
 	kdcCmd *exec.Cmd
 	closed bool
 }
 
-// NewEphemeralKDC creates and starts an ephemeral MIT KDC for testing.
-// It locates MIT krb5 binaries from Homebrew, creates the KDC database,
-// adds test principals (testuser and HTTP/localhost), starts krb5kdc on an
-// ephemeral port, and populates a FILE: credential cache via kinit.
-//
-// The KDC is stopped automatically via t.Cleanup. Call Close() for explicit
-// early teardown if needed.
-//
-// Skips the test if MIT krb5 is not installed.
 func NewEphemeralKDC(t *testing.T) *EphemeralKDC {
 	t.Helper()
 
-	// Locate MIT krb5 binaries.
 	krb5Prefix := findKrb5Prefix(t)
 	binDir := filepath.Join(krb5Prefix, "bin")
 	sbinDir := filepath.Join(krb5Prefix, "sbin")
@@ -94,8 +81,6 @@ func NewEphemeralKDC(t *testing.T) *EphemeralKDC {
 		KDCPort: port,
 	}
 
-	// Write configuration files.
-	//
 	// The [realms] kdc entry must stay in bare host:port form: MIT krb5
 	// (Homebrew, and every CI Linux image) parses a `tcp/` transport
 	// prefix as part of the hostname and fails DNS resolution, making
@@ -141,22 +126,19 @@ func NewEphemeralKDC(t *testing.T) *EphemeralKDC {
 
 	mustWriteFile(t, aclPath, "*/admin@"+ephemeralKDCRealm+" *\n")
 
-	// Environment for MIT krb5 utilities.
 	kdcEnv := append(os.Environ(),
 		"KRB5_CONFIG="+kdc.KRB5Conf,
 		"KRB5_KDC_PROFILE="+kdcConfPath,
 	)
 
-	// Initialize the KDC database.
 	mustRunCmd(t, kdb5Util, kdcEnv, "create", "-s", "-r", ephemeralKDCRealm, "-P", ephemeralKDCMasterKey)
 
-	// Create test principals.
 	mustRunCmd(t, kadminLocal, kdcEnv, "-r", ephemeralKDCRealm, "-q",
 		fmt.Sprintf("addprinc -pw %s %s@%s", ephemeralKDCPassword, ephemeralKDCUser, ephemeralKDCRealm))
 	mustRunCmd(t, kadminLocal, kdcEnv, "-r", ephemeralKDCRealm, "-q",
 		fmt.Sprintf("addprinc -randkey %s@%s", ephemeralKDCService, ephemeralKDCRealm))
 
-	// Start krb5kdc in foreground mode (-n prevents daemonizing).
+	// -n keeps krb5kdc in the foreground.
 	kdcLogPath := filepath.Join(tmpDir, "krb5kdc.log")
 	kdcLogFile, err := os.Create(kdcLogPath) //nolint:gosec // G304: path built from t.TempDir()
 	if err != nil {
@@ -179,17 +161,14 @@ func NewEphemeralKDC(t *testing.T) *EphemeralKDC {
 		}
 	})
 
-	// Verify krb5kdc is still running after a brief pause.
 	time.Sleep(200 * time.Millisecond)
 	if kdc.kdcCmd.ProcessState != nil {
 		t.Fatalf("krb5kdc exited prematurely")
 	}
 
-	// Wait for the KDC to accept connections.
 	waitForPort(t, port, 5*time.Second)
 	t.Logf("krb5kdc is listening on port %d", port)
 
-	// Populate a FILE: credential cache using MIT kinit.
 	kdc.CCachePath = filepath.Join(tmpDir, "ccache")
 	kinitCmd := exec.Command(kinitBin, ephemeralKDCUser+"@"+ephemeralKDCRealm) //nolint:gosec // G204: binary path from Homebrew krb5
 	kinitCmd.Env = append(os.Environ(),
@@ -202,10 +181,7 @@ func NewEphemeralKDC(t *testing.T) *EphemeralKDC {
 		t.Fatalf("kinit failed: %v\noutput: %s", err, kinitOut)
 	}
 
-	// Verify the credential cache was populated. This also serves as a
-	// synchronization point: Apple Heimdal's GSS-API reads the FILE: cache
-	// produced by MIT kinit, so confirming klist succeeds ensures the cache
-	// is fully written and readable before tests proceed.
+	// Apple Heimdal's GSS-API reads the FILE: cache MIT kinit writes; klist confirms it is complete.
 	klistBin := filepath.Join(binDir, "klist")
 	klistCmd := exec.Command(klistBin) //nolint:gosec // G204: binary path from Homebrew krb5
 	klistCmd.Env = append(os.Environ(),
@@ -221,16 +197,12 @@ func NewEphemeralKDC(t *testing.T) *EphemeralKDC {
 	return kdc
 }
 
-// SetEnv overrides KRB5_CONFIG and KRB5CCNAME so that Apple's Heimdal
-// GSS-API framework uses the ephemeral KDC and credential cache.
 func (k *EphemeralKDC) SetEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("KRB5_CONFIG", k.KRB5Conf)
 	t.Setenv("KRB5CCNAME", "FILE:"+k.CCachePath)
 }
 
-// Close stops the KDC process. It is safe to call multiple times.
-// Also registered via t.Cleanup in NewEphemeralKDC.
 func (k *EphemeralKDC) Close() {
 	if k.closed {
 		return
@@ -242,11 +214,9 @@ func (k *EphemeralKDC) Close() {
 	}
 }
 
-// findKrb5Prefix locates the Homebrew MIT krb5 installation prefix.
 func findKrb5Prefix(t *testing.T) string {
 	t.Helper()
 
-	// Try brew --prefix krb5 first (works regardless of architecture).
 	if out, err := exec.Command("brew", "--prefix", "krb5").Output(); err == nil {
 		prefix := strings.TrimSpace(string(out))
 		if _, err := os.Stat(filepath.Join(prefix, "sbin", "krb5kdc")); err == nil {
@@ -254,7 +224,6 @@ func findKrb5Prefix(t *testing.T) string {
 		}
 	}
 
-	// Fallback to well-known Homebrew paths.
 	for _, prefix := range []string{
 		"/opt/homebrew/opt/krb5", // Apple Silicon
 		"/usr/local/opt/krb5",    // Intel
@@ -268,7 +237,6 @@ func findKrb5Prefix(t *testing.T) string {
 	return ""
 }
 
-// findFreePort returns an available TCP port on localhost.
 func findFreePort(t *testing.T) int {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -280,7 +248,6 @@ func findFreePort(t *testing.T) int {
 	return port
 }
 
-// waitForPort polls until a TCP connection to 127.0.0.1:port succeeds.
 func waitForPort(t *testing.T, port int, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -296,7 +263,6 @@ func waitForPort(t *testing.T, port int, timeout time.Duration) {
 	t.Fatalf("port %d did not become ready within %v", port, timeout)
 }
 
-// mustWriteFile writes content to the given path, failing the test on error.
 func mustWriteFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
@@ -304,7 +270,6 @@ func mustWriteFile(t *testing.T, path, content string) {
 	}
 }
 
-// mustRunCmd runs a command with the given environment, failing the test on error.
 func mustRunCmd(t *testing.T, name string, env []string, args ...string) {
 	t.Helper()
 	cmd := exec.Command(name, args...) //nolint:gosec // G204: test helper launching MIT krb5 utilities

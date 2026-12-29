@@ -10,9 +10,8 @@ import (
 	"time"
 )
 
-// TestDateAddedToResponse checks RFC 9110 §6.6.1: a proxy adds Date to a
-// response without one, interim responses included, and does not change the
-// value a server sent.
+// RFC 9110 §6.6.1: a proxy adds Date to a response without one, interim
+// responses included, and keeps a server's value unchanged.
 func TestDateAddedToResponse(t *testing.T) {
 	const original = "Tue, 15 Nov 1994 08:12:31 GMT"
 	for _, tt := range []struct{ name, status, date string }{

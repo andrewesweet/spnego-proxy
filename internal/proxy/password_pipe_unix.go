@@ -32,14 +32,13 @@ func readPasswordPipe(f *os.File, deadline time.Time, limit int) ([]byte, error)
 		case readErr == syscall.EINTR:
 			continue
 		case readErr == syscall.EAGAIN || readErr == syscall.EWOULDBLOCK:
-			// A writer is connected but has no more data yet.
 		case readErr != nil:
 			return buf, os.NewSyscallError("read", readErr)
 		case n > 0:
 			buf = buf[:len(buf)+n]
 			continue
 		case len(buf) > 0:
-			return buf, nil // EOF after data completes the password.
+			return buf, nil
 		}
 		// EOF before the first byte means the writer may be reopening.
 		time.Sleep(min(2*time.Millisecond, time.Until(deadline)))

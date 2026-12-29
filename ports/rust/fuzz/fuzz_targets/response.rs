@@ -1,4 +1,3 @@
-//! What is relayed of a response must hold no line breaks inside a field.
 #![no_main]
 
 use bytes::Bytes;
@@ -11,7 +10,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let raw = Bytes::copy_from_slice(&data[..end]);
-    // The quick way is only quicker.
     let careful = parse_outlined_response(&raw, None);
     assert_eq!(format!("{:?}", parse_response(&raw)), format!("{careful:?}"));
     let Ok(head) = parse_response(&raw) else {

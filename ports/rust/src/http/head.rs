@@ -1,9 +1,3 @@
-//! Request and response heads.
-//!
-//! Requests are held to a strict grammar, because a request two parsers read differently can be
-//! smuggled past this one. Responses get the two repairs RFC 9112 asks a proxy for: whitespace
-//! before a colon is removed and folded lines are joined.
-
 use std::fmt::Display;
 use std::io::Write;
 use std::ops::Range;
@@ -36,15 +30,12 @@ impl Version {
     }
 }
 
-/// One field line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Field<'a> {
     pub name: &'a [u8],
     pub value: &'a [u8],
 }
 
-/// Where a piece of text is. Positions count through the received head and then on through the
-/// text that this proxy added.
 #[derive(Clone, Copy, Debug)]
 struct Span {
     start: usize,
@@ -55,20 +46,14 @@ struct Span {
 struct Line {
     name: Span,
     value: Span,
-    /// Which known name it has, as a bit, or zero.
     known: u32,
 }
 
-/// The header fields of a message, in the order and spelling they arrived in.
-///
-/// The text of a field stays where it arrived, and a message has two allocations for all of its
-/// fields together.
 #[derive(Clone, Debug, Default)]
 pub struct Fields {
     received: Bytes,
     added: Vec<u8>,
     lines: Vec<Line>,
-    /// The bits of the known names among the lines. Some may be gone.
     known: u32,
 }
 
@@ -81,12 +66,10 @@ impl PartialEq for Fields {
 impl Eq for Fields {}
 
 impl Fields {
-    /// Parses a trailer section: field lines and the empty line that ends them.
     pub fn parse(section: &Bytes) -> Option<Self> {
         Self::parse_after(section, 0).ok()
     }
 
-    /// The lines of `head` that `outline` found.
     fn outlined(head: &Bytes, outline: Outline) -> Self {
         Fields {
             received: head.clone(),
@@ -96,7 +79,6 @@ impl Fields {
         }
     }
 
-    /// Parses the field lines and the empty line that follow the first `start` bytes of a head.
     fn parse_after(head: &Bytes, start: usize) -> Result<Self, httparse::Error> {
         let section = &head[start..];
         with_slots(section, |slots| {
@@ -123,7 +105,6 @@ impl Fields {
         }
     }
 
-    /// Adds text, and returns where it is.
     fn add(&mut self, write: impl FnOnce(&mut Vec<u8>)) -> Span {
         let start = self.received.len() + self.added.len();
         write(&mut self.added);
@@ -160,7 +141,6 @@ impl Fields {
         self.get_all(name).next().is_some()
     }
 
-    /// The members of a comma-separated list field, across all of its lines.
     pub fn list<'a>(&'a self, name: impl Into<Name<'a>>) -> impl Iterator<Item = &'a [u8]> {
         self.get_all(name)
             .flat_map(|value| value.split(|&b| b == b','))
@@ -175,18 +155,24 @@ impl Fields {
 
     pub fn push<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
         let Name { text, bit: known } = name.into();
+        debug_assert_ne!(
+            known, 0,
+            "the short way takes {text} for a field of the client"
+        );
         let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
         let value = self.add(|out| {
-            // Writing to a vector cannot fail.
             let _ = write!(out, "{value}");
         });
         self.known |= known;
         self.lines.push(Line { name, value, known });
     }
 
-    /// The same as [`Self::push`] for a value in pieces, without the formatter.
     pub fn push_parts<'a>(&mut self, name: impl Into<Name<'a>>, value: &[&[u8]]) {
         let Name { text, bit: known } = name.into();
+        debug_assert_ne!(
+            known, 0,
+            "the short way takes {text} for a field of the client"
+        );
         let name = self.add(|out| out.extend_from_slice(text.as_bytes()));
         let value = self.add(|out| {
             for part in value {
@@ -197,7 +183,6 @@ impl Fields {
         self.lines.push(Line { name, value, known });
     }
 
-    /// Replaces every line of a field with one.
     pub fn set<'a>(&mut self, name: impl Into<Name<'a>>, value: impl Display) {
         let name = name.into();
         self.remove(name);
@@ -217,8 +202,6 @@ impl Fields {
         }
     }
 
-    /// Removes what is meant for this connection only: `Connection`, every field it names, and
-    /// the fields in `also`.
     pub fn remove_hop_by_hop(&mut self, also: &[Name<'_>]) {
         let mut known = name::CONNECTION.bit | also.iter().fold(0, |bits, name| bits | name.bit);
         let mut named: Vec<Vec<u8>> = Vec::new();
@@ -241,12 +224,10 @@ impl Fields {
         self.known &= !known;
     }
 
-    /// Writes every field as a header line.
     pub fn write_to(&self, out: &mut Vec<u8>) {
         let mut lines = self.lines.iter().peekable();
         while let Some(line) = lines.next() {
             if let Some(mut end) = self.as_written(line) {
-                // Lines that follow each other in the received head go out together.
                 while let Some(next) =
                     lines.next_if(|next| next.name.start == end && self.as_written(next).is_some())
                 {
@@ -262,7 +243,6 @@ impl Fields {
         }
     }
 
-    /// Where a line ends in the received head, if it has the form there that this proxy writes.
     fn as_written(&self, line: &Line) -> Option<usize> {
         let end = line.value.end + 2;
         (line.value.start == line.name.end + 2
@@ -271,13 +251,11 @@ impl Fields {
         .then_some(end)
     }
 
-    /// Room for the lines that `write_to` writes.
     fn written_len(&self) -> usize {
         self.received.len() + self.added.len() + 4 * self.lines.len()
     }
 }
 
-/// A number in decimal digits.
 pub struct Digits([u8; 20], usize);
 
 impl Digits {
@@ -298,8 +276,8 @@ impl Digits {
     }
 }
 
-/// Request fields that end at this proxy (RFC 9110 §7.6.1 and §11.7.1). The framing fields are
-/// written again from what the framing was understood to be.
+/// Request fields that end at this proxy (RFC 9110 §7.6.1 and §11.7.1); framing fields
+/// are rewritten from parsed framing.
 pub const REQUEST_HOP_BY_HOP: &[Name<'static>] = &[
     name::KEEP_ALIVE,
     name::PROXY_CONNECTION,
@@ -324,13 +302,9 @@ pub const RESPONSE_HOP_BY_HOP: &[Name<'static>] = &[
     name::CONTENT_LENGTH,
 ];
 
-/// What a request asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// `CONNECT host:port`.
     Tunnel,
-    /// Everything else, with the origin-form of the target. The path is empty only for an OPTIONS
-    /// request about the whole server.
     Resource { scheme: Bytes, path: Bytes },
 }
 
@@ -338,11 +312,9 @@ pub enum Target {
 pub struct RequestHead {
     pub method: Bytes,
     pub target: Target,
-    /// The server named by the request target, or by Host when the target names none.
     pub authority: Authority,
     pub version: Version,
     pub fields: Fields,
-    /// Where the received head has user information, with the `@` after it. Nothing else keeps it.
     user_info: Option<Range<usize>>,
 }
 
@@ -355,13 +327,10 @@ impl RequestHead {
         matches!(self.target, Target::Tunnel)
     }
 
-    /// The client will not send another request, or must not be allowed to.
     pub fn closes(&self) -> bool {
         self.version == Version::Http10 || self.fields.list_has(name::CONNECTION, "close")
     }
 
-    /// The head to send on: absolute-form for a proxy, origin-form for the target itself. The
-    /// Host field is written from the target, so `fields` should not have one.
     pub fn to_bytes(&self, for_proxy: bool) -> Vec<u8> {
         let authority = self.authority.as_str().as_bytes();
         let mut out = Vec::with_capacity(self.fields.written_len() + 2 * authority.len() + 64);
@@ -386,8 +355,25 @@ impl RequestHead {
         out
     }
 
-    /// The received head, without user information and the fields that may hold a secret. The
-    /// parser rejects folded requests, so every field occupies exactly one line.
+    pub(super) fn received_path(&self) -> Option<(&[u8], Range<usize>)> {
+        let Target::Resource { path, .. } = &self.target else {
+            return None;
+        };
+        let head = &self.fields.received;
+        let start = path.as_ptr().addr().checked_sub(head.as_ptr().addr())?;
+        let end = start + path.len();
+        let found = head.get(start..end) == Some(path) && path.starts_with(b"/");
+        (found && self.user_info.is_none()).then(|| (&head[..], start..end))
+    }
+
+    pub(super) fn path_when_sent(&self) -> usize {
+        let scheme = match &self.target {
+            Target::Tunnel => 0,
+            Target::Resource { scheme, .. } => scheme.len() + "://".len(),
+        };
+        self.method.len() + 1 + scheme + self.authority.as_str().len()
+    }
+
     pub fn trace_echo(&self) -> Vec<u8> {
         let mut echo = Vec::new();
         for (i, line) in self
@@ -418,7 +404,6 @@ impl RequestHead {
                 }
             }
             match &self.user_info {
-                // Its line is the first, so positions in the head are positions in the line.
                 Some(secret) if i == 0 => {
                     echo.extend_from_slice(&line[..secret.start]);
                     echo.extend_from_slice(&line[secret.end..]);
@@ -443,7 +428,6 @@ pub struct ResponseHead {
 }
 
 impl ResponseHead {
-    /// An interim response is followed by another.
     pub fn is_interim(&self) -> bool {
         (100..200).contains(&self.status)
     }
@@ -455,7 +439,6 @@ impl ResponseHead {
     }
 }
 
-/// Why a request head was refused. The text goes to the log only.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RequestError {
     #[error("malformed request head: {0}")]
@@ -480,25 +463,17 @@ pub enum ResponseError {
     Field(httparse::Error),
 }
 
-/// Where the parts of a head in the usual form are, found in one pass.
-///
-/// This is for speed only. Whatever is unusual has none, right or wrong, and goes to the functions
-/// that know all the rules. A head with an outline is one that they would read in the same way.
 #[derive(Debug)]
 pub struct Outline {
-    /// The length of the whole head.
     pub len: usize,
-    /// The length of the first line, which has been checked for control characters only.
     first: usize,
     lines: Vec<Line>,
     known: u32,
 }
 
 impl Outline {
-    /// Reads the head at the start of `buf`. There may be more after it.
     pub fn new(buf: &[u8]) -> Option<Self> {
         let first = plain_line(buf, 0)? + 2;
-        // Room for what a proxy adds.
         let mut lines = Vec::with_capacity(16);
         let mut known = 0;
         let mut at = first;
@@ -547,13 +522,9 @@ impl Outline {
     }
 }
 
-/// Where the line ends that holds `buf[at]`, if CRLF ends it and no other control character is in
-/// it, not even a tab.
-fn plain_line(buf: &[u8], mut at: usize) -> Option<usize> {
+pub(super) fn plain_line(buf: &[u8], mut at: usize) -> Option<usize> {
     const ONES: u64 = u64::from_ne_bytes([1; 8]);
     const TOPS: u64 = ONES << 7;
-    // Eight octets at a time. The top bit marks an octet below 0x20 or DEL. A borrow can mark a
-    // later one by mistake, but never the first.
     while let Some(eight) = buf.get(at..).and_then(<[u8]>::first_chunk) {
         let eight = u64::from_le_bytes(*eight);
         let deleted = eight ^ (ONES * 0x7F);
@@ -571,11 +542,7 @@ fn plain_line(buf: &[u8], mut at: usize) -> Option<usize> {
     buf[at..].starts_with(b"\r\n").then_some(at)
 }
 
-/// Finds the end of a head, `from` bytes of which are known to hold no end.
-///
-/// Returns the length of the head with its empty line, or `None` when more bytes are needed.
 pub fn find_end(buf: &[u8], from: usize) -> Result<Option<usize>, BareLf> {
-    // Step back over a line end that may have been cut in two.
     let mut at = from.saturating_sub(3);
     while let Some(lf) = memchr::memchr(b'\n', &buf[at..]).map(|n| at + n) {
         if lf == 0 || buf[lf - 1] != b'\r' {
@@ -599,7 +566,6 @@ pub fn skip_empty_lines(buf: &mut BytesMut) {
     }
 }
 
-/// Lends a slot for every line of `head`. Most heads need no allocation for it.
 fn with_slots<'h, T>(head: &'h [u8], parse: impl FnOnce(&mut [httparse::Header<'h>]) -> T) -> T {
     let lines = memchr::memchr_iter(b'\n', head).count();
     let mut few = [httparse::EMPTY_HEADER; 24];
@@ -609,16 +575,14 @@ fn with_slots<'h, T>(head: &'h [u8], parse: impl FnOnce(&mut [httparse::Header<'
     }
 }
 
-/// Notes where the parsed fields are in `head`, joining folded lines.
 fn fields(head: &Bytes, parsed: &[httparse::Header<'_>]) -> Fields {
     let mut fields = Fields {
         received: head.clone(),
         added: Vec::with_capacity(256),
-        // Room for what a proxy adds.
         lines: Vec::with_capacity(parsed.len() + 4),
         known: 0,
     };
-    // Every parsed slice lies in `head`, except perhaps an empty one.
+    // Every parsed slice points into `head`, except empty ones.
     let span = |text: &[u8]| {
         if text.is_empty() {
             return Span { start: 0, end: 0 };
@@ -660,18 +624,15 @@ fn unfold(value: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// `method SP target SP version CRLF`. No part can hold a control character, a space or DEL.
 struct RequestLine<'h> {
     method: &'h [u8],
-    /// Octets and not text, because path and query may hold any above 0x7F, in UTF-8 or not.
     target: &'h [u8],
     version: Version,
-    /// The length of the line with its end.
     len: usize,
 }
 
 /// The octets that a method may have (RFC 9110 §5.6.2).
-static TOKEN: [bool; 256] = {
+pub(super) static TOKEN: [bool; 256] = {
     let mut table = [false; 256];
     let marks = b"!#$%&'*+-.^_`|~";
     let mut at = 0;
@@ -687,8 +648,6 @@ static TOKEN: [bool; 256] = {
     table
 };
 
-/// Takes the first line of a head apart. SP alone separates, because octets of the target may count
-/// as white space elsewhere.
 fn request_line(head: &[u8]) -> Result<RequestLine<'_>, httparse::Error> {
     use httparse::Error;
 
@@ -725,7 +684,6 @@ pub fn parse_request(head: &Bytes) -> Result<RequestHead, RequestError> {
     parse_outlined_request(head, Outline::new(head))
 }
 
-/// The same with the outline of `head`, if it has one.
 pub fn parse_outlined_request(
     head: &Bytes,
     outline: Option<Outline>,
@@ -750,9 +708,8 @@ pub fn parse_outlined_request(
             .transpose()?
     };
     let parsed = parse_target(head, line.method, line.target, host);
-    // RFC 9112 §3.2 asks for this even when the target names the server and Host is not used. An
-    // empty value is what a client sends when its target has no authority. Most send the same
-    // twice, which has just been parsed.
+    // RFC 9112 §3.2 requires a valid Host even when the target names the server.
+    // An empty value is allowed; most clients repeat the target authority.
     let same = |value| matches!(&parsed, Ok((_, authority, _)) if authority.as_str() == value);
     if host.is_some_and(|host| !host.is_empty() && !same(host) && !Authority::is_well_formed(host))
     {
@@ -775,7 +732,6 @@ fn parse_target(
     raw: &[u8],
     host: Option<&str>,
 ) -> Result<(Target, Authority, Option<Range<usize>>), RequestError> {
-    // An authority is ASCII, so nothing is lost where it has to be text.
     let parse_authority = |octets| {
         let text = std::str::from_utf8(octets).ok();
         text.and_then(Authority::parse).ok_or(RequestError::Target)
@@ -787,7 +743,6 @@ fn parse_target(
             None => Err(RequestError::PortlessConnect),
         };
     }
-    // HTTP-19 leaves a choice here. No client means to send a fragment.
     if memchr::memchr(b'#', raw).is_some() {
         return Err(RequestError::Target);
     }
@@ -802,7 +757,6 @@ fn parse_target(
         return Ok((Target::Resource { scheme, path }, authority, None));
     }
 
-    // A scheme has no colon, so the first one ends it.
     let colon = memchr::memchr(b':', raw).ok_or(RequestError::Target)?;
     let (scheme, rest) = raw.split_at(colon);
     let rest = rest.strip_prefix(b"://").ok_or(RequestError::Target)?;
@@ -824,8 +778,8 @@ fn parse_target(
     } else {
         scheme.to_ascii_lowercase().into()
     };
-    // RFC 9110 §4.2.4 would have this refused. Some clients send it beside an Authorization field,
-    // so the request is served as if it were absent.
+    // RFC 9110 §4.2.4 would refuse user info; some clients send it beside an Authorization field,
+    // so it is stripped.
     let (user_info, authority) = match memchr::memchr(b'@', authority) {
         Some(at) if is_user_info(&authority[..at]) => {
             let start = rest.as_ptr().addr() - head.as_ptr().addr();
@@ -854,7 +808,6 @@ pub fn parse_response(head: &Bytes) -> Result<ResponseHead, ResponseError> {
     parse_outlined_response(head, Outline::new(head))
 }
 
-/// The same with the outline of `head`, if it has one.
 pub fn parse_outlined_response(
     head: &Bytes,
     outline: Option<Outline>,
@@ -883,11 +836,9 @@ pub fn parse_outlined_response(
     })
 }
 
-/// The length of `HTTP/1.1 200`.
 const PLAIN_STATUS: usize = 12;
 
-/// Reads a status line in the usual form, with a reason in ASCII or an empty one.
-fn plain_status(line: &[u8]) -> Option<(Version, u16)> {
+pub(super) fn plain_status(line: &[u8]) -> Option<(Version, u16)> {
     let (start, reason) = line.split_first_chunk::<PLAIN_STATUS>()?;
     let version = match &start[..9] {
         b"HTTP/1.1 " => Version::Http11,
@@ -939,7 +890,6 @@ mod tests {
 
     use super::*;
 
-    /// The quick way and the careful way must agree about where a head ends and what it says.
     fn agree(buf: &[u8]) -> bool {
         let Some(outline) = Outline::new(buf) else {
             return false;
@@ -947,7 +897,6 @@ mod tests {
         let text = buf.escape_ascii();
         assert_eq!(find_end(buf, 0), Ok(Some(outline.len)), "{text}");
         let head = Bytes::copy_from_slice(&buf[..outline.len]);
-        // This shows all positions too.
         assert_eq!(
             format!("{:?}", parse_request(&head)),
             format!("{:?}", parse_outlined_request(&head, None)),
@@ -969,7 +918,6 @@ mod tests {
             "HTTP/1.0 404 \r\n\r\nHTTP/1.1 200 OK\r\n\r\n",
         ] {
             assert!(agree(head.as_bytes()), "{head}");
-            // Any one octet may be wrong, and the head may be cut anywhere.
             for at in 0..head.len() {
                 agree(&head.as_bytes()[..at]);
                 for octet in 0..=255 {
@@ -1000,7 +948,6 @@ mod tests {
         }
     }
 
-    /// Lines that go out as they came share a copy, and all others are written anew.
     #[test]
     fn fields_are_written_the_same_way_whatever_their_form() {
         let head =
@@ -1015,8 +962,8 @@ mod tests {
                     fields.remove(name);
                 }
             }
-            fields.push("M", 14);
-            fields.push_parts("N", &[b"1", b"5"]);
+            fields.push(name::VIA, 14);
+            fields.push_parts(name::DATE, &[b"1", b"5"]);
             let mut expected = Vec::new();
             for field in fields.iter() {
                 for part in [field.name, b": ", field.value, b"\r\n"] {

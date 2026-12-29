@@ -12,11 +12,11 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/changing"
 )
 
 var errHeaderTooLarge = errors.New("response header too large")
 
-// connSet tracks live sockets so a drain timeout can force them closed.
 type connSet struct {
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -53,7 +53,6 @@ func (s *connSet) closeAll() {
 	s.mu.Unlock()
 }
 
-// connReader is a small allocation-free buffered reader over a raw socket.
 type connReader struct {
 	conn net.Conn
 	buf  []byte
@@ -149,8 +148,6 @@ func (cr *connReader) hashN(n int64, h hash.Hash) error {
 	return nil
 }
 
-// compareN reads a body of n bytes and compares it with the one of the seed. A
-// wrong body is read to its end too.
 func (cr *connReader) compareN(n int64, seed uint64) (good bool, err error) {
 	stream := bulk.NewStream(seed, bulk.Chunk)
 	good = true
@@ -245,8 +242,8 @@ type responseMeta struct {
 	ConnClose     bool
 	Hash          [32]byte
 	HasHash       bool
-	BlockCheck    []byte // of a prepared body, valid until the next read
-	Terminated    bool   // Proxy-Status has error=connection_terminated
+	BlockCheck    []byte
+	Terminated    bool
 }
 
 func parseResponseHeader(hdr []byte) (responseMeta, error) {
@@ -419,20 +416,26 @@ func hexNibble(c byte) (byte, bool) {
 	return 0, false
 }
 
-// clientHeaders are what an ordinary client adds, and match what oha sends.
-// Copying headers is much of the proxy's work, so a bare Host flatters it.
 const defaultHeaders = "Accept: */*\r\nAccept-Encoding: gzip, compress, deflate, br\r\nUser-Agent: loadgen/1.0.0\r\n"
 
 var clientHeaders = defaultHeaders
 
-// S1Request builds the GET used by the load generator through a proxy.
-// The self-test sends several on the same connection before it measures.
 func S1Request(host string, bodySize int, seed uint64) []byte {
 	return buildS1Request(nil, host, bodySize, seed, "")
 }
 
 func buildS1Request(dst []byte, host string, bodySize int, seed uint64, token string) []byte {
 	return buildGET(dst, "/bytes/", host, bodySize, seed, token)
+}
+
+func (c *Config) s1Request(dst []byte, seed uint64, token string) []byte {
+	dst = buildS1Request(dst, c.Host, c.BodySize, seed, token)
+	if c.Changing == nil {
+		return dst
+	}
+	dst = append(dst[:len(dst)-len("\r\n")], changing.Name+": "...)
+	dst = changing.Append(dst, seed, *c.Changing)
+	return append(dst, "\r\n\r\n"...)
 }
 
 func buildGET(dst []byte, path, host string, bodySize int, seed uint64, token string) []byte {
@@ -466,9 +469,6 @@ func buildConnectRequest(dst []byte, connectHost string) []byte {
 	return dst
 }
 
-// readFullResponse consumes one response, verifying status, length and hash.
-// It returns "" on success or the error class name. sumBuf is reused so the
-// hot S1 loop does not allocate a 32-byte hash slice per request.
 func readFullResponse(cr *connReader, h hash.Hash, sumBuf []byte, mustHash bool) (string, []byte, error) {
 	hdr, err := cr.readHeaderBlock()
 	if err != nil {
@@ -505,8 +505,6 @@ func readFullResponse(cr *connReader, h hash.Hash, sumBuf []byte, mustHash bool)
 	return "", sumBuf, nil
 }
 
-// readHeaderOnly reads and parses one response header block without a body
-// (used for CONNECT setup).
 func readHeaderOnly(cr *connReader) (responseMeta, string, error) {
 	hdr, err := cr.readHeaderBlock()
 	if err != nil {

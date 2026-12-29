@@ -7,8 +7,6 @@ import (
 	"time"
 )
 
-// The one of the process stays off here. It would begin with whatever test opens
-// one tunnel too many, and a synctest bubble does not end with a goroutine of it.
 func init() { tunnelMemory.waiting.Store(true) }
 
 func TestMemoryIsGivenBackOnceAfterABurst(t *testing.T) {
@@ -27,7 +25,7 @@ func TestMemoryIsGivenBackOnceAfterABurst(t *testing.T) {
 		}
 		time.Sleep(time.Minute)
 		expect("a few tunnels", 0)
-		for range 100 { // steady load for ten seconds
+		for range 100 {
 			m.changed()
 			time.Sleep(giveBackAfter / 5)
 		}

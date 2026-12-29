@@ -1,8 +1,3 @@
-//! Reading from and writing to one connection at the same time.
-//!
-//! A socket can be used from both sides as it is. Anything else, such as TLS, is one state that
-//! the two halves take turns with, under a lock.
-
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -22,7 +17,6 @@ pub enum Writer<'a, S> {
     Shared(tokio::io::WriteHalf<&'a mut S>),
 }
 
-/// A connection that can be split for the length of one exchange.
 pub trait Halves: AsyncRead + AsyncWrite + Unpin + Sized {
     fn halves(&mut self) -> (Reader<'_, Self>, Writer<'_, Self>) {
         shared(self)

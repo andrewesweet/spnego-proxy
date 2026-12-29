@@ -15,8 +15,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// runLaterRequests checks what follows a good exchange on the same connection:
-// a 400 for a malformed request, and silence when there is no request.
 func runLaterRequests(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -36,7 +34,7 @@ func runLaterRequests(ctx context.Context, cc *CaseContext) error {
 
 	rows := []struct {
 		name, second string
-		end          bool // the client ends its stream after it
+		end          bool
 		answered     bool
 	}{
 		{"no request line", "NONSENSE\r\n\r\n", false, true},
@@ -108,8 +106,6 @@ func laterRequest(addr, second string, end, answered bool) error {
 	return nil
 }
 
-// runRouteChanges sends requests by the upstream proxy, directly and by the
-// upstream proxy again on one client connection.
 func runRouteChanges(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -173,9 +169,6 @@ const (
 	bulkGrowth = 16 << 20
 )
 
-// runTunnelMemory keeps a tunnel busy with a reader that is a little slower
-// than the sender. A buffer that is only emptied when it runs dry then grows
-// with every byte.
 func runTunnelMemory(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -199,8 +192,6 @@ func runTunnelMemory(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer p.Stop()
-	// Segments and a window as on Ethernet. With the 64 KiB segments of loopback
-	// the proxy's socket takes all that is waiting at once, which hides the fault.
 	conn, err := dialSmallWindow(ctx, p.Addr)
 	if err != nil {
 		return err
@@ -262,8 +253,6 @@ func init() {
 		Run:     runTunnelMemory})
 }
 
-// runOpenBreakerReuse separates the life of an authenticated connection
-// from that of the ticket which opened it (BREAKER-10 (e)).
 func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
 	const lifetime = 5 * time.Second
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{TicketLifetime: lifetime})
@@ -272,7 +261,6 @@ func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
 	}
 	defer k.Stop()
 	defer relay.Close()
-	// A proxy may dial before it has a credential. Count requests, not dials.
 	type received struct {
 		index int
 		req   *Message
@@ -345,7 +333,6 @@ func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
 	if _, err := newTokenBook(k).read(first.req.Joined("Proxy-Authorization"), "first GET"); err != nil {
 		return err
 	}
-	// Let both tickets end, then fail one login in another session.
 	if err := sleepCtx(ctx, lifetime+2*time.Second); err != nil {
 		return err
 	}
@@ -364,7 +351,6 @@ func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
 	if _, err := oneLogin(relay, before, "wrong password"); err != nil {
 		return err
 	}
-	// With a good password only the open breaker can bar a new login.
 	if err := os.WriteFile(pw, []byte(k.Password+"\n"), 0o600); err != nil {
 		return err
 	}
@@ -395,7 +381,6 @@ func runOpenBreakerReuse(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// Negotiate a small window and segment size before the TCP handshake.
 func dialSmallWindow(ctx context.Context, addr string) (net.Conn, error) {
 	d := net.Dialer{Timeout: 5 * time.Second, Control: func(_, _ string, rc syscall.RawConn) error {
 		var serr error

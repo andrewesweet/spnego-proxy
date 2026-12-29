@@ -13,21 +13,16 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/krb"
 )
 
-// This file decodes the few fields of Kerberos messages that the breaker rules
-// speak of.
-
-// kdcMessage is what the lab reads in one message to or from the KDC.
 type kdcMessage struct {
-	kind  string // as, proof, tgs, renew, asrep, tgsrep, error, or "?"
-	code  int64  // of an error
-	proof []byte // the encrypted timestamp
-	id    string // digest of the body with its nonce: only a message that is sent again has the same
+	kind  string
+	code  int64
+	proof []byte
+	id    string
 
-	ticket string // digest of the ticket that it presents or grants
-	part   []byte // the encrypted part with the times: of a login the client's, of a TGS answer the ticket's
+	ticket string
+	part   []byte
 }
 
-// ticketName is the digest of the encrypted part of a Ticket.
 func ticketName(ticket []byte) (name string, part []byte) {
 	part = krb.Field(krb.Inside(krb.Inside(ticket, krb.TagTicket), 0x30), 3)
 	if part == nil {
@@ -36,14 +31,12 @@ func ticketName(ticket []byte) (name string, part []byte) {
 	return digest(string(part)), part
 }
 
-// grant is what the lab reads about a ticket that the KDC has granted.
 type grant struct {
 	start, end time.Time
 	renewable  bool
 }
 
-// readGrant decrypts the times of a ticket: with the key of the user for a TGT
-// from a login, with that of the service for a service ticket.
+// A TGT is decrypted with the user's key; a service ticket with the service's.
 func readGrant(key, part []byte) (grant, error) {
 	usage, tags := uint32(krb.UsageTicket), []byte{krb.TagTktPart}
 	flags, auth, start, end := byte(0), byte(5), byte(6), byte(7)
@@ -68,7 +61,7 @@ func readGrant(key, part []byte) (grant, error) {
 			g.start = at(auth)
 		}
 		bits := krb.Inside(krb.Field(seq, flags), 0x03)
-		g.renewable = len(bits) > 2 && bits[2]&0x80 != 0 // bit 8, behind the octet that counts unused bits
+		g.renewable = len(bits) > 2 && bits[2]&0x80 != 0 // bit 8 is 0x80 behind ASN.1's unused-bit count octet
 		if g.start.IsZero() || !g.end.After(g.start) {
 			return grant{}, errors.New("a ticket without times")
 		}
@@ -113,7 +106,7 @@ func readKDCMessage(b []byte) kdcMessage {
 			list = rest
 		}
 		options := krb.Inside(krb.Field(krb.Inside(krb.Field(seq, 4), 0x30), 0), 0x03)
-		const renew = 0x02 // bit 30 of 32, behind the octet that counts unused bits
+		const renew = 0x02 // bit 30 of 32, behind ASN.1's unused-bit count octet
 		if len(options) >= 5 && options[4]&renew != 0 {
 			return kdcMessage{kind: "renew", id: id, ticket: ticket}
 		}
@@ -130,7 +123,6 @@ func readKDCMessage(b []byte) kdcMessage {
 	return kdcMessage{kind: "?"}
 }
 
-// kdcError makes a KRB-ERROR. Its text is a mark that no client may see.
 func kdcError(code int64, realm, text string) []byte {
 	name := krb.Put(0x30, krb.Put(0xa0, krb.PutInt(2)), krb.Put(0xa1, krb.Put(0x30, krb.Put(0x1b, []byte("krbtgt")), krb.Put(0x1b, []byte(realm)))))
 	now := time.Now().UTC()
@@ -141,7 +133,6 @@ func kdcError(code int64, realm, text string) []byte {
 		krb.Put(0xab, krb.Put(0x1b, []byte(text)))))
 }
 
-// serviceKey reads the key of the upstream proxy from an MIT keytab.
 func serviceKey(path string) ([]byte, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -153,7 +144,7 @@ func serviceKey(path string) ([]byte, error) {
 	for b = b[2:]; len(b) >= 4; {
 		size := int(int32(binary.BigEndian.Uint32(b)))
 		b = b[4:]
-		if size < 0 { // a hole
+		if size < 0 { // a negative keytab entry size is a hole
 			b = b[min(-size, len(b)):]
 			continue
 		}
@@ -168,7 +159,7 @@ func serviceKey(path string) ([]byte, error) {
 		if len(e) < 2 {
 			continue
 		}
-		parts := int(binary.BigEndian.Uint16(e)) + 1 // the realm and the components
+		parts := int(binary.BigEndian.Uint16(e)) + 1 // the entry count includes the realm and the components
 		skip(2)
 		for range parts {
 			if len(e) < 2 {
@@ -176,7 +167,7 @@ func serviceKey(path string) ([]byte, error) {
 			}
 			skip(2 + int(binary.BigEndian.Uint16(e)))
 		}
-		skip(4 + 4 + 1) // name type, time, version
+		skip(4 + 4 + 1) // MIT keytab: name type, time, version
 		if len(e) < 4 {
 			continue
 		}
@@ -196,14 +187,12 @@ func negotiateToken(header string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(strings.TrimSpace(value))
 }
 
-// authenticator returns the pair of ctime and cusec inside a token, and the
-// name of its ticket.
 func authenticator(key []byte, header string) (pair, ticket string, err error) {
 	raw, err := negotiateToken(header)
 	if err != nil {
 		return "", "", err
 	}
-	// The mechanism token of RFC 4121 §4.1 has 01 00 in front of the AP-REQ.
+	// RFC 4121 §4.1 puts 01 00 before the AP-REQ.
 	at := bytes.Index(raw, []byte{1, 0, krb.TagAPReq})
 	if at < 0 {
 		return "", "", errors.New("no AP-REQ")

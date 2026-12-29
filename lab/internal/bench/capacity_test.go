@@ -36,7 +36,7 @@ func TestUndisturbedNeverReportsInterferenceAsFailure(t *testing.T) {
 func TestWaitQuietNeedsQuietInARow(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		probes []bool // the last value repeats
+		probes []bool
 		want   int
 	}{
 		{"quiet at once", []bool{true}, 3},

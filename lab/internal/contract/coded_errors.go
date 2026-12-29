@@ -21,8 +21,7 @@ func runUpstreamRefused(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer k.Stop()
-	// Port 1 on loopback is closed and, unlike fresh ephemeral ports on this
-	// host's mirrored network stack, refuses immediately.
+	// Loopback port 1 refuses immediately; unused ephemeral ports on this host's network stack may not.
 	p, err := cc.startProxy(ctx, k, "127.0.0.1:1", nil)
 	if err != nil {
 		return err
@@ -53,8 +52,6 @@ type stallServer struct {
 	stopOnce  sync.Once
 }
 
-// startStallServer accepts TCP but never writes anything, and records when a
-// peer closes its connection so timeout cleanup can be checked.
 func startStallServer() (*stallServer, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -143,8 +140,6 @@ func runTLSDialTimeout(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// runUpstreamConnectTimeout checks a plain TCP connect timeout, not a stalled
-// TLS handshake: the upstream address drops SYNs until the dial deadline.
 func runUpstreamConnectTimeout(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -206,7 +201,7 @@ func runD6PayloadGating(ctx context.Context, cc *CaseContext) error {
 		err   error
 	}
 	done := make(chan result, 1)
-	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(15 * time.Second)) // a proxy may never connect
+	_ = ln.(*net.TCPListener).SetDeadline(time.Now().Add(15 * time.Second))
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -225,7 +220,6 @@ func runD6PayloadGating(ctx context.Context, cc *CaseContext) error {
 			done <- result{err: fmt.Errorf("want CONNECT, got %q", m.RequestLine)}
 			return
 		}
-		// Wait to answer 200 and inspect whether payload arrived early.
 		time.Sleep(150 * time.Millisecond)
 		early := br.Buffered() > 0
 		if !early {
@@ -290,8 +284,6 @@ func runD6PayloadGating(ctx context.Context, cc *CaseContext) error {
 		return errors.New("D6 violation: client payload reached upstream before the 2xx response")
 	}
 
-	// Refusal: upstream answers 403; payload must never arrive and the
-	// upstream must see end of stream after the rejection.
 	ln403, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return err
@@ -369,8 +361,6 @@ func runD6PayloadGating(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// runNoProxyNoKerberos sends only direct GET and CONNECT traffic and checks
-// the fresh KDC sees no AS or TGS exchange before or after them.
 func runNoProxyNoKerberos(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -502,8 +492,6 @@ func runNoProxyNoKerberos(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// runNoProxyDirectTimeout checks direct GET and CONNECT dial timeouts against
-// an address that drops SYNs, including the timeout log line for each path.
 func runNoProxyDirectTimeout(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -620,7 +608,6 @@ func runE3ResponseFold(ctx context.Context, cc *CaseContext) error {
 	if _, err := io.WriteString(conn, "GET http://example.com/e3 HTTP/1.1\r\nHost: example.com\r\n\r\n"); err != nil {
 		return err
 	}
-	// The raw head matters: a parser would hide a fold that was relayed.
 	br := bufio.NewReader(conn)
 	var head []string
 	for {
@@ -732,7 +719,6 @@ func connectionTerminated(direct bool) func(context.Context, *CaseContext) error
 			return err
 		}
 		defer k.Stop()
-		// Reset after the first bytes. Leave the request head below the limit.
 		reset := make(chan error, 1)
 		addr, stop, err := startRawTarget(func(c net.Conn) {
 			_ = c.SetDeadline(time.Now().Add(5 * time.Second))

@@ -266,6 +266,7 @@ func (r *runner) runS6(ctx context.Context, c Contestant, opts Options, mask str
 	}
 	blocked := m.upAfter.BlockedWrites - m.upBefore.BlockedWrites
 	validateS6Slow(&row, gen, cfg.SlowReaders, blocked)
+	checkFields(&row, cfg, m, gen.Success)
 	row.Metrics["p99_ms"] = gen.Latency.P99Ms
 	row.Metrics["proxy_peak_mib"] = float64(row.ProxyPeakBytes) / float64(1<<20)
 	r.checkToken(&row, m.upAfter.Tokens)
@@ -312,7 +313,6 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	r.opts.Workload.apply(&cfg)
 	m, err := r.measure(ctx, c, opts.Budget, mask, measureOpts{
 		cfg: cfg, warmup: 20, steps: cfg.S7Steps(),
-		// The probe needs a place beside the 512 connections, which fill the default limit.
 		extraArgs: []string{"-max-conns", "1024"},
 	})
 	if m == nil || m.gen == nil {
@@ -340,13 +340,13 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	row.UpstreamCount = upReq
 	row.GeneratorCount = gen.Success
 	validateS7(&row, gen, upReq)
+	checkFields(&row, cfg, m, gen.Success+gen.ProbeSuccess)
 	if row.GenCPUShare >= helperLimit {
 		invalidate(&row, fmt.Sprintf("generator busy %.0f%% >= %.0f%%", row.GenCPUShare*100, helperLimit*100))
 	}
 	if row.UpstreamShare >= helperLimit {
 		invalidate(&row, fmt.Sprintf("upstream busy %.0f%% >= %.0f%%", row.UpstreamShare*100, helperLimit*100))
 	}
-	// A proxy that never recovers scores the whole final phase; it is not excused.
 	row.Metrics["recovery_ms"] = gen.RecoveryMs
 	row.Metrics["never_recovered"] = 0
 	if !gen.Recovered {
@@ -398,8 +398,6 @@ func (r *runner) runS7(ctx context.Context, c Contestant, opts Options, mask str
 	return row
 }
 
-// validateS7 makes body integrity and the upstream count fatal, while proxy
-// overload errors stay as data.
 func validateS7(row *Row, gen *load.Result, upReq int64) {
 	if row.Violations != 0 {
 		invalidate(row, fmt.Sprintf("upstream violations %d", row.Violations))
@@ -407,8 +405,6 @@ func validateS7(row *Row, gen *load.Result, upReq int64) {
 	if gen.Errors.BadHash != 0 {
 		invalidate(row, fmt.Sprintf("body hash mismatch=%d", gen.Errors.BadHash))
 	}
-	// A request that got no answer may or may not have reached the upstream, so
-	// the count has bounds: every good answer came from there, no refusal did.
 	least := gen.Success + gen.ProbeSuccess
 	most := (gen.Sent - gen.Errors.Status) + (gen.ProbeSent - gen.ProbeStatus)
 	if upReq < least || upReq > most {
@@ -416,10 +412,6 @@ func validateS7(row *Row, gen *load.Result, upReq int64) {
 	}
 }
 
-// overloadShare is the throughput at twice the capacity over that of the best
-// step. Capacity has a latency limit and so is no measure of the most a proxy
-// can serve: dividing by it would reward a proxy that is slow below saturation.
-// There is no share if a step was not measured. It could have been the best.
 func overloadShare(steps []StepRow) (share float64, ok bool) {
 	best, twice := 0.0, 0.0
 	for _, st := range steps {

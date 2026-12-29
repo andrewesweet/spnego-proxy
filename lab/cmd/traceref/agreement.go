@@ -7,8 +7,7 @@ import (
 	"time"
 )
 
-// Walk the lines in wire order. An option on the last Connection line
-// can remove a field that arrived before the first one.
+// A Connection option on a later line removes a field named on an earlier line.
 func (s *server) agreement(status, head string, fields map[string][]string) string {
 	drop := map[string]bool{
 		"connection": true, "keep-alive": true, "proxy-connection": true, "te": true, "trailer": true, "upgrade": true,

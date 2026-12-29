@@ -15,6 +15,9 @@ func init() {
 	registerCoded(CodedCase{ID: "rule-agreement-large", Catalogue: "FEAT-RULE-19", Parallel: true,
 		Catches: "drops lines from a large agreement that fits below 1 MiB",
 		Run:     func(ctx context.Context, cc *CaseContext) error { return heldAgreement(ctx, cc, "large") }})
+	registerCoded(CodedCase{ID: "rule-held-head-idle", Catalogue: "FEAT-RULE-41", Parallel: true,
+		Catches: "takes the bytes of a held agreement for progress of the tunnel, so a silent tunnel lives longer than T",
+		Run:     func(ctx context.Context, cc *CaseContext) error { return heldAgreement(ctx, cc, "idle") }})
 	for _, mode := range []string{"resume", "abort", "clock", "reverse", "drain"} {
 		id := "FEAT-RULE-19"
 		if mode == "clock" {
@@ -28,19 +31,23 @@ func init() {
 	}
 }
 
-const headLines = 120 // below HTTP-17 including field names
+const headLines = 120
 const precedingBody = 4 << 20
 const lineSize = 8192
 const headT = 3 * time.Second
 
+const (
+	headIdleT     = 4 * time.Second
+	headIdlePause = 2500 * time.Millisecond
+)
+
 func headLine(i int) string { return fmt.Sprintf("%04d", i) + strings.Repeat("h", lineSize-4) }
 
-// Back up the agreement itself, before there is any tunnel payload.
-// A first byte at the client proves commit. The TCP queues bound how
-// much could have been passed on, independently of socket buffer sizes.
+// TCP queue counts bound how much data could have been passed on, independent of socket buffer sizes.
 func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	prime := mode != "large"
 	ready := make(chan *ptConn, 1)
+	var before time.Time
 	srv, err := ptStartServer(nil, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		r, err := ReadRequest(br, true)
@@ -63,6 +70,7 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 				return
 			}
 		}
+		before = time.Now()
 		if _, err := w.WriteString("\r\n"); err != nil || w.Flush() != nil {
 			return
 		}
@@ -76,6 +84,8 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	limit := "0"
 	if mode == "clock" {
 		limit = headT.String()
+	} else if mode == "idle" {
+		limit = headIdleT.String()
 	}
 	p, err := cc.startProxy(ctx, cc.KDC, srv.Addr(), nil, "-idle-timeout", limit)
 	if err != nil {
@@ -101,9 +111,6 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	br := bufio.NewReader(c)
 	left := 0
 	if prime {
-		// Leave part of a completed, length-delimited GET in the send
-		// queue. A small receive window alone may still allow several
-		// MiB to be passed to the kernel.
 		if _, err := io.WriteString(c, testGET); err != nil {
 			return err
 		}
@@ -141,10 +148,6 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	}
 	opened := time.Now()
 	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{conn: c, br: br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock"}
-	// ready only says the server finished writing. The proxy may still
-	// hold the tail of the GET in user space. Open the window a little at
-	// a time until a line of the agreement has entered TCP. Never read
-	// past the GET, even if the proxy has yet to pass on any of the head.
 	if left > 0 {
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 		for left > 0 {
@@ -168,18 +171,20 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 		}
 	}
 	_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
-	if mode == "clock" {
+	if mode == "clock" || mode == "idle" {
 		b.reply = ptStartStream(far.conn)
 	}
 	if err := b.watch(ctx, func() bool { return time.Since(b.still) > 220*time.Millisecond }); err != nil {
 		return err
 	}
 	held := b.passed >= lineSize && b.unacked > 0 && b.passed < int64(headLines*lineSize) && !b.takerGone
-	if mode == "clock" || mode == "reverse" || mode == "drain" {
+	if mode == "clock" || mode == "idle" || mode == "reverse" || mode == "drain" {
 		if !held {
 			return notMeasured("no blocked agreement in TCP queues (%d passed, %d unacknowledged)", b.passed, b.unacked)
 		}
 		switch mode {
+		case "idle":
+			return heldHeadIdle(ctx, b, far.conn, left, before)
 		case "reverse":
 			const marker = "client-to-server"
 			if _, err := io.WriteString(c, marker); err != nil {
@@ -249,9 +254,6 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	return nil
 }
 
-// Let the proxy pass on another part of the head before T. Only that
-// direction's write clock should restart. Reverse traffic keeps the
-// tunnel active until the new deadline.
 func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 	if err := b.watch(ctx, func() bool { return time.Since(b.still) >= 1500*time.Millisecond }); err != nil {
 		return err
@@ -263,9 +265,6 @@ func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 	start := time.Now()
 	br := b.taker.br
 	_ = b.taker.conn.SetReadDeadline(start.Add(900 * time.Millisecond))
-	// The remaining GET can occupy most of the send queue. Give TCP
-	// room in steps. Aim for more than one 32 KiB step to distinguish
-	// a fresh burst from a small fluctuation in queue samples.
 	for b.passed < before+(48<<10) && !b.takerGone && time.Since(start) < 900*time.Millisecond {
 		queued := br.Buffered()
 		n, err := io.CopyN(io.Discard, br, 32<<10)
@@ -290,4 +289,64 @@ func heldHeadClock(ctx context.Context, b *blockedTunnel) error {
 		return err
 	}
 	return errors.Join(b.judgeCut(headT), b.judgeGiverReset(headT), b.judgeTakerReset(headT))
+}
+
+func heldHeadIdle(ctx context.Context, b *blockedTunnel, far net.Conn, left int, before time.Time) error {
+	after := b.looked
+	early, late := before.Add(headIdleT-ptTol), after.Add(headIdleT+ptTol)
+	if err := b.watch(ctx, func() bool { return time.Since(after) >= headIdlePause }); err != nil {
+		return err
+	}
+	if b.takerGone {
+		return fmt.Errorf("the tunnel ended %s after the commit while the agreement was held, with T=%s", b.takerEnd.Sub(before).Round(time.Millisecond), headIdleT)
+	}
+	if b.passed >= headLines*lineSize {
+		return notMeasured("the whole agreement was passed on before the client read")
+	}
+	conn, br := b.taker.conn, b.taker.br
+	_ = conn.SetReadDeadline(late.Add(2 * ptTol))
+	_, err := io.CopyN(io.Discard, br, int64(left))
+	lines := 0
+	if err == nil {
+		var m *Message
+		if m, err = ReadResponseFor(br, true, "CONNECT"); err == nil {
+			lines = len(m.Values("X-Sequence"))
+		}
+	}
+	read := time.Now()
+	switch {
+	case err != nil && read.After(early):
+		return notMeasured("the client did not get the agreement in time before T: %w", err)
+	case err != nil:
+		return fmt.Errorf("the agreement broke off %s after the commit, with T=%s: %w", read.Sub(before).Round(time.Millisecond), headIdleT, err)
+	case lines != headLines:
+		return fmt.Errorf("the agreement has %d of %d X-Sequence lines", lines, headLines)
+	}
+
+	client := ptStartStream(br)
+	select {
+	case <-client.done:
+	case <-b.reply.done:
+	case <-ctx.Done():
+		return notMeasured("wait for T: %w", ctx.Err())
+	case <-time.After(time.Until(late)):
+	}
+	for name, s := range map[string]*ptReadStream{"client": client, "far side": b.reply} {
+		data, _, over := s.Snapshot()
+		if len(data) > 0 {
+			return fmt.Errorf("the %s got %s, which nobody sent", name, rawSnippet(data, 64))
+		}
+		if over && s.at.Before(early) {
+			return fmt.Errorf("the silent tunnel ended %s after the commit, with T=%s", s.at.Sub(before).Round(time.Millisecond), headIdleT)
+		}
+	}
+	probed := time.Now()
+	if _, err := io.WriteString(far, "late"); err != nil {
+		return nil
+	}
+	if data, _ := client.WaitLen(1, ptTol); len(data) > 0 {
+		return fmt.Errorf("the silent tunnel still passed bytes on %s after the commit, with T=%s: the client read the agreement %s after the commit, and that is no progress",
+			probed.Sub(after).Round(time.Millisecond), headIdleT, read.Sub(after).Round(time.Millisecond))
+	}
+	return nil
 }

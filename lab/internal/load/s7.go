@@ -35,7 +35,6 @@ type s7Probe struct {
 	status bool
 }
 
-// S7Steps are the lengths of the steps. The first one starts Lead after measure_start.
 func (c *Config) S7Steps() []time.Duration {
 	return []time.Duration{c.StepDuration, c.StepDuration, c.StepDuration, c.StepDuration, c.FinalDuration}
 }
@@ -61,8 +60,6 @@ func runS7(ctx context.Context, cfg *Config, res *Result) error {
 	base := time.Now().Add(cfg.Lead)
 	totalDur := 4*cfg.StepDuration + cfg.FinalDuration
 
-	// The probe client keeps its own connection and offers 50 requests per second
-	// before, during and after the overload.
 	var probeWG sync.WaitGroup
 	var probes []s7Probe
 	probeWG.Add(1)
@@ -250,7 +247,7 @@ func runS7Probes(ctx context.Context, cfg *Config, base time.Time, total time.Du
 			closeConn()
 		} else {
 			setDeadline(conn, cfg.Timeout)
-			req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, -1000000-seq), "")
+			req := cfg.s1Request(wbuf, seedFor(cfg.Seed, -1000000-seq), "")
 			if err := writeAll(conn, req); err != nil {
 				closeConn()
 			} else {
@@ -415,7 +412,7 @@ func s7Worker(ctx context.Context, cfg *Config, cs *connSet, id int, queue *s7Qu
 			continue
 		}
 		setDeadline(conn, cfg.Timeout)
-		req := buildS1Request(wbuf, cfg.Host, cfg.BodySize, seedFor(cfg.Seed, task.seq), "")
+		req := cfg.s1Request(wbuf, seedFor(cfg.Seed, task.seq), "")
 		if err := writeAll(conn, req); err != nil {
 			st.Errors.add(errorKind(err, "write"))
 			closeConn()

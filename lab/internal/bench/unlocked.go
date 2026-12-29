@@ -5,12 +5,8 @@ import (
 	"slices"
 )
 
-// unlockedCores is the most that a run without the lock may use, all of its
-// processes together. More from outside disturbs the run that has the lock, see
-// maxOtherCores.
 const unlockedCores = 1.0
 
-// Check refuses options that cannot work on this machine, or not without the lock.
 func Check(opts Options) error {
 	if err := checkCPUs(max(opts.Budget, 1)); err != nil {
 		return err
@@ -22,7 +18,7 @@ func Check(opts Options) error {
 		return fmt.Errorf("-pairs asks for a comparison, and a run with LAB_NO_LOCK=1 only counts")
 	}
 	for _, sc := range opts.Scenarios {
-		rate := map[string]string{"S1": "S1", "S2": "S2", "S6": "S1"}[sc] // whose rate the scenario takes
+		rate := map[string]string{"S1": "S1", "S2": "S2", "S6": "S1"}[sc]
 		switch {
 		case rate != "":
 			if opts.FixedRates[rate] <= 0 {

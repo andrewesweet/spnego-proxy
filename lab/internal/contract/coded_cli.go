@@ -21,7 +21,7 @@ type cliSpec struct {
 	notContain  []string
 	stdoutEmpty bool
 	stderrEmpty bool
-	stdout      string // exact if non-empty
+	stdout      string
 	timeout     time.Duration
 	check       func(cc *CaseContext, code int, out, errText string) error
 	helpFlags   []helpFlagCheck
@@ -35,9 +35,6 @@ type helpFlagCheck struct {
 	integer  int64
 }
 
-// splitHelpFlags maps each flag to the lines of its help block. A line that
-// starts with spaces and -name opens a block; following lines belong to it
-// until the next flag line.
 func splitHelpFlags(text string) map[string]string {
 	re := regexp.MustCompile(`^[ \t]+-([A-Za-z0-9][A-Za-z0-9-]*)(?:[ \t]|$)`)
 	blocks := map[string]string{}

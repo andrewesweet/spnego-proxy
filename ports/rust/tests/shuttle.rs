@@ -1,6 +1,3 @@
-//! Random schedules of a tunnel and its two ends.
-//!
-//! Run with `cargo test --release --features shuttle --test shuttle`.
 #![cfg(feature = "shuttle")]
 
 use std::sync::Arc;
@@ -10,7 +7,6 @@ use shuttle::rand::{Rng, thread_rng};
 use spnego_proxy::tunnel::{Activity, End, Side, Tracked, relay};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 
-/// Sends `data` in random pieces, ends the stream, and returns all that arrived.
 async fn talk(stream: DuplexStream, data: Vec<u8>) -> Vec<u8> {
     let (mut read, mut write) = tokio::io::split(stream);
     let sender = spawn(async move {

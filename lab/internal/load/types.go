@@ -22,77 +22,67 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
 )
 
-// Mode selects the load shape.
 type Mode string
 
 const (
-	ModeS1      Mode = "S1"      // keep-alive GET through a proxy
-	ModeS2      Mode = "S2"      // fresh CONNECT + 64-byte echo
-	ModeS3      Mode = "S3"      // closed-loop 1 MiB body download or upload
-	ModeS4      Mode = "S4"      // bulk bidirectional tunnels to a byte target
-	ModeS5      Mode = "S5"      // idle tunnels opened, held, echoed, then closed
-	ModeS5burst Mode = "S5burst" // many tunnels opened at once
-	ModeS6      Mode = "S6"      // S1 load beside slow readers of large streaming bodies
-	ModeS7      Mode = "S7"      // S1 load stepped through overload and back to 0.5x
+	ModeS1      Mode = "S1"
+	ModeS2      Mode = "S2"
+	ModeS3      Mode = "S3"
+	ModeS4      Mode = "S4"
+	ModeS5      Mode = "S5"
+	ModeS5burst Mode = "S5burst"
+	ModeS6      Mode = "S6"
+	ModeS7      Mode = "S7"
 )
 
-// Config describes one generator run. Zero fields take the defaults in
-// normalize.
 type Config struct {
 	Mode           Mode
-	Target         string // host:port of the proxy or upstream
-	Host           string // Host / absolute-form authority, default "any"
-	ConnectHost    string // CONNECT target authority, default "echo:443"
+	Target         string
+	Host           string
+	ConnectHost    string
 	Rate           float64
 	Duration       time.Duration
-	Conns          int      // S1 persistent connection workers
-	Workers        int      // S2 workers (fresh connection per operation)
-	BodySize       int      // S1 response body bytes
-	Headers        []string // extra field lines on every S1, S3, S6 and S7 request
+	Conns          int
+	Workers        int
+	BodySize       int
+	Headers        []string
 	Timeout        time.Duration
 	Drain          time.Duration
 	Lead           time.Duration
 	QueueCap       int
-	DirectToken    bool // send a unique fake token on the first request of every new socket
-	WarmupRequests int  // S1: requests per persistent connection before the timed schedule
+	DirectToken    bool
+	WarmupRequests int
 	Seed           uint64
-	MaxLateness    time.Duration // skip a slot later than this (0 = never skip)
+	MaxLateness    time.Duration
 	SetGC          bool
-	GCPercent      int // -1 disables GC
+	GCPercent      int
 	Progress       func(Event)
 
-	// S4
-	Tunnels int
-	Bytes   int64
-	Chunk   int
-	// S5
-	IdleTunnels int
-	Hold        time.Duration
-	ProbeSize   int
-	// S3: upload instead of download.
-	Upload bool
-	// S6: slow readers.
-	SlowReaders int
-	SlowRate    int // bytes per second per slow reader
-	SlowBody    int // bytes per slow reader response
-	// S7: phase lengths.
+	Changing *int
+
+	Tunnels       int
+	Bytes         int64
+	Chunk         int
+	IdleTunnels   int
+	Hold          time.Duration
+	ProbeSize     int
+	Upload        bool
+	SlowReaders   int
+	SlowRate      int
+	SlowBody      int
 	StepDuration  time.Duration
 	FinalDuration time.Duration
 
-	// Internal hooks used by S6 to start and stop its background readers.
 	preSchedule  func()
 	postSchedule func()
 	stalls       *stallTracker
 
-	// Tests can run the S1 and S7 clients and server on a virtual clock.
 	dial     func(context.Context, string, time.Duration) (net.Conn, error)
 	waitSlot func(time.Time)
 }
 
-// Event is a phase notification used by the runner (notably S5 memory
-// sampling). Events are streamed one JSON object per line by loadgen.
 type Event struct {
-	Type     string `json:"type"` // always "event"
+	Type     string `json:"type"`
 	Phase    string `json:"phase"`
 	UnixNano int64  `json:"unix_nano"`
 	Tunnels  int    `json:"tunnels"`
@@ -100,7 +90,6 @@ type Event struct {
 	Probed   int    `json:"probed"`
 }
 
-// Errors counts the lab's disjoint failure classes.
 type Errors struct {
 	Connect   int64 `json:"connect"`
 	Status    int64 `json:"status"`
@@ -138,26 +127,20 @@ func (e *Errors) merge(o Errors) {
 	e.BadHash += o.BadHash
 }
 
-// Total is the sum of all error classes.
 func (e Errors) Total() int64 {
 	return e.Connect + e.Status + e.Timeout + e.Reset + e.ShortBody + e.BadHash
 }
 
-// WorkerCPU records one logical connection worker's completed operations.
 type WorkerCPU struct {
 	Worker  int   `json:"worker"`
 	Success int64 `json:"success"`
 }
 
-// ThreadCPU is one OS thread's CPU time from /proc/self/task, sampled at the
-// start and end of a run. This is the generator's own per-worker-thread CPU:
-// one entry for every runtime thread that did work.
 type ThreadCPU struct {
 	ThreadID   int     `json:"thread_id"`
 	CPUSeconds float64 `json:"cpu_seconds"`
 }
 
-// StepResult is one phase of an S7 overload run.
 type StepResult struct {
 	Name            string         `json:"name"`
 	Multiplier      float64        `json:"multiplier"`
@@ -177,7 +160,6 @@ type StepResult struct {
 	AtEnd           S7Where        `json:"at_end"`
 }
 
-// Result is the complete JSON record of one generator run.
 type Result struct {
 	Type                string         `json:"type"`
 	Mode                string         `json:"mode"`
@@ -193,7 +175,7 @@ type Result struct {
 	ProbeStatus         int64          `json:"probe_status"`
 	Success             int64          `json:"success"`
 	Errors              Errors         `json:"errors"`
-	LostTunnels         []LostTunnel   `json:"lost_tunnels,omitempty"` // S2 only
+	LostTunnels         []LostTunnel   `json:"lost_tunnels,omitempty"`
 	WarmupErrors        int64          `json:"warmup_errors"`
 	Missed              int64          `json:"missed"`
 	NotOffered          int64          `json:"not_offered"`
@@ -369,7 +351,6 @@ func (c *Config) normalize() error {
 	return nil
 }
 
-// Run executes one open-loop load run.
 func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
@@ -378,7 +359,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		old := debug.SetGCPercent(cfg.GCPercent)
 		defer debug.SetGCPercent(old)
 	}
-	if len(cfg.Headers) > 0 { // one run per process, so the shared text can change
+	if len(cfg.Headers) > 0 {
 		clientHeaders = defaultHeaders + strings.Join(cfg.Headers, "\r\n") + "\r\n"
 	}
 	cpus, cpuList := allowedCPUs()
@@ -396,7 +377,7 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 	if cfg.SetGC {
 		res.GCPercent = cfg.GCPercent
 	} else {
-		res.GCPercent = 100 // default; callers that disable GC must set SetGC
+		res.GCPercent = 100
 	}
 	startCPU := processCPUSeconds()
 	startThreads := snapshotThreadCPU()
@@ -447,8 +428,8 @@ func snapshotThreadCPU() map[int]float64 {
 		if err != nil {
 			continue
 		}
-		// Fields after the final ')': state is field 3, utime field 14,
-		// stime field 15, so indexes 11 and 12 within the remaining fields.
+		// After the final ')', utime and stime are fields 14 and 15 (indexes 11 and 12
+		// of the rest).
 		end := bytesLastIndexByte(data, ')')
 		if end < 0 || end+2 >= len(data) {
 			continue
@@ -505,7 +486,6 @@ func readThreadCount() int {
 	return 0
 }
 
-// allowedCPUs returns the CPUs that the kernel lets this process use.
 func allowedCPUs() (total int, list string) {
 	data, err := os.ReadFile("/proc/self/status")
 	if err != nil {
@@ -562,7 +542,6 @@ func timevalSeconds(tv syscall.Timeval) float64 {
 	return float64(tv.Sec) + float64(tv.Usec)/1e6
 }
 
-// tokenCounter makes fake direct-upstream tokens unique over process life.
 var tokenCounter atomic.Uint64
 
 func fakeToken() string {
@@ -587,10 +566,9 @@ func dialTCP(ctx context.Context, target string, timeout time.Duration) (net.Con
 	return conn, nil
 }
 
-// dialWithoutACK completes the handshake with the first data and not with an ACK of
-// its own. If both arrive together and two CPUs handle them, Linux can answer with a
-// reset (torvalds/linux commit 1532ed0d0753, in 6.19, 6.12.63 and 6.6.120, repairs most
-// of it). Then the lab would blame the proxy for its own connection.
+// Linux can reset a connection when the handshake's first data and an ACK
+// arrive together on two CPUs. torvalds/linux commit 1532ed0d0753, in 6.19,
+// 6.12.63 and 6.6.120, repairs most of it.
 func dialWithoutACK(ctx context.Context, target string, timeout time.Duration) (net.Conn, error) {
 	var failed error
 	d := net.Dialer{Timeout: timeout, Control: func(_, _ string, c syscall.RawConn) error {

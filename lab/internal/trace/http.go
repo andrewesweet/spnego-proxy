@@ -10,9 +10,8 @@ import (
 	"strings"
 )
 
-// head is one parsed header section.
 type head struct {
-	start  string // first line
+	start  string
 	fields textproto.MIMEHeader
 	status int
 }
@@ -31,8 +30,6 @@ func parseHead(raw string) head {
 	return h
 }
 
-// replies are the header sections that the upstream proxy can send. The names
-// are those of Headers in Tunnel.tla. rest is the content of a 407.
 var replies = map[string]string{
 	"200":      "HTTP/1.1 200 Connection established\r\n\r\n",
 	"200cl":    "HTTP/1.1 200 OK\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 5\r\n\r\n",
@@ -51,20 +48,15 @@ var replies = map[string]string{
 	"407bad":   "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
 	"403":      "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n",
 	"403bad":   "HTTP/1.1 403 Forbidden\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
-	// The end of the connection is the end of this one. No client may see its
-	// Proxy-Authenticate, nor the one of 200cl.
 	"403close": "HTTP/1.1 403 Forbidden\r\nProxy-Authenticate: Negotiate\r\nContent-Type: text/plain\r\n\r\n",
-	// The model has no name of its own for a chunked refusal. It is a 403.
-	"403te": "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
+	"403te":    "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n",
 }
 
-// innerStatus is what an upstream proxy says about itself in Proxy-Status.
 var innerStatus = []string{`edge; details="a, b"`, `"corp proxy"; error=http_request_denied`}
 
 func init() {
 	ps := "Proxy-Status: " + innerStatus[0] + "\r\nProxy-Status: " + innerStatus[1] + "\r\n"
 	form := "HTTP/1.1 403 Forbidden\r\n" + ps + "Content-Type: text/plain\r\nContent-Length: %d\r\n"
-	// One Content-Length that is no number. A lenient parser takes +5 for one.
 	for _, status := range []string{"103 Early Hints", "200 OK", "403 Forbidden", "407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate"} {
 		for name, value := range map[string]string{"nope": "nope", "nope+": "+5"} {
 			replies[status[:3]+name] = "HTTP/1.1 " + status + "\r\nContent-Length: " + value + "\r\n\r\n"
@@ -74,8 +66,6 @@ func init() {
 	replies["403hop"] = form + "Connection: Proxy-Status\r\n\r\n"
 }
 
-// passedMembers are the members of the upstream's Proxy-Status that the client
-// has to see too.
 func passedMembers(reply string) []string {
 	if reply == "403ps" {
 		return innerStatus
@@ -83,10 +73,8 @@ func passedMembers(reply string) []string {
 	return nil
 }
 
-// sized reports whether a refusal announces its length.
 func sized(reply string) bool { return reply == "403" || reply == "403ps" || reply == "403hop" }
 
-// classOf says what a reply is by the table of TUNNEL-5.
 func classOf(reply string) string {
 	switch reply {
 	case "103", "103te":
@@ -101,10 +89,8 @@ func classOf(reply string) string {
 	return "unusable"
 }
 
-// badTargets are the ways in which a request target can break TUNNEL-1.
 var badTargets = []string{"%s", "%s:", "%s:0", "%s:65536", "%s:443x", ":443", "user@%s:443", "http://%s:443/", "%s:+443"}
 
-// request writes the CONNECT of a class.
 func request(class, target string, variant int) string {
 	host, _, _ := strings.Cut(target, ":")
 	extra := ""
@@ -130,8 +116,6 @@ func request(class, target string, variant int) string {
 	return "CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n" + extra + "\r\n"
 }
 
-// proxyStatus reads the last member only. Text in quoted details or in
-// another member is not a parameter of the proxy that sent the answer.
 type proxyStatus struct {
 	before                      []string
 	last, name, cause, received string
@@ -171,12 +155,11 @@ func digest(b string) string {
 	return hex.EncodeToString(sum[:6])
 }
 
-// body reads the content of a refusal at the client.
 type body struct {
-	framing string // length, chunks, close
-	left    int64  // of the length or of the chunk
-	line    []byte // an unfinished chunk line
-	state   int    // chunks: 0 size, 1 data, 2 end of data, 3 trailers
+	framing string
+	left    int64
+	line    []byte
+	state   int
 	content int64
 	whole   bool
 	bad     string
@@ -199,7 +182,6 @@ func newBody(h head) *body {
 	return b
 }
 
-// take returns the content bytes in buf.
 func (b *body) take(buf []byte) []byte {
 	if b.bad != "" {
 		return nil

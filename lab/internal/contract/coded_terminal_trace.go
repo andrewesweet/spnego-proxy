@@ -34,8 +34,6 @@ func runG1TraceEcho(ctx context.Context, cc *CaseContext) error {
 	defer k.Stop()
 	defer p.Stop()
 
-	// Every removed field has a unique synthetic marker. A separate pair
-	// shares a value to distinguish filtering by name from filtering by value.
 	const prefix = "TRACE http://example.com/coded-echo HTTP/1.1\r\n" +
 		"hOsT:  example.com\r\nMax-Forwards: 0\r\nVia: 1.1 previous\r\n" +
 		"Connection: X-Nominated\r\nX-Nominated: preserved\r\n" +
@@ -72,7 +70,6 @@ func checkTraceEcho(addr, request, want string, folded bool) error {
 	if err != nil {
 		return err
 	}
-	// Include the status line, headers and any bytes outside the declared body.
 	if bytes.Contains(raw, []byte("synthetic-hidden-")) {
 		return errors.New("TRACE answer contains a screened marker")
 	}

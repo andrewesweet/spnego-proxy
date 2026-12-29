@@ -8,8 +8,6 @@ import (
 	"time"
 )
 
-// The client of crypto/tls must take every record of the writer, and the data
-// around them must stay whole in both directions.
 func TestTLS13Writer(t *testing.T) {
 	fx, err := newTLSFixtures()
 	if err != nil {

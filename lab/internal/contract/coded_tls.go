@@ -238,7 +238,6 @@ func runTLSUpstreamModes(ctx context.Context, cc *CaseContext) error {
 	}
 	defer up.Close()
 
-	// Custom CA verifies and succeeds.
 	p, err := cc.startProxy(ctx, k, up.Addr, nil, "-upstream-tls", "-upstream-ca", fx.caFile)
 	if err != nil {
 		return err
@@ -258,7 +257,6 @@ func runTLSUpstreamModes(ctx context.Context, cc *CaseContext) error {
 	}
 	_ = p.Stop()
 
-	// Insecure mode skips verification and logs a warning.
 	p, err = cc.startProxy(ctx, k, up.Addr, nil, "-upstream-tls", "-upstream-tls-insecure")
 	if err != nil {
 		return err
@@ -332,7 +330,6 @@ func runTLSInsecureWarning(ctx context.Context, cc *CaseContext) error {
 	if _, err := WaitPseudonym(ctx, p); err != nil {
 		return err
 	}
-	// Give the startup warning a moment to reach the log buffer.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		logs := string(p.Stderr())
@@ -348,8 +345,6 @@ func runTLSInsecureWarning(ctx context.Context, cc *CaseContext) error {
 	}
 }
 
-// runTLSBelow12Refused checks the TLS 1.2 minimum: an upstream that only
-// speaks TLS 1.1 must fail the handshake without receiving an HTTP request.
 func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -371,8 +366,6 @@ func runTLSBelow12Refused(ctx context.Context, cc *CaseContext) error {
 		return err
 	}
 	defer up.Close()
-	// Prove the upstream really completes a TLS 1.1 handshake with the trusted
-	// certificate and right name before expecting the proxy to refuse it.
 	caPEM, err := os.ReadFile(fx.caFile)
 	if err != nil {
 		return err
@@ -428,10 +421,7 @@ func init() {
 	registerCoded(CodedCase{ID: "tls-insecure-warning", Catalogue: "FEAT-CLI-20", Catches: "-upstream-tls-insecure does not log startup warning", Run: runTLSInsecureWarning})
 }
 
-// recordConn captures every byte read by the TLS server from the client so the
-// test can inspect the raw TLS record envelope. In TLS 1.2 the outer record
-// type still tells an alert (21) from application data (23); TLS 1.3 encrypts
-// alerts inside application-data records.
+// In TLS 1.2 the record type still tells an alert (21) from application data (23); TLS 1.3 encrypts alerts inside application-data records.
 type recordConn struct {
 	net.Conn
 	mu  sync.Mutex
@@ -463,7 +453,7 @@ func parseTLSRecordTypes(data []byte) ([]byte, error) {
 			return nil, fmt.Errorf("truncated TLS record header: %d trailing byte(s)", len(data))
 		}
 		typ := data[0]
-		// RFC 8449 allows up to 16 KiB of plaintext plus expansion.
+		// RFC 8449 allows 16 KiB of plaintext plus expansion.
 		if n := int(binary.BigEndian.Uint16(data[3:5])); n > 18432 {
 			return nil, fmt.Errorf("TLS record type %d has implausible length %d", typ, n)
 		} else if len(data) < 5+n {
@@ -476,10 +466,7 @@ func parseTLSRecordTypes(data []byte) ([]byte, error) {
 	return types, nil
 }
 
-// checkCloseNotifyRecords requires the TLS peer's last record before stream
-// end to be an alert (21), after at least one application-data record (23).
-// A bare TCP FIN at a record boundary is accepted by crypto/tls' Read as EOF,
-// so checking only ReadAll would miss a proxy that omits close_notify.
+// crypto/tls reads a bare TCP FIN at a record boundary as EOF, so reading alone misses a missing close_notify.
 func checkCloseNotifyRecords(raw []byte) error {
 	types, err := parseTLSRecordTypes(raw)
 	if err != nil {
@@ -503,8 +490,6 @@ func checkCloseNotifyRecords(raw []byte) error {
 	return nil
 }
 
-// A TCP FIN at a record boundary would otherwise look just like close_notify
-// to crypto/tls. Only a decrypted alert may give the reader an ordinary EOF.
 type requireAlertConn struct{ net.Conn }
 
 func (c requireAlertConn) Read(p []byte) (int, error) {
@@ -570,8 +555,6 @@ func serveTLSTunnel(raw net.Conn, cert tls.Certificate, version uint16) error {
 		return fmt.Errorf("reverse reply: %w", err)
 	}
 	if version == tls.VersionTLS12 {
-		// The client's end must stay at the proxy. Read through the same
-		// buffer as the request, including alerts queued behind its data.
 		_ = c.SetReadDeadline(time.Now().Add(pace))
 		if b, err := br.ReadByte(); err == nil {
 			return fmt.Errorf("unexpected byte %#x before upstream end", b)
@@ -636,8 +619,6 @@ func runTLSTunnelHalfCloseVariant(ctx context.Context, cc *CaseContext, k *env.K
 	if up.Accepted() == 0 {
 		return fmt.Errorf("%s CONNECT succeeded without an upstream connection", label)
 	}
-	// A client FIN can arrive before the upstream has read the proxy's
-	// reply alert. Wait for both observations before judging either.
 	select {
 	case upstreamErr := <-result:
 		if upstreamErr != nil {
@@ -755,9 +736,6 @@ func startStalledTLSUpstream(cert tls.Certificate) (*stalledTLSUpstream, error) 
 					u.mu.Unlock()
 					return
 				}
-				// Stop reading the client side entirely. Keep a slow reverse
-				// trickle flowing so an implementation that lets reverse traffic
-				// refresh the tunnel lifetime stays open and is caught.
 				_ = c.SetDeadline(time.Time{})
 				for {
 					select {
@@ -848,12 +826,7 @@ func runTLSTunnelStalledReader(ctx context.Context, cc *CaseContext) error {
 	if resp.StatusCode != 200 {
 		return fmt.Errorf("CONNECT status: want 200, got %d", resp.StatusCode)
 	}
-	// Give the client its own deadline beyond the test's 10 s bound so a
-	// proxy that never closes fails the bound instead of a client timeout.
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	// Keep the client sending enough to saturate the small upstream receive
-	// buffer and block the proxy's write, while reading the slow reverse
-	// trickle so it does not itself stall.
 	var sentBytes, reverseBytes atomic.Int64
 	writeDone := make(chan error, 1)
 	go func() {

@@ -64,7 +64,6 @@ def sections(number: str) -> dict[str, str]:
 
 
 def compare(words: str, body: str) -> str | None:
-    """Say what is wrong with the quotation, or nothing."""
     parts = [p for p in map(squash, words.split("[...]")) if p]
     if not parts:
         return "empty quotation"
@@ -78,7 +77,6 @@ def compare(words: str, body: str) -> str | None:
             return f"not in the section, or not in this order: {part!r}"
         left_out = body[at:start]
         ends = list(END.finditer(body[at - 2 : start]))
-        # Whole sentences may go. What is left of a sentence must be harmless.
         if ends:
             first, last = ends[0].start() + at - 1, ends[-1].end() + at - 2
             left_out = body[at : max(at, first)] + " | " + body[last:start]

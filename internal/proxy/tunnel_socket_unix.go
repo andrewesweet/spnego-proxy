@@ -4,8 +4,6 @@ package proxy
 
 import "net"
 
-// withSocket calls f with the descriptor of a TCP connection. ok is false if
-// conn is something else.
 func withSocket(conn net.Conn, f func(fd uintptr)) (ok bool, err error) {
 	switch c := conn.(type) {
 	case interface{ Control(func(fd uintptr)) error }:

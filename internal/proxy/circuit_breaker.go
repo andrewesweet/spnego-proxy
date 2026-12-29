@@ -11,32 +11,21 @@ import (
 	gobreaker "github.com/sony/gobreaker/v2"
 )
 
-// Default circuit breaker settings.
 const (
-	// CBConsecutiveFailures is the number of consecutive GetToken failures
-	// before the circuit opens. Three failures avoids tripping on a single
-	// transient error while still reacting quickly to broken credentials.
+	// CBConsecutiveFailures is the number of consecutive GetToken failures before the circuit opens.
 	CBConsecutiveFailures = 3
 
-	// CBTimeout is how long the circuit stays open before allowing a single
-	// probe request (half-open state). 30 seconds gives the operator time
-	// to notice logs and act (e.g. kinit) without holding the circuit open
-	// so long that recovery is delayed.
+	// CBTimeout is how long the circuit stays open before allowing a single probe request.
 	CBTimeout = 30 * time.Second
 )
 
-// CircuitBreakerTokenProvider wraps a TokenProvider with a circuit breaker
-// to reduce account-lockout risk from repeated authentication failures.
-// Calls admitted before the circuit opens and background provider logins
-// remain outside its rejection policy.
+// CircuitBreakerTokenProvider wraps a TokenProvider with a circuit breaker.
 type CircuitBreakerTokenProvider struct {
 	inner     TokenProvider
 	cb        *gobreaker.CircuitBreaker[string]
 	threshold uint32
 	openUntil time.Time
 
-	// One cache acquisition may run. Waiters share failures, but a
-	// successful token belongs only to the caller that requested it.
 	mu     sync.Mutex
 	flight *cacheFlight
 }
@@ -47,11 +36,7 @@ type cacheFlight struct {
 	err   error
 }
 
-// NewCircuitBreakerTokenProvider wraps the given TokenProvider with a circuit
-// breaker. When threshold consecutive GetToken calls fail, the circuit opens
-// and immediately rejects further attempts for timeout. After the timeout, a
-// single probe request is allowed through (half-open); if it succeeds the
-// circuit closes, otherwise it reopens.
+// NewCircuitBreakerTokenProvider wraps the given TokenProvider with a circuit breaker.
 func NewCircuitBreakerTokenProvider(inner TokenProvider, threshold uint32, timeout time.Duration) *CircuitBreakerTokenProvider {
 	if p, ok := inner.(*Gokrb5TokenProvider); ok {
 		// Password mode counts KDC attempts, not token requests.
@@ -78,16 +63,12 @@ func NewCircuitBreakerTokenProvider(inner TokenProvider, threshold uint32, timeo
 	return p
 }
 
-// newCircuitBreakerTokenProvider is the internal constructor that accepts
-// explicit gobreaker.Settings, used by tests to override timeouts.
 func newCircuitBreakerTokenProvider(inner TokenProvider, settings gobreaker.Settings, threshold uint32) *CircuitBreakerTokenProvider {
 	cb := gobreaker.NewCircuitBreaker[string](settings)
 	return &CircuitBreakerTokenProvider{inner: inner, cb: cb, threshold: threshold}
 }
 
 // CircuitBreakerError indicates that the circuit breaker rejected a request.
-// The Unwrap method returns the underlying gobreaker sentinel so callers can
-// further distinguish open vs half-open states with errors.Is if needed.
 type CircuitBreakerError struct{ authError }
 
 func (p *CircuitBreakerTokenProvider) grant(ctx context.Context, old *tokenGrant) (tokenGrant, error) {
@@ -123,11 +104,8 @@ func (p *CircuitBreakerTokenProvider) GetToken() (string, error) {
 	return p.cacheToken(context.Background())
 }
 
-// When a cache lookup succeeds, the followers use the now populated
-// cache to obtain their own authenticators. A waiter leaving does not
-// cancel the lookup or change the breaker count.
 func (p *CircuitBreakerTokenProvider) cacheToken(ctx context.Context) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, attemptTimeout)
 	defer cancel()
 	for {
 		p.mu.Lock()

@@ -1,6 +1,3 @@
-// Package upstream is the fake upstream proxy used under load. It parses HTTP
-// on raw TCP sockets, keeps per-socket authentication state, and serves
-// deterministic-on-seed bodies and CONNECT tunnels from memory.
 package upstream
 
 import (
@@ -20,6 +17,7 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/changing"
 )
 
 const (
@@ -28,13 +26,13 @@ const (
 	ViolLateToken       = "late_token"
 	ViolConnectOnUsed   = "connect_on_used_socket"
 	ViolWrongBody       = "wrong_body"
+	ViolWrongField      = "wrong_field"
 	maxTokenSample      = 64
 	responseHeaderSpace = 512
 	streamChunk         = 256 * 1024
 	blockThreshold      = 25 * time.Millisecond
 )
 
-// Server is the fake upstream proxy.
 type Server struct {
 	Addr string
 
@@ -57,7 +55,7 @@ type Server struct {
 	connects atomic.Int64
 	bytesIn  atomic.Int64
 	bytesOut atomic.Int64
-	sending  atomic.Int64 // bulk writes that go on, see settle
+	sending  atomic.Int64
 
 	blockedWrites atomic.Int64
 	blockedBodies atomic.Int64
@@ -67,9 +65,10 @@ type Server struct {
 	vLate    atomic.Int64
 	vConnect atomic.Int64
 	vBody    atomic.Int64
+	vField   atomic.Int64
+	fields   atomic.Int64
 }
 
-// Stats is a snapshot of server counters.
 type Stats struct {
 	Conns          int64
 	Requests       int64
@@ -79,6 +78,7 @@ type Stats struct {
 	BlockedWrites  int64
 	BlockedBodies  int64
 	DistinctTokens int64
+	ChangingFields int64
 	Violations     map[string]int64
 	TokenSample    []string
 }
@@ -101,7 +101,6 @@ func newTokenSet() *tokenSet {
 	return t
 }
 
-// add records a token hash and reports whether it is new.
 func (t *tokenSet) add(token []byte) bool {
 	sum := sha256.Sum256(token)
 	sh := &t.shards[sum[0]&(tokenShards-1)]
@@ -117,8 +116,6 @@ func (t *tokenSet) add(token []byte) bool {
 	return !seen
 }
 
-// Start listens on addr (127.0.0.1:0 for a free port) and serves the fake
-// upstream proxy.
 func Start(addr string) (*Server, error) {
 	if addr == "" {
 		addr = "127.0.0.1:0"
@@ -150,7 +147,6 @@ func randomUint64() uint64 {
 	return uint64(time.Now().UnixNano()) | 1
 }
 
-// Close stops accepting and closes all active connections.
 func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.closed)
@@ -166,7 +162,6 @@ func (s *Server) Close() error {
 	return nil
 }
 
-// Stats returns current counters.
 func (s *Server) Stats() Stats {
 	s.settle()
 	st := Stats{
@@ -178,6 +173,7 @@ func (s *Server) Stats() Stats {
 		BlockedWrites:  s.blockedWrites.Load(),
 		BlockedBodies:  s.blockedBodies.Load(),
 		DistinctTokens: s.tokens.count.Load(),
+		ChangingFields: s.fields.Load(),
 		Violations:     make(map[string]int64),
 	}
 	if n := s.vMissing.Load(); n != 0 {
@@ -194,6 +190,9 @@ func (s *Server) Stats() Stats {
 	}
 	if n := s.vBody.Load(); n != 0 {
 		st.Violations[ViolWrongBody] = n
+	}
+	if n := s.vField.Load(); n != 0 {
+		st.Violations[ViolWrongField] = n
 	}
 	s.sampMu.Lock()
 	st.TokenSample = append([]string(nil), s.sample...)
@@ -253,6 +252,7 @@ var (
 	hdrProxyAuth  = []byte("Proxy-Authorization")
 	hdrLength     = []byte("Content-Length")
 	hdrConnection = []byte("Connection")
+	hdrChanging   = []byte(changing.Name)
 	schemeNeg     = []byte("Negotiate ")
 	closeWord     = []byte("close")
 )
@@ -321,12 +321,22 @@ func parseLength(b []byte) (int64, bool) {
 	return n, true
 }
 
+func (s *Server) checkField(value []byte, times int, query []byte) {
+	seed, err := strconv.ParseUint(string(bytes.TrimPrefix(query, []byte("seed="))), 10, 64)
+	if times != 1 || err != nil || !changing.Matches(value, seed) {
+		s.vField.Add(1)
+		return
+	}
+	s.fields.Add(1)
+}
+
 func (s *Server) handle(c net.Conn) {
 	br := bufio.NewReaderSize(c, 64*1024)
 	buf := make([]byte, 0, 4096)
 	ioBuf := make([]byte, 32*1024)
 	var blocks bulk.Writer
 	var bulkBuf []byte
+	var field []byte
 
 	used := false
 	for {
@@ -364,6 +374,7 @@ func (s *Server) handle(c net.Conn) {
 		var contentLength int64
 		hasCL := false
 		closeAfter := false
+		fields := 0
 		for {
 			hline, err := readLine(br)
 			if err != nil {
@@ -392,6 +403,9 @@ func (s *Server) handle(c net.Conn) {
 					contentLength = n
 					hasCL = true
 				}
+			case len(name) == len(hdrChanging) && bytes.EqualFold(name, hdrChanging):
+				field = append(field[:0], val...)
+				fields++
 			case bytes.EqualFold(name, hdrConnection):
 				if containsFoldASCII(val, closeWord) {
 					closeAfter = true
@@ -416,7 +430,7 @@ func (s *Server) handle(c net.Conn) {
 				s.vReused.Add(1)
 			} else {
 				s.sampMu.Lock()
-				if len(s.sample) == maxTokenSample { // keep the newest
+				if len(s.sample) == maxTokenSample {
 					s.sample = append(s.sample[:0], s.sample[1:]...)
 				}
 				s.sample = append(s.sample, string(token))
@@ -475,6 +489,9 @@ func (s *Server) handle(c net.Conn) {
 					return
 				}
 				return
+			}
+			if fields > 0 {
+				s.checkField(field, fields, query)
 			}
 			state, ok := seedState(query)
 			if !ok {
@@ -620,9 +637,6 @@ func (s *Server) serveBytes(c net.Conn, bufp *[]byte, n int, state uint64, close
 	return true
 }
 
-// fillStreamRange fills dst with the deterministic stream pattern for
-// absolute offsets off..off+len(dst). It splits by absolute 8-byte block so a
-// slow reader can verify any slice of a body generated in pieces.
 func fillStreamRange(dst []byte, seed uint64, off int64) {
 	for i := 0; i < len(dst); {
 		pos := off + int64(i)
@@ -672,9 +686,6 @@ func (s *Server) serveStream(c net.Conn, n int64, state uint64, closeAfter bool)
 	return true
 }
 
-// writeMonitored counts a write as blocked once it has been in flight for
-// blockThreshold, and keeps counting while it stays blocked. A body response
-// whose write is still blocked at a snapshot therefore ticks during the run.
 func (s *Server) writeMonitored(c net.Conn, b []byte, body *atomic.Bool) (int, error) {
 	done := make(chan struct{})
 	go func() {

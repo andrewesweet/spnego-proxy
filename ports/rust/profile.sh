@@ -20,7 +20,6 @@ build() { # FLAG
         cargo build --release --locked
 }
 
-# The names of the crates with the most functions, in the profile or in a program.
 crates() {
     grep -oE 'Cs[0-9A-Za-z]+_(12spnego_proxy|5tokio)' | sort | uniq -c | sort -rn |
         awk '!seen[substr($2, length($2) - 5)]++ { print $2 }' | sort

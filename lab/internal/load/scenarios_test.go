@@ -260,8 +260,6 @@ func TestS6NoticesCorruptStream(t *testing.T) {
 }
 
 func TestS7StepsAndRecovery(t *testing.T) {
-	// A pause on the host can swallow a whole 50 ms step. Drive the
-	// scheduler and the server with the same clock as the stall cases.
 	synctest.Test(t, func(t *testing.T) {
 		srv := &scServer{delay: time.Millisecond}
 		cfg := baseConfig(ModeS7, "pipe:0")
@@ -402,7 +400,6 @@ func TestS7NotOfferedIsSeparateFromProxyErrors(t *testing.T) {
 		t.Fatalf("no not_offered arrivals: total=%d steps=%+v", res.NotOffered, res.Steps)
 	}
 	if res.Errors.Connect != 0 && res.NotOffered != 0 {
-		// Both may occur on a busy host; the counts must stay separate.
 		if res.Errors.Total() < res.Errors.Connect {
 			t.Fatalf("error total excludes classes: %+v", res.Errors)
 		}
@@ -460,11 +457,9 @@ func TestS7RecoveryRule(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		probes = append(probes, mk(time.Duration(i)*20*time.Millisecond, 2*time.Millisecond, true))
 	}
-	// baseline ends at 400ms, overload ends at 800ms
 	for i := 20; i < 40; i++ {
 		probes = append(probes, mk(time.Duration(i)*20*time.Millisecond, 8*time.Millisecond, true))
 	}
-	// ten good probes after overload end
 	for i := 40; i < 50; i++ {
 		probes = append(probes, mk(time.Duration(i)*20*time.Millisecond, 2*time.Millisecond, true))
 	}
@@ -474,7 +469,6 @@ func TestS7RecoveryRule(t *testing.T) {
 	if !rec || ms != 180 {
 		t.Fatalf("recovery = %v %g ms, want true 180 ms", rec, ms)
 	}
-	// a failed probe resets the run of ten
 	probes[45].ok = false
 	rec, ms = s7Recovery(probes, base, baseEnd, overEnd, 2*time.Second)
 	if rec {

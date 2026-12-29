@@ -15,12 +15,10 @@ import (
 	"time"
 )
 
-// ConnScript is a sequence of raw TCP steps run for one accepted connection.
 type ConnScript struct {
 	Steps []UpstreamStep `json:"steps"`
 }
 
-// UpstreamStep is one scripted upstream/origin action.
 type UpstreamStep struct {
 	Op       string         `json:"op"`
 	Text     string         `json:"text,omitempty"`
@@ -34,7 +32,7 @@ type UpstreamStep struct {
 }
 
 type RequestExpect struct {
-	FreshToken  bool           `json:"fresh_token,omitempty"` // check the authenticator against earlier marked requests
+	FreshToken  bool           `json:"fresh_token,omitempty"`
 	Method      string         `json:"method,omitempty"`
 	Target      string         `json:"target,omitempty"`
 	TargetOneOf []string       `json:"target_one_of,omitempty"`
@@ -46,9 +44,8 @@ type RequestExpect struct {
 }
 
 type HeaderExpect struct {
-	Name   string `json:"name"`
-	Absent bool   `json:"absent,omitempty"`
-	// Optional accepts a missing field. A field that is there is still checked.
+	Name          string   `json:"name"`
+	Absent        bool     `json:"absent,omitempty"`
 	Optional      bool     `json:"optional,omitempty"`
 	Present       *bool    `json:"present,omitempty"`
 	Value         *string  `json:"value,omitempty"`
@@ -58,17 +55,15 @@ type HeaderExpect struct {
 	ValueRegex    string   `json:"value_regex,omitempty"`
 	Values        []string `json:"values,omitempty"`
 	Count         *int     `json:"count,omitempty"`
-	// ReceivedNow wants the time at which the proxy received the message.
-	ReceivedNow bool `json:"received_now,omitempty"`
+	ReceivedNow   bool     `json:"received_now,omitempty"`
 }
 
-// Vars are runtime placeholders substituted into case bytes and assertions.
 type Vars struct {
 	Pseudonym    string
 	UpstreamPort string
 	TargetPort   string
 	ProxyAddr    string
-	SentAt       time.Time // when the client sent its last bytes
+	SentAt       time.Time
 }
 
 func (v Vars) expand(s string) string {
@@ -85,8 +80,6 @@ func (v Vars) expand(s string) string {
 	return out
 }
 
-// matchExpected compares an actual string with an expected template. The
-// {{token}} placeholder matches any non-empty base64 SPNEGO token.
 func matchExpected(vars Vars, expected, actual string) bool {
 	exp := vars.expand(expected)
 	if strings.Contains(exp, "{{token}}") {
@@ -188,8 +181,7 @@ func (h HeaderExpect) check(fields []HeaderField, vars Vars) error {
 	return nil
 }
 
-// checkReceivedNow wants an IMF-fixdate between the two times. The date has
-// whole seconds, so it may be up to one second early.
+// The HTTP date has whole seconds, so it may be up to one second early.
 func checkReceivedNow(value string, from, to time.Time) error {
 	date, err := http.ParseTime(value)
 	if err != nil || date.Format(http.TimeFormat) != value {
@@ -276,8 +268,6 @@ func checkRequest(m *Message, exp *RequestExpect, vars Vars) error {
 	return nil
 }
 
-// ScriptedServer is a raw TCP listener that runs one ConnScript per accepted
-// connection. It is entirely local to the contract runner.
 type ScriptedServer struct {
 	name    string
 	ln      net.Listener
@@ -288,7 +278,7 @@ type ScriptedServer struct {
 
 	mu        sync.Mutex
 	accepted  int
-	tokens    []string // marked requests, checked once all scripts finish
+	tokens    []string
 	errs      []string
 	conns     map[net.Conn]struct{}
 	wg        sync.WaitGroup
@@ -298,9 +288,6 @@ type ScriptedServer struct {
 	timeout   time.Duration
 }
 
-// setupMu serialises port allocation and binding across parallel cases so a
-// freed temporary port from one case cannot be grabbed by another case's
-// listener before the first case's proxy binds it.
 var setupMu sync.Mutex
 
 func StartScripted(name string, scripts []ConnScript, vars Vars) (*ScriptedServer, error) {
@@ -389,8 +376,6 @@ func (s *ScriptedServer) runConn(conn net.Conn, idx int, script ConnScript) {
 	br := bufio.NewReader(conn)
 	for stepIdx, st := range script.Steps {
 		if err := s.runStep(conn, br, st); err != nil {
-			// A proxy may reset a 407 connection with the body unread. If
-			// the reset won the race, still check for buffered extra bytes.
 			if st.Op == "half_close" && errors.Is(err, syscall.ENOTCONN) &&
 				stepIdx+1 < len(script.Steps) && script.Steps[stepIdx+1].Op == "expect_closed" {
 				continue
@@ -570,8 +555,6 @@ func stepBytes(text, b64 string, vars Vars) ([]byte, error) {
 	return []byte(vars.expand(text)), nil
 }
 
-// Finish closes the listener, waits up to grace for every expected script to
-// finish, and returns all script/connection errors.
 func (s *ScriptedServer) Finish(grace time.Duration) []string {
 	s.awaitAccepts(time.Second)
 	s.closeOnce.Do(func() {
@@ -606,9 +589,8 @@ func (s *ScriptedServer) Finish(grace time.Duration) []string {
 	return append([]string(nil), s.errs...)
 }
 
-// awaitAccepts waits for the connections that the scripts expect. The kernel can
-// have completed one that Accept has not returned yet, because the proxy need
-// not wait for its peer; closing the listener now would lose it.
+// The kernel can complete a connection before Accept returns it; closing the
+// listener would lose it.
 func (s *ScriptedServer) awaitAccepts(limit time.Duration) {
 	for deadline := time.Now().Add(limit); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
 		s.mu.Lock()
@@ -625,7 +607,6 @@ func (s *ScriptedServer) awaitAccepts(limit time.Duration) {
 	}
 }
 
-// Close is idempotent cleanup for early failures.
 func (s *ScriptedServer) Close() {
 	_ = s.Finish(time.Second)
 }

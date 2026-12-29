@@ -60,8 +60,6 @@ func findRoot() (string, error) {
 	return "", errors.New("bench: cannot locate repository root containing lab/contestants")
 }
 
-// BuildHelpers builds loadgen and upstreamd into dir. The binaries are small
-// and use only the standard library.
 func BuildHelpers(ctx context.Context, root, dir string) (loadgen, upstreamd string, err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", "", err
@@ -70,7 +68,7 @@ func BuildHelpers(ctx context.Context, root, dir string) (loadgen, upstreamd str
 	upstreamd = filepath.Join(dir, "upstreamd")
 	labDir := filepath.Join(root, "lab")
 	build := func(out, pkg string) error {
-		// Equal sources give equal files in every checkout, so that a report can compare them.
+		// -trimpath and -buildvcs=false make equal sources give equal binaries in every checkout.
 		cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-buildvcs=false", "-o", out, pkg)
 		cmd.Dir = labDir
 		outBytes, err := cmd.CombinedOutput()
@@ -114,8 +112,7 @@ func commandVersion(ctx context.Context, root, name string, args ...string) stri
 	return line
 }
 
-// compilerVersion asks in the directory of the contestant. Its files choose the
-// compiler that builds it, and that need not be the default one of the machine.
+// A contestant's own directory chooses its compiler, which need not be the machine default.
 func compilerVersion(ctx context.Context, root, contestant, name string, args ...string) string {
 	c, err := env.LoadContestant(contestant)
 	if err != nil {
@@ -124,8 +121,6 @@ func compilerVersion(ctx context.Context, root, contestant, name string, args ..
 	return commandVersion(ctx, filepath.Join(root, c.Dir), name, args...)
 }
 
-// labRevision names the source of this program, not the checkout it runs in.
-// Where the build recorded no clean revision, the checksum of the file does.
 func labRevision() string {
 	var settings []debug.BuildSetting
 	if info, ok := debug.ReadBuildInfo(); ok {
@@ -168,6 +163,9 @@ func collectVersions(ctx context.Context, root string) (string, map[string]strin
 		"git":    commandVersion(ctx, root, "git", "--version"),
 		"net":    cmp.Or(os.Getenv("LAB_NET"), "host"),
 	}
+	if pin, ok, err := env.PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), "goose"); err == nil && ok {
+		versions["goose"] = compilerVersion(ctx, root, "goose", "sh", "-c", pin.Run)
+	}
 	return labRevision(), versions
 }
 
@@ -204,6 +202,7 @@ type upstreamStatsData struct {
 	BlockedWrites  int64            `json:"BlockedWrites"`
 	BlockedBodies  int64            `json:"BlockedBodies"`
 	DistinctTokens int64            `json:"DistinctTokens"`
+	ChangingFields int64            `json:"ChangingFields"`
 	Violations     map[string]int64 `json:"Violations"`
 	TokenSample    []string         `json:"TokenSample"`
 }
@@ -217,11 +216,12 @@ type upSnapshot struct {
 	BlockedWrites int64
 	BlockedBodies int64
 	Violations    int64
+	Fields        int64
 	CPUSeconds    float64
 	Threads       int
 	CPUsAllowed   int
 	CPUList       string
-	Tokens        []string // the newest first tokens seen
+	Tokens        []string
 }
 
 type upstreamProc struct {
@@ -336,6 +336,7 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 		BlockedWrites: body.Stats.BlockedWrites,
 		BlockedBodies: body.Stats.BlockedBodies,
 		Violations:    viol,
+		Fields:        body.Stats.ChangingFields,
 		CPUSeconds:    body.CPUSeconds,
 		Threads:       body.Threads,
 		CPUsAllowed:   body.CPUsAllowed,
@@ -349,8 +350,8 @@ type runner struct {
 	genPID       int
 	cpus         helperCPUs
 	up           *upstreamProc
-	upBulk       *upstreamProc // the one for S4, if that has CPUs of its own
-	genCPUList   string        // the CPUs that the helpers of the last run had
+	upBulk       *upstreamProc
+	genCPUList   string
 	upCPUList    string
 	loadgenBin   string
 	upstreamdBin string
@@ -363,8 +364,6 @@ type runner struct {
 	winNote      string
 }
 
-// end ends a proxy. With Options.Terminate it gets the signal to stop first and time
-// to end by itself, so that a profiler can write its file.
 func (r *runner) end(proxy *env.Proxy) {
 	if r.opts.Terminate {
 		if err := proxy.Signal(syscall.SIGTERM); err == nil {
@@ -376,7 +375,7 @@ func (r *runner) end(proxy *env.Proxy) {
 	_ = proxy.Stop()
 }
 
-// terminateWait is longer than the drain timeout, which is 30 s by default.
+// Longer than the proxy's 30 s default drain timeout.
 const terminateWait = 40 * time.Second
 
 func (r *runner) progressf(format string, args ...any) {
@@ -386,7 +385,7 @@ func (r *runner) progressf(format string, args ...any) {
 func loadgenArgs(cfg load.Config) []string {
 	procs := "4"
 	if cfg.Mode == load.ModeS4 {
-		procs = "0" // one for each of its CPUs, or its share would hide a full generator
+		procs = "0"
 	}
 	args := []string{
 		"-mode", string(cfg.Mode),
@@ -420,6 +419,9 @@ func loadgenArgs(cfg load.Config) []string {
 	}
 	for _, h := range cfg.Headers {
 		args = append(args, "-header", h)
+	}
+	if cfg.Changing != nil {
+		args = append(args, "-changing", strconv.Itoa(*cfg.Changing))
 	}
 	if cfg.DirectToken {
 		args = append(args, "-direct-token")
@@ -510,7 +512,6 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 	return result, nil
 }
 
-// counterSnapshot is the CPU view of all four actors read at one moment.
 type counterSnapshot struct {
 	proxy    env.Usage
 	upstream upSnapshot
@@ -520,7 +521,6 @@ type counterSnapshot struct {
 	at       time.Time
 }
 
-// snapshotCounters reads proxy, generator, upstream and guest CPU together.
 func (r *runner) snapshotCounters(ctx context.Context, proxy *env.Proxy) (counterSnapshot, error) {
 	start := time.Now()
 	var s counterSnapshot
@@ -549,7 +549,6 @@ func (r *runner) snapshotCounters(ctx context.Context, proxy *env.Proxy) (counte
 	return s, nil
 }
 
-// measure wraps one fresh-proxy generator run and returns the raw pieces.
 type measurement struct {
 	gen           *load.Result
 	proxy         *env.Proxy
@@ -559,14 +558,14 @@ type measurement struct {
 	upAfter       upSnapshot
 	wall          float64
 	elapsed       time.Duration
-	labCPU        float64 // busy CPU of the whole guest less that of outside processes
+	labCPU        float64
 	genCPU        float64
 	systemCPU     float64
 	unassignedCPU float64
 	counterRead   time.Duration
-	genPeak       float64 // cores in the busiest interval, if measureOpts.peaks
+	genPeak       float64
 	upPeak        float64
-	steps         []stepCPU // for measureOpts.steps
+	steps         []stepCPU
 }
 
 type measureOpts struct {
@@ -574,7 +573,7 @@ type measureOpts struct {
 	extraArgs []string
 	warmup    int
 	peaks     bool
-	steps     []time.Duration // the lengths of the steps, to read the CPU of each
+	steps     []time.Duration
 	onEvent   func(load.Event, *env.Proxy)
 }
 
@@ -745,8 +744,6 @@ func singleGET(ctx context.Context, addr, target string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-// keepAliveGETs opens n connections, performs one 256-byte GET on each, reads
-// the whole response, and returns the open connections.
 func keepAliveGETs(ctx context.Context, addr string, n int) ([]net.Conn, error) {
 	conns := make([]net.Conn, 0, n)
 	cleanup := func() {

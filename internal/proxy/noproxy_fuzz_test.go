@@ -7,22 +7,7 @@ import (
 	"testing"
 )
 
-// scopeNoProxyForDifferential filters a raw comma-separated no-proxy pattern
-// list down to only the pattern forms whose match semantics are simple and
-// unambiguous enough to re-derive independently from the documented NO_PROXY
-// contract:
-//
-//   - leading-dot domain suffix (".corp.com")
-//   - bare IP literal ("10.0.0.5", "::1")
-//   - CIDR ("10.0.0.0/8", "fd00::/8")
-//
-// Excluded (still exercised by the no-panic check, never the differential):
-//   - bare hostnames ("corp.com") — the de-facto NO_PROXY rule treats these as
-//     suffix-capable; this matcher treats them as exact-only. By design.
-//   - "*" and "*.corp.com" wildcards — not part of the portable contract.
-//
-// Returns the filtered list and whether any usable token survived.
-func scopeNoProxyForDifferential(raw string) (string, bool) {
+func patternsTheReferenceKnows(raw string) (string, bool) {
 	var kept []string
 	for tok := range strings.SplitSeq(raw, ",") {
 		tok = strings.TrimSpace(tok)
@@ -51,13 +36,6 @@ func isParsablePrefix(s string) bool {
 	return err == nil
 }
 
-// canonicalHost mirrors the documented host-extraction contract of
-// NoProxyMatcher.Match ("host with or without a port", IPv6 brackets stripped,
-// case-insensitive). The differential deliberately shares this extraction step
-// with production: host extraction is NOT what is being differentially tested
-// (the one extraction bug — bracketed IPv6 without a port — is already fixed
-// and pinned by a regression seed). What IS independently re-derived is the
-// rule classification + matching logic in referenceNoProxyBypass.
 func canonicalHost(raw string) string {
 	h := raw
 	if x, _, err := net.SplitHostPort(h); err == nil {
@@ -68,9 +46,6 @@ func canonicalHost(raw string) string {
 	return strings.ToLower(h)
 }
 
-// differentiableHost reports whether h (already canonicalised) is a well-formed
-// IP literal or a clean DNS-charset name, so that the scoped rule grammar has
-// unambiguous semantics. Pathological non-authorities are not asserted on.
 func differentiableHost(h string) bool {
 	if h == "" {
 		return false
@@ -89,15 +64,7 @@ func differentiableHost(h string) bool {
 	return true
 }
 
-// referenceNoProxyBypass is an independent, clean-room implementation of the
-// NO_PROXY bypass decision for the scoped grammar only, given an
-// already-canonical host. It does NOT reuse production's rule structs or
-// classify chain: a divergence indicates a bug in noproxy.go's classification
-// or matching, not a shared assumption.
-//
-// golang.org/x/net/http/httpproxy is deliberately NOT used as the oracle: it
-// transitively imports golang.org/x/net/idna -> golang.org/x/text, which would
-// add a new dependency to a security-sensitive proxy that otherwise has none.
+// golang.org/x/net/http/httpproxy is not the oracle: it pulls in golang.org/x/text as a new dependency.
 func referenceNoProxyBypass(scoped, host string) bool {
 	hostIP, _ := netip.ParseAddr(host)
 	for tok := range strings.SplitSeq(scoped, ",") {
@@ -127,14 +94,6 @@ func referenceNoProxyBypass(scoped, host string) bool {
 	return false
 }
 
-// FuzzNoProxyMatch is the highest-value fuzz target: a NoProxyMatcher.Match
-// that returns true when it should return false causes a request to bypass
-// the authenticated upstream proxy entirely (direct dial, no SPNEGO).
-//
-// Assertions:
-//  1. Match never panics for ANY (patterns, host) input.
-//  2. For the differentially-sound grammar and a well-formed host, the bypass
-//     decision must agree with an independent re-derivation of the contract.
 func FuzzNoProxyMatch(f *testing.F) {
 	f.Add(".corp.com", "foo.corp.com")
 	f.Add(".corp.com", "corp.com")
@@ -152,12 +111,9 @@ func FuzzNoProxyMatch(f *testing.F) {
 	f.Add("fd00::/8", "[fd00::1]:443")
 
 	f.Fuzz(func(t *testing.T, rawPatterns, rawHost string) {
-		// (1) Unconditional no-panic check on the full, unrestricted grammar.
 		_, _ = NewNoProxyMatcher(rawPatterns).Match(rawHost)
 
-		// (2) Sound differential, restricted to the congruent grammar and a
-		// well-formed host.
-		scoped, ok := scopeNoProxyForDifferential(rawPatterns)
+		scoped, ok := patternsTheReferenceKnows(rawPatterns)
 		if !ok {
 			return
 		}

@@ -14,10 +14,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// Library-4 cases for contract v2.3.4: a KDC error reply is not a connection
-// failure, failover keeps one attempt's place in the breaker count, and it
-// keeps the original deadline L.
-
 const (
 	libraryAttemptLimit     = 30 * time.Second
 	libraryAttemptTolerance = time.Second
@@ -49,7 +45,6 @@ func libraryLoopback(port int) string {
 	return net.JoinHostPort(net.IPv4(127, 0, 0, 1).String(), strconv.Itoa(port))
 }
 
-// librarySetKDCList replaces the single kdc line with a list for the client.
 func librarySetKDCList(k *env.KDC, addrs []string) error {
 	data, err := os.ReadFile(k.Krb5Conf)
 	if err != nil {
@@ -111,8 +106,6 @@ func libraryCloseRelays(relays []*env.KDCProxy) {
 	}
 }
 
-// Both times are measured from the first AS message. A zero other
-// means only one relay was contacted, regardless of copies.
 type errorTiming struct{ answer, other time.Duration }
 
 func judgeErrorTiming(a, b errorTiming) error {
@@ -124,7 +117,6 @@ func judgeErrorTiming(a, b errorTiming) error {
 		if a.other < a.answer && b.other < b.answer {
 			return nil
 		}
-		// A fixed resend timer need not depend on either answer.
 		if (a.other - b.other).Abs() <= margin {
 			return nil
 		}
@@ -144,8 +136,6 @@ func libraryFailoverDeadlineError(elapsed time.Duration) error {
 	return nil
 }
 
-// Move the release of error 6 without crossing the short reference
-// variant's 350 ms timeout. The client profile names no primary.
 func libraryKDCFailoverError(ctx context.Context, cc *CaseContext) error {
 	var trials [2]errorTiming
 	for i, d := range []time.Duration{60 * time.Millisecond, 260 * time.Millisecond} {
@@ -205,9 +195,6 @@ func observeKDCError(ctx context.Context, cc *CaseContext, delay time.Duration, 
 	return libraryRefusal(m, k)
 }
 
-// libraryKDCFailoverCount lists two refused ports and sets the breaker
-// threshold to two. One request fails over inside one attempt, so its count
-// stays at one and its refusal waits one second. A second request opens it.
 func libraryKDCFailoverCount(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
@@ -259,11 +246,6 @@ func libraryKDCFailoverCount(ctx context.Context, cc *CaseContext) error {
 	return nil
 }
 
-// libraryKDCFailoverDeadline lists a blackholed connection and a KDC that
-// withholds its answer. The dial to the blackhole fails at the proxy's own
-// per-address timeout, after which it can try the second KDC. The attempt must
-// still end within L=30s plus tolerance from the request, not start a new L
-// after the connection failure. A proxy that ends earlier is allowed.
 func libraryKDCFailoverDeadline(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {

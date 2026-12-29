@@ -1,9 +1,3 @@
-// Command traceref is a small proxy that keeps the rules of lab/spec/rules, and
-// with -fault breaks one of them on purpose. With -variant it keeps them in
-// another way. It exists only to test `lab trace`: the tool must accept it
-// without a fault, whatever the variant, and reject it with one. It takes the
-// flags of the real proxies. It knows CONNECT, and other
-// requests with at most a Content-Length.
 package main
 
 import (
@@ -34,7 +28,6 @@ import (
 	"unsafe"
 )
 
-// Faults that -fault can plant, and the rule that each breaks.
 var faults = map[string]string{
 	"refusal-stale":       "TUNNEL-9: fails to restart F when a blocked refusal makes progress",
 	"refusal-wait":        "TUNNEL-9: never times out a blocked refusal",
@@ -45,6 +38,7 @@ var faults = map[string]string{
 	"error-failover":      "LIBRARY-4: treats a KDC error reply as a connection failure",
 	"head-no-clock":       "TUNNEL-16: ignores the write clock for the agreement",
 	"head-stale":          "TUNNEL-16: passing part of the agreement does not restart the write clock",
+	"head-idle":           "TUNNEL-16: passing part of the agreement restarts the idle clock",
 	"head-abort":          "TUNNEL-4: abandons the held agreement on far abort",
 	"empty-refresh":       "BREAKER-6: starts a refresh that can replace nothing",
 	"expiry-again":        "BREAKER-16: gives a cold request a second attempt after expiry",
@@ -176,7 +170,6 @@ var faults = map[string]string{
 	"plain-again":        "BREAKER-16: sends a GET again after a 407",
 }
 
-// Variants that -variant can choose, and the freedom that each uses.
 var variants = map[string]string{
 	"buffer-get":    "TUNNEL-4: queues the last 256 KiB of a GET ahead of a pipelined CONNECT answer",
 	"no-ack":        "TUNNEL-15, 16: cannot ask its TCP for acknowledgements, and waits for F",
@@ -209,16 +202,16 @@ type config struct {
 type server struct {
 	config
 	tls  *tls.Config
-	stop chan struct{} // closed by the signal to stop
-	dead chan struct{} // closed at D
+	stop chan struct{}
+	dead chan struct{}
 	busy sync.WaitGroup
-	cuts sync.Map // clients whose refusal is not whole yet
+	cuts sync.Map
 
-	tunnels       sync.Map     // the open ones, by exchange
-	watched       atomic.Int64 // how many of them there are
-	moved         atomic.Int64 // when one of them passed on a byte, for the busy-clocks fault
+	tunnels       sync.Map
+	watched       atomic.Int64
+	moved         atomic.Int64
 	places, slots chan struct{}
-	turned        atomic.Bool // for the full-next fault
+	turned        atomic.Bool
 	log           *slog.Logger
 }
 
@@ -407,21 +400,16 @@ func main() {
 	s.busy.Wait()
 }
 
-// free gives the place of a client back, once.
 func (x *exchange) free() {
 	if x.s.places != nil && !x.freed.Swap(true) {
 		<-x.s.places
 	}
 }
 
-// overlooksClocks reports whether a proxy with the busy-clocks fault is too busy
-// for its clocks.
 func (s *server) overlooksClocks() bool {
 	return s.fault == "busy-clocks" && time.Since(time.Unix(0, s.moved.Load())) < 100*time.Millisecond
 }
 
-// drainsTLS12 reports whether a client connection is left of a tunnel that a
-// TLS 1.2 upstream has ended.
 func (s *server) drainsTLS12() bool {
 	var found bool
 	s.tunnels.Range(func(key, _ any) bool {
@@ -434,8 +422,6 @@ func (s *server) drainsTLS12() bool {
 	return found
 }
 
-// deadline is D: every connection that is left is closed, and that of a cut
-// tunnel is reset.
 func (s *server) deadline() {
 	for s.overlooksClocks() || s.fault == "tls12-outlive" && s.drainsTLS12() {
 		time.Sleep(5 * time.Millisecond)
@@ -445,8 +431,6 @@ func (s *server) deadline() {
 		_ = conn.(*net.TCPConn).SetLinger(0)
 		return true
 	})
-	// The copies of a busy tunnel hold its lock most of the time, so each tunnel
-	// waits for its own.
 	var ending sync.WaitGroup
 	s.tunnels.Range(func(key, _ any) bool {
 		ending.Go(func() { s.cutAtD(key.(*exchange)) })
@@ -456,8 +440,6 @@ func (s *server) deadline() {
 	os.Exit(0)
 }
 
-// over reports whether D has passed. The copies stop then: with hundreds of busy
-// tunnels each cut would wait for all of them.
 func (s *server) over() bool {
 	select {
 	case <-s.dead:
@@ -495,10 +477,7 @@ func (s *server) stopped() bool {
 	}
 }
 
-// aborted reports whether the kernel has an error for a connection. It neither
-// reads nor takes the error away, so it works while a buffer is full. The state
-// of the socket would not do: after both ends it is closed too, and the last
-// bytes may still wait in it.
+// Reports a pending kernel socket error without consuming it, so it works while a buffer is full. Socket state cannot be used because a closed socket can still hold unsent bytes.
 func aborted(c *net.TCPConn) bool {
 	sc, err := c.SyscallConn()
 	if err != nil {
@@ -518,12 +497,11 @@ func aborted(c *net.TCPConn) bool {
 	return bad || err != nil
 }
 
-// eofConn tells a FIN without close_notify, which crypto/tls reports as a
-// proper end, from that end.
+// Distinguishes a TCP FIN without close_notify from a clean TLS shutdown; crypto/tls reports both as io.EOF.
 type eofConn struct {
 	net.Conn
 	eof  atomic.Bool
-	woke func() // tls-wakes: octets have come
+	woke func()
 }
 
 func (c *eofConn) Read(p []byte) (int, error) {
@@ -537,19 +515,17 @@ func (c *eofConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// peer is one side of an exchange with everything read from it and not yet
-// passed on.
 type peer struct {
 	raw  *net.TCPConn
 	conn net.Conn
 	r    io.Reader
 
-	below *eofConn // under TLS
+	below *eofConn
 
 	held     []byte
-	ended    bool // its end of sending was read
-	gone     bool // it has aborted
-	finished bool // the proxy has ended its sending to it
+	ended    bool
+	gone     bool
+	finished bool
 	closed   bool
 }
 
@@ -584,8 +560,7 @@ func (p *peer) reset() {
 	}
 }
 
-// dead reports whether an end that was read is what a reset leaves. A write that
-// fails takes the error away, and the next read then says EOF.
+// A failed write consumes the socket error, so the next read reports EOF.
 func (p *peer) dead() bool {
 	sc, err := p.raw.SyscallConn()
 	if err != nil {
@@ -601,7 +576,6 @@ func (p *peer) dead() bool {
 	return info[0] == closed && !p.finished
 }
 
-// unsent returns the bytes that the peer's TCP has not acknowledged.
 func (p *peer) unsent() int {
 	sc, err := p.raw.SyscallConn()
 	if err != nil {
@@ -615,7 +589,6 @@ func (p *peer) unsent() int {
 	return int(n)
 }
 
-// exchange is one client session, ending at the latest with a CONNECT.
 type exchange struct {
 	s      *server
 	mu     sync.Mutex
@@ -623,40 +596,38 @@ type exchange struct {
 	client *peer
 	far    *peer
 	open   bool
-	last   time.Time     // of any progress in the tunnel
-	wrote  [2]time.Time  // start of the write clocks: up, down
-	left   chan struct{} // closed when the client has aborted
+	last   time.Time
+	wrote  [2]time.Time
+	left   chan struct{}
 
-	// Set only while processing a complete non-CONNECT request.
-	pendingGET       string // unread by the client, queued before the next response
-	idlePlain        *peer  // authenticated upstream, only used by serve
+	pendingGET       string
+	idlePlain        *peer
 	canReuse         bool
 	reusedAfterError bool
-	noBody           bool // the answer to a HEAD ends at its head
+	noBody           bool
 
-	had     credential    // of the last transmission
-	halt    chan struct{} // closed with left, and when S has passed
+	had     credential
+	halt    chan struct{}
 	halted  bool
-	late    bool   // S has passed before the outcome
-	settled bool   // the outcome is known, so S has no say any more
-	target  string // as the client wrote it
-	stage   string // what S would name
+	late    bool
+	settled bool
+	target  string
+	stage   string
 	setup   *time.Timer
 	freed   atomic.Bool
 
-	reason string    // why the tunnel ended
-	cut    time.Time // when that was
-	head   bool      // the 2xx is not passed on yet
-	busy   [2]bool   // a write is running: up, down
+	reason string
+	cut    time.Time
+	head   bool
+	busy   [2]bool
 	passed [2]int64
 
-	stalled [2]int64 // for slow-relay
-	sample  []byte   // for log-payload
+	stalled [2]int64
+	sample  []byte
 	got     [2]int64
 	logged  chan struct{}
 }
 
-// stopWork ends whatever the exchange waits for. The lock is held.
 func (x *exchange) stopWork() {
 	if !x.halted {
 		x.halted = true
@@ -664,7 +635,6 @@ func (x *exchange) stopWork() {
 	}
 }
 
-// admit starts S.
 func (x *exchange) admit() {
 	if x.s.setup <= 0 || x.s.fault == "no-setup" || x.setup != nil {
 		return
@@ -679,7 +649,6 @@ func (x *exchange) admit() {
 	})
 }
 
-// settle ends S. It returns false if S or the client was first.
 func (x *exchange) settle() bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -713,8 +682,6 @@ func (s *server) serve(x *exchange) {
 	if s.read > 0 || s.fault == "zero-read" {
 		_ = c.SetReadDeadline(time.Now().Add(s.read))
 	}
-	// Stop also wakes an idle client whose place was granted just
-	// before the signal. An admitted exchange keeps its own clocks.
 	ready := make(chan struct{})
 	go func() {
 		select {
@@ -735,7 +702,6 @@ func (s *server) serve(x *exchange) {
 	if err != nil {
 		return
 	}
-	// A read buffer of its own would hold bytes that an abort then loses.
 	rest, _ := br.Peek(br.Buffered())
 	x.client.r = io.MultiReader(bytes.NewReader(slices.Clone(rest)), s.urgent(c))
 	if s.stopped() {
@@ -779,7 +745,6 @@ func (s *server) serve(x *exchange) {
 	parts := strings.Split(line, " ")
 	x.noBody = false
 	x.closeIdle()
-	// A local OPTIONS can check that a refusal left the connection usable.
 	if len(parts) == 3 && parts[0] == "OPTIONS" && slices.Equal(fields["max-forwards"], []string{"0"}) {
 		_, _ = io.WriteString(x.client.conn, "HTTP/1.1 200 OK\r\nAllow: GET, HEAD, POST, PUT, DELETE, PATCH, OPTIONS, TRACE, CONNECT\r\nConnection: close\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\n\r\n")
 		x.drainClient()
@@ -829,7 +794,6 @@ func split(head string) (string, map[string][]string) {
 	return lines[0], fields
 }
 
-// fieldLines says that every line after the first is a field with a proper name.
 func fieldLines(head string) bool {
 	for _, l := range strings.Split(strings.TrimRight(head, "\r\n"), "\r\n")[1:] {
 		if name, _, ok := strings.Cut(l, ":"); !ok || name == "" || strings.ContainsAny(name, " \t") {
@@ -857,11 +821,8 @@ func target(t string) (host, port string, ok bool) {
 	return host, strconv.Itoa(n), true
 }
 
-// readClient fills the client's buffer from the CONNECT on, and sees its abort
-// at any time.
 func (x *exchange) readClient() { x.read(x.client) }
 
-// read moves bytes from a side into its buffer, up to B.
 func (x *exchange) read(p *peer) {
 	buf := make([]byte, 32<<10)
 	for !x.s.over() {
@@ -879,7 +840,7 @@ func (x *exchange) read(p *peer) {
 		if x.open {
 			x.got[x.index(p)] += int64(n)
 		}
-		if p.closed && !(p.gone && n > 0) { // what was read before an abort is still passed on
+		if p.closed && !(p.gone && n > 0) {
 			x.mu.Unlock()
 			return
 		}
@@ -901,8 +862,7 @@ func (x *exchange) read(p *peer) {
 				if x.s.fault == "half-free" && x.open {
 					x.free()
 				}
-				if p == x.far && p.tls12() && !x.timed() { // after T it is only discarded
-					// Reply, discard and close in one step.
+				if p == x.far && p.tls12() && !x.timed() {
 					if x.s.fault != "tls12-no-reply" {
 						p.endWrite()
 					}
@@ -928,7 +888,6 @@ func (x *exchange) index(p *peer) int {
 	return 1
 }
 
-// abort marks a side as gone. The lock is held.
 func (x *exchange) abort(p *peer) {
 	if p.gone {
 		return
@@ -950,7 +909,6 @@ func (x *exchange) abort(p *peer) {
 	}
 }
 
-// end cuts or completes the tunnel. The first reason stays. The lock is held.
 func (x *exchange) end(reason string) {
 	if x.reason == "" {
 		x.reason, x.cut = reason, time.Now()
@@ -965,7 +923,7 @@ func (x *exchange) route(address, asked string) {
 	}
 	stop := make(chan struct{})
 	defer close(stop)
-	go func() { // sees the abort of a client whose buffer is full
+	go func() {
 		for {
 			select {
 			case <-stop:
@@ -1017,8 +975,6 @@ func (x *exchange) route(address, asked string) {
 	}
 }
 
-// credential gets the token for a transmission. If there is none, it refuses the
-// request and returns false.
 func (x *exchange) credential(number int) bool {
 	s := x.s
 	x.enter("proxy_internal_error")
@@ -1065,8 +1021,6 @@ func (x *exchange) gone() bool {
 	}
 }
 
-// get serves a request that is no CONNECT. It returns true if the client's
-// connection may carry another one.
 func (x *exchange) get(method, line string, u uri, fields map[string][]string, body []byte) bool {
 	s := x.s
 	x.noBody = method == "HEAD"
@@ -1096,7 +1050,7 @@ func (x *exchange) get(method, line string, u uri, fields map[string][]string, b
 		if err != nil {
 			if reused && n == 0 {
 				far.close()
-				ask = 0 // this request now needs a token
+				ask = 0
 				continue
 			}
 			x.lost(far, err)
@@ -1131,7 +1085,6 @@ func (x *exchange) get(method, line string, u uri, fields map[string][]string, b
 	}
 }
 
-// plainDial opens a connection for a plain request that needs a token.
 func (x *exchange) plainDial(ask int) *peer {
 	s := x.s
 	var far *peer
@@ -1162,8 +1115,7 @@ func (x *exchange) plainDial(ask int) *peer {
 	return far
 }
 
-// dialSerial gives each remaining address a share of the time left after
-// lookup. Go's serial dialler can spend the whole of a short limit on one.
+// Go's serial dialer can spend a short shared time limit on one address.
 func (x *exchange) dialSerial(host, port string, end time.Time) (net.Conn, error) {
 	ctx, cancel := context.WithDeadline(context.Background(), end)
 	defer cancel()
@@ -1196,8 +1148,6 @@ func (x *exchange) dialSerial(host, port string, end time.Time) (net.Conn, error
 	return nil, err
 }
 
-// dialRace starts both families together. Wait for both results so
-// the losing connection reaches its listener even on a fast loopback.
 func dialRace(d net.Dialer, address string) (net.Conn, error) {
 	type result struct {
 		conn net.Conn
@@ -1220,7 +1170,6 @@ func dialRace(d net.Dialer, address string) (net.Conn, error) {
 	return first.conn, nil
 }
 
-// dial connects to the far side. It returns nil and no cause if the client left.
 func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	limit := x.s.dial
 	if x.s.fault == "no-dial-time" {
@@ -1280,7 +1229,7 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 			return nil, "dns_error"
 		case errors.As(err, &t) && t.Timeout():
 			return nil, "connection_timeout"
-		case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET): // the second right after the handshake
+		case errors.Is(err, syscall.ECONNREFUSED), errors.Is(err, syscall.ECONNRESET): // ECONNRESET can arrive right after the handshake
 			return nil, "connection_refused"
 		}
 		if x.s.fault == "route-as-tcp" {
@@ -1344,7 +1293,6 @@ func (x *exchange) dial(address string, conf *tls.Config) (*peer, string) {
 	return p, ""
 }
 
-// lateCause names what S has ended, or nothing if it was the client.
 func (x *exchange) lateCause() string {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -1354,7 +1302,6 @@ func (x *exchange) lateCause() string {
 	return x.stage
 }
 
-// deadlined restarts R before each read.
 type deadlined struct {
 	c net.Conn
 	d time.Duration
@@ -1367,8 +1314,6 @@ func (r deadlined) Read(p []byte) (int, error) {
 	return r.c.Read(p)
 }
 
-// ask sends the CONNECT and acts on the answer. It returns true if the CONNECT
-// has to be sent once more over a new connection.
 func (x *exchange) ask(far *peer, asked string, number int) bool {
 	s := x.s
 	defer func() {
@@ -1454,7 +1399,6 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 				return false
 			}
 			if s.fault == "no-commit" {
-				// Long enough to see the abort on a busy machine.
 				for end := time.Now().Add(time.Second); !aborted(far.raw) && time.Now().Before(end); {
 					time.Sleep(10 * time.Millisecond)
 				}
@@ -1468,10 +1412,10 @@ func (x *exchange) ask(far *peer, asked string, number int) bool {
 				return false
 			}
 			_ = far.conn.SetReadDeadline(time.Time{})
-			// What came behind the header section is payload already.
+			// Bytes buffered behind the header section are payload already.
 			rest, _ := br.Peek(br.Buffered())
 			far.r = io.MultiReader(bytes.NewReader(slices.Clone(rest)), far.conn)
-			settled() // from here on an abort starts a final drain
+			settled()
 			x.tunnel(far, s.agreement("HTTP/1.1 "+strings.Join(parts[1:], " "), head, fields))
 			return false
 		case status == 407 && (number == 1 || number == 2 && s.fault == "third-connect"):
@@ -1515,7 +1459,6 @@ func (x *exchange) refuseFor(cause string) {
 	x.refuse(status, cause, extra)
 }
 
-// refuse answers with an error of the proxy's own.
 func (x *exchange) refuse(status int, cause, extra string) {
 	x.refuseWith(status, cause, extra, "", "")
 }
@@ -1556,7 +1499,6 @@ func (x *exchange) refuseWith(status int, cause, extra, field, why string) {
 	x.drainClient()
 }
 
-// drainClient ends the proxy's sending, and discards what the client sends.
 func (x *exchange) drainClient() {
 	if x.s.fault == "no-drain" {
 		x.client.close()
@@ -1577,8 +1519,6 @@ func (x *exchange) drainClient() {
 	x.cond.Broadcast()
 }
 
-// pass sends the upstream's answer on, in the framing that it has. It returns
-// true if the client's connection stays open, which keep asks for.
 func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[string][]string, keep bool) bool {
 	var b strings.Builder
 	b.WriteString(x.withPendingGET(line) + "\r\n")
@@ -1646,7 +1586,6 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 		const tail = 256 << 10
 		buffer := keep && left > tail && x.s.variant == "buffer-get"
 		if buffer {
-			// Leave most of the queue in the proxy, not in TCP.
 			_ = x.client.raw.SetWriteBuffer(64 << 10)
 		}
 		buf := make([]byte, 16<<10)
@@ -1723,8 +1662,6 @@ func passChunks(br *bufio.Reader, send func([]byte) bool) bool {
 	}
 }
 
-// withPendingGET keeps response order for a pipelined CONNECT, including
-// a local error or an upstream refusal. The GET does not count as payload.
 func (x *exchange) withPendingGET(answer string) string {
 	if x.pendingGET == "" {
 		return answer
@@ -1734,7 +1671,6 @@ func (x *exchange) withPendingGET(answer string) string {
 	return answer
 }
 
-// tunnel relays both directions until a rule ends it.
 func (x *exchange) tunnel(far *peer, head string) {
 	head = x.withPendingGET(head)
 	if x.s.fault == "extra-up" {
@@ -1769,7 +1705,6 @@ func (x *exchange) tunnel(far *peer, head string) {
 	x.s.tunnels.Delete(x)
 }
 
-// report writes the line about a tunnel that is over.
 func (x *exchange) report() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -1796,19 +1731,15 @@ func (x *exchange) report() {
 	}
 }
 
-// write passes on what one side sent to the other.
 func (x *exchange) write(from, to *peer, first string) {
 	dir := x.index(from)
-	// On TLS 1.2 keep the last reply byte for the fault. Otherwise both
-	// writers can empty their queues before either reader sees EOF.
 	saveLast := x.s.fault == "end-early" && from.tls12()
 	holdEnd := to.tls12() && x.s.fault != "tls12-pass-end" ||
 		to.below != nil && !to.tls12() && x.s.fault == "tls13-hold-end"
-	var buf []byte // one for all pieces, or a busy proxy would mostly collect garbage
+	var buf []byte
 	for !x.s.over() {
 		x.mu.Lock()
-		// TLS 1.2 would turn the client's end into the end of the answer, so that
-		// end stays here.
+		// TLS 1.2 would turn the client's end into the end of the answer, so it is held here.
 		for first == "" && !to.closed && !x.done() && x.reason == "" {
 			wait := len(from.held) == 0 && (!from.ended || holdEnd)
 			if !wait && !(saveLast && len(from.held) == 1 && !from.ended) {
@@ -1822,7 +1753,7 @@ func (x *exchange) write(from, to *peer, first string) {
 		}
 		if first == "" && len(from.held) == 0 || from.ended && x.s.fault == "end-early" && first == "" {
 			if x.reason == "" {
-				to.endWrite() // everything is passed on
+				to.endWrite()
 				if to.finished && to == x.client && from.tls12() || x.client.finished && x.far.finished {
 					x.end("completed")
 				}
@@ -1860,6 +1791,9 @@ func (x *exchange) write(from, to *peer, first string) {
 			if first != "" {
 				first = first[n:]
 				x.head = first != ""
+				if x.s.fault == "head-idle" {
+					x.last = time.Now()
+				}
 			} else {
 				x.passed[dir] += int64(n)
 				if x.sample == nil {
@@ -1883,18 +1817,15 @@ func (x *exchange) write(from, to *peer, first string) {
 	}
 }
 
-// done reports whether nothing more may be passed on. The lock is held.
 func (x *exchange) done() bool { return x.timed() && x.s.fault != "late-room" }
 
-// timed reports whether T or D has ended the tunnel. The lock is held.
 func (x *exchange) timed() bool {
 	return x.reason == "idle_timeout" || x.reason == "write_timeout" || x.reason == "shutdown"
 }
 
-var loop sync.Map // one-loop: the lock of each exchange
+var loop sync.Map
 
-// push writes for a short time only, so that every caller sees a change of the
-// exchange soon. A TLS link cannot take half a record, so there it waits.
+// A TLS link cannot take half a record, so there it waits.
 func (x *exchange) push(to *peer, chunk []byte) (int, error) {
 	if x.s.fault == "one-loop" {
 		mu, _ := loop.LoadOrStore(x, &sync.Mutex{})
@@ -1920,8 +1851,6 @@ func (x *exchange) push(to *peer, chunk []byte) (int, error) {
 	return to.conn.Write(chunk)
 }
 
-// watch looks at the clocks and at the ends, and closes each connection when a
-// rule says so.
 func (x *exchange) watch() {
 	s, c, f := x.s, x.client, x.far
 	full := func(p *peer) bool { return len(p.held) >= limitB }
@@ -1932,12 +1861,10 @@ func (x *exchange) watch() {
 		patience /= 4
 	}
 	for {
-		// With hundreds of tunnels the looks alone would keep a CPU busy.
 		time.Sleep(max(2*time.Millisecond, time.Duration(s.watched.Load())*100*time.Microsecond))
 		x.mu.Lock()
 		now := time.Now()
 		for _, p := range []*peer{c, f} {
-			// While the buffer has room, the reader sees the abort, after the last bytes.
 			if !p.closed && (full(p) || p.ended) && s.fault != "miss-abort" && aborted(p.raw) {
 				x.abort(p)
 			}
@@ -1956,20 +1883,19 @@ func (x *exchange) watch() {
 		switch x.reason {
 		case "":
 		case "completed":
-			// Only the end of a TLS 1.2 upstream leaves the client's to wait for.
 			c.held = nil
 			if !f.closed || !f.tls12() || c.ended || now.Sub(x.cut) >= limitF {
 				c.close()
 				f.close()
 			}
 		default:
-			for i, p := range []*peer{f, c} { // i is the direction towards p
+			for i, p := range []*peer{f, c} {
 				from := x.client
 				if p == c {
 					from = f
 				}
 				if x.done() || !from.gone && s.fault != "late-room" {
-					from.held = nil // found no room, or comes from the side that lives
+					from.held = nil
 				}
 				waits := len(from.held) > 0 || x.busy[i] || p == c && x.head && !x.timed()
 				blind := s.variant == "no-ack" || s.variant == "no-ack-far" && p == f || s.fault == "early-write-cut" && x.reason == "write_timeout"
@@ -1985,7 +1911,7 @@ func (x *exchange) watch() {
 		}
 		over := c.closed && f.closed
 		if c.closed {
-			x.free() // the far side's connection takes no place
+			x.free()
 		}
 		x.cond.Broadcast()
 		x.mu.Unlock()

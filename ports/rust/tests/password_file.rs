@@ -1,5 +1,3 @@
-//! A password file that stops answering after start-up.
-
 mod common;
 
 use std::fs::{self, File, OpenOptions};
@@ -114,7 +112,7 @@ fn a_pipe_at_start_up_supplies_both_the_check_and_the_proof() {
     source.token().unwrap();
 }
 
-/// BREAKER-3. Spend all but the last fraction of L before the file check.
+/// BREAKER-3.
 #[test]
 fn an_expired_ticket_cannot_make_a_stuck_open_outlive_the_attempt() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -139,7 +137,6 @@ fn an_expired_ticket_cannot_make_a_stuck_open_outlive_the_attempt() {
         .expect("attempt overran L");
     job.join().unwrap();
     assert!(matches!(result, Err(AuthError::Credential(_))));
-    // No writer ever opens the pipe. A rename alone must restore service.
     let mut replacement = tempfile::NamedTempFile::new().unwrap();
     replacement.write_all(b"test").unwrap();
     fs::rename(replacement.path(), file.path()).unwrap();
@@ -147,7 +144,7 @@ fn an_expired_ticket_cannot_make_a_stuck_open_outlive_the_attempt() {
     breaker.token().unwrap();
 }
 
-/// BREAKER-4 and 8. The TGT can still obtain a service ticket.
+/// BREAKER-4 and 8.
 #[test]
 fn a_stalled_file_leaves_time_to_use_a_due_tgt() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -171,7 +168,7 @@ fn a_stalled_file_leaves_time_to_use_a_due_tgt() {
     );
 }
 
-/// BREAKER-6. A due refresh can wait for the file. A held ticket need not.
+/// BREAKER-6.
 #[tokio::test]
 async fn a_stuck_refresh_does_not_delay_a_get_with_a_held_ticket() {
     let mut file = tempfile::NamedTempFile::new().unwrap();
@@ -195,8 +192,6 @@ async fn a_stuck_refresh_does_not_delay_a_get_with_a_held_ticket() {
     let _writer = hold_read(file.path());
     drop(client);
 
-    // A new connection after expiry joins the blocked refresh. It must
-    // receive the local file error, even if the refresh had no waiters.
     live.store(false, Ordering::SeqCst);
     let mut next = Wire::connect(proxy.addr).await;
     next.write_all(GET).await.unwrap();
@@ -225,8 +220,7 @@ impl Drop for Proxy {
     }
 }
 
-/// TUNNEL-17. Use the real shutdown path, including the credential worker join.
-/// One worker is the main thread itself, and more are threads beside it.
+/// TUNNEL-17.
 #[test]
 fn sigterm_ends_the_process_at_d_even_during_a_password_read() {
     for workers in ["1", "2"] {

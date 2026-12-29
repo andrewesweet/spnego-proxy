@@ -18,17 +18,11 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// This file has the stimulus of the cases that need a side that takes nothing:
-// one side of a tunnel never reads, the other one floods it, and a trickle
-// runs the other way. The record tells when the last byte was passed on to the
-// silent side, how many there were, and what the trickle showed after that.
-
-// tunnelEnd is one of the two programs at the ends of a tunnel.
 type tunnelEnd struct {
 	conn     net.Conn
 	br       *bufio.Reader
-	accepted bool      // the proxy dialled this connection
-	answered time.Time // when the upstream proxy began to agree; the commit came later
+	accepted bool
+	answered time.Time
 }
 
 func (e *tunnelEnd) closeWrite() error {
@@ -39,8 +33,6 @@ func (e *tunnelEnd) closeWrite() error {
 	return c.CloseWrite()
 }
 
-// tunnelRig opens tunnels through a proxy and hands out both ends of each. The
-// upstream proxy is its own. It refuses targets that nobody asked for.
 type tunnelRig struct {
 	p      *env.Proxy
 	srv    *ptServer
@@ -50,17 +42,15 @@ type tunnelRig struct {
 	tokens []string
 }
 
-// tunnel is an open tunnel with a program of the case at each end.
 type tunnel struct {
 	target      string
 	clientAddr  string
-	opened      time.Time // the commit came before this
+	opened      time.Time
 	client, far *tunnelEnd
 }
 
 func newTunnelRig() (*tunnelRig, error) { return newTLSTunnelRig(nil) }
 
-// newTLSTunnelRig is newTunnelRig with TLS to the upstream proxy.
 func newTLSTunnelRig(conf *tls.Config) (*tunnelRig, error) {
 	r := &tunnelRig{quit: make(chan struct{}), wanted: map[string]chan *tunnelEnd{}}
 	var err error
@@ -125,7 +115,6 @@ func (r *tunnelRig) open(ctx context.Context, target string, extra ...string) (*
 	return r.openOn(conn, target, extra...)
 }
 
-// openOn opens a tunnel for a client that is connected already.
 func (r *tunnelRig) openOn(conn net.Conn, target string, extra ...string) (*tunnel, error) {
 	ch := make(chan *tunnelEnd, 1)
 	r.mu.Lock()
@@ -150,7 +139,6 @@ func (r *tunnelRig) openOn(conn net.Conn, target string, extra ...string) (*tunn
 	}
 }
 
-// openMany opens n tunnels, some of them at the same time.
 func (r *tunnelRig) openMany(ctx context.Context, n int) ([]*tunnel, error) {
 	const openers = 16
 	tunnels, errs := make([]*tunnel, n), make([]error, n)
@@ -176,40 +164,32 @@ func (r *tunnelRig) openMany(ctx context.Context, n int) ([]*tunnel, error) {
 
 const (
 	trickleEvery = 100 * time.Millisecond
-	// mostHeld is what a proxy may surely hold. spec/DIFFERENCES.md allows it
-	// 16 MiB, and clearly more breaks TUNNEL-13. What the kernel holds comes on
-	// top, because its share depends on the settings of the machine.
-	mostHeld = 28 << 20
-	// mostGiven ends the flood of a proxy without a bound. It leaves room for
-	// two connections with buffers of 32 MiB and 4 MiB.
+	// The kernel also holds bytes, in an amount that depends on machine settings.
+	mostHeld  = 28 << 20
 	mostGiven = mostHeld + 96<<20
 )
 
-// trickled is one chunk of the trickle. The proxy got it between the two times
-// or later.
 type trickled struct{ before, after time.Time }
 
-// blockedTunnel is a tunnel with a taker that takes nothing and a giver that
-// floods it.
 type blockedTunnel struct {
 	name         string
 	taker, giver *tunnelEnd
-	here, there  int // the ports of the taker and of the proxy's connection to it
+	here, there  int
 	buffered     int64
 
-	flood  chan error // nil when the giver could not write any more
-	given  int64      // valid after the flood
-	queued int64      // of these, what the kernel still held on the way to the proxy; valid after the flood
+	flood  chan error
+	given  int64
+	queued int64
 	reply  *ptReadStream
 
-	passed    int64     // bytes of the tunnel that the proxy has passed on to the taker
-	unacked   int64     // of these, what its TCP waits for
-	moved     time.Time // the last one was passed on after this
-	still     time.Time // and before this
-	sampled   time.Time // the last sample began
-	looked    time.Time // and ended
+	passed    int64
+	unacked   int64
+	moved     time.Time
+	still     time.Time
+	sampled   time.Time
+	looked    time.Time
 	trickle   []trickled
-	quiet     bool // no further trickle
+	quiet     bool
 	takerEnd  time.Time
 	takerFIN  bool
 	takerGone bool
@@ -217,9 +197,6 @@ type blockedTunnel struct {
 
 func trickleText(i int) []byte { return fmt.Appendf(nil, "R%06d ", i) }
 
-// block starts the flood. The taker keeps the buffer that the kernel gave it:
-// with a small one its window would open again too slowly for the case that lets
-// it read in the end.
 func block(name string, opened time.Time, taker, giver *tunnelEnd) (*blockedTunnel, error) {
 	here, ok1 := taker.conn.LocalAddr().(*net.TCPAddr)
 	there, ok2 := taker.conn.RemoteAddr().(*net.TCPAddr)
@@ -238,7 +215,6 @@ func block(name string, opened time.Time, taker, giver *tunnelEnd) (*blockedTunn
 			b.given += int64(n)
 			switch {
 			case n == 0 && isRuleTimeout(err), b.given > mostGiven:
-				// Everything on the way is full, or there is no bound.
 				b.queued, err = queuedFor(giver)
 			case err == nil || isRuleTimeout(err):
 				continue
@@ -251,7 +227,6 @@ func block(name string, opened time.Time, taker, giver *tunnelEnd) (*blockedTunn
 	return b, nil
 }
 
-// queuedFor returns how many bytes of this end the proxy has not read yet.
 func queuedFor(giver *tunnelEnd) (int64, error) {
 	here, ok1 := giver.conn.LocalAddr().(*net.TCPAddr)
 	there, ok2 := giver.conn.RemoteAddr().(*net.TCPAddr)
@@ -268,11 +243,9 @@ func queuedFor(giver *tunnelEnd) (int64, error) {
 	return onTheWay(own, peer, !giver.accepted), nil
 }
 
-// onTheWay returns the bytes that one side has written and the other side has
-// not read. Bytes that have arrived stay in the writer's queue until their
-// acknowledgement does, up to 40 ms later. A probe of the closed window moves
-// such bytes long after they were written. They count once. A writer that
-// dialled counts its SYN as acknowledged.
+// A writer's queue keeps bytes that arrived until their acknowledgement, up to
+// 40 ms later. A probe of the closed window can move them long after they were
+// written, and a dialled connection counts its SYN as acknowledged.
 func onTheWay(writer, reader *tcpRow, dialled bool) int64 {
 	twice := reader.got - writer.acked
 	if dialled {
@@ -281,7 +254,6 @@ func onTheWay(writer, reader *tcpRow, dialled bool) int64 {
 	return writer.tx + reader.rx - twice
 }
 
-// look takes one sample, and sends the trickle when it is due.
 func (b *blockedTunnel) look() error {
 	before := time.Now()
 	own, peer, err := tcpRows(b.here, b.there)
@@ -299,13 +271,12 @@ func (b *blockedTunnel) look() error {
 			b.trickle = append(b.trickle, sent)
 		case isRuleTimeout(err):
 			return notMeasured("%s: the trickle found no room", b.name)
-		default: // the next sample sees the end
+		default:
 		}
 	}
 	return nil
 }
 
-// sample records what the kernel said about both sockets between two times.
 func (b *blockedTunnel) sample(before, looked time.Time, own, peer *tcpRow) {
 	b.looked = looked
 	switch {
@@ -317,7 +288,7 @@ func (b *blockedTunnel) sample(before, looked time.Time, own, peer *tcpRow) {
 		return
 	}
 	if peer != nil {
-		// Behind the end of sending there is only the FIN, which tx counts too.
+		// tx also counts the FIN.
 		sends := peer.state == tcpEstablished || peer.state == tcpCloseWait
 		if passed := onTheWay(peer, own, b.taker.accepted) + b.buffered; sends && passed != b.passed {
 			b.passed, b.moved, b.still = passed, b.sampled, b.looked
@@ -326,7 +297,6 @@ func (b *blockedTunnel) sample(before, looked time.Time, own, peer *tcpRow) {
 	}
 }
 
-// watch looks until the case has seen enough.
 func (b *blockedTunnel) watch(ctx context.Context, enough func() bool) error {
 	limit := time.Now().Add(30 * time.Second)
 	for {
@@ -343,8 +313,6 @@ func (b *blockedTunnel) watch(ctx context.Context, enough func() bool) error {
 	}
 }
 
-// full reports whether the flood filled everything on its way, so that the
-// proxy holds bytes for the taker. An error says why not.
 func (b *blockedTunnel) full() error {
 	select {
 	case err := <-b.flood:
@@ -365,7 +333,6 @@ func (b *blockedTunnel) full() error {
 	}
 }
 
-// arrived returns how many chunks of the trickle came through.
 func (b *blockedTunnel) arrived() (int, error) {
 	data, _, _ := b.reply.Snapshot()
 	size := len(trickleText(0))
@@ -379,9 +346,6 @@ func (b *blockedTunnel) arrived() (int, error) {
 	return len(data) / size, nil
 }
 
-// judgeCut checks that the tunnel lived until T after the last byte for the
-// taker, and no longer (TUNNEL-16). The trickle shows it, because nothing is
-// passed on after the cut.
 func (b *blockedTunnel) judgeCut(T time.Duration) error {
 	early, late := b.moved.Add(T-ptTol), b.still.Add(T+ptTol)
 	n, err := b.arrived()
@@ -405,8 +369,6 @@ func (b *blockedTunnel) judgeCut(T time.Duration) error {
 	return nil
 }
 
-// judgeTakerReset checks the end of the silent side. Its TCP cannot acknowledge
-// everything, so a safe reset comes at T + F.
 func (b *blockedTunnel) judgeTakerReset(T time.Duration) error {
 	switch {
 	case !b.takerGone:
@@ -416,13 +378,12 @@ func (b *blockedTunnel) judgeTakerReset(T time.Duration) error {
 	case b.unacked > 0 && b.takerEnd.Before(b.moved.Add(T+ptF-ptTol)):
 		return fmt.Errorf("%s: the silent side was reset %s after its last byte, before T+F, and %d bytes were not acknowledged",
 			b.name, b.takerEnd.Sub(b.moved).Round(time.Millisecond), b.unacked)
-	case b.sampled.After(b.still.Add(T + ptF + ptTol)): // it was open in that sample; the end itself is seen late
+	case b.sampled.After(b.still.Add(T + ptF + ptTol)):
 		return fmt.Errorf("%s: the silent side was open %s after its last byte, want a reset at T+F+1s at the latest", b.name, b.sampled.Sub(b.still).Round(time.Millisecond))
 	}
 	return nil
 }
 
-// judgeGiverReset checks the end of the side that reads.
 func (b *blockedTunnel) judgeGiverReset(T time.Duration) error {
 	latest := b.still.Add(T + ptF + ptTol)
 	_, err, at, timedOut := b.reply.Wait(max(time.Until(latest.Add(ptTol)), 0))
@@ -441,13 +402,11 @@ func (b *blockedTunnel) judgeGiverReset(T time.Duration) error {
 	return nil
 }
 
-// over is enough for a case that wants to see both ends.
 func (b *blockedTunnel) over(T time.Duration) func() bool {
 	return func() bool { return b.sampled.After(b.still.Add(T + ptF + ptTol + 300*time.Millisecond)) }
 }
 
-// bytesReceived is what the TCP of a connection has ever acknowledged, in the
-// field tcpi_bytes_received. It is right after a reset too.
+// tcpi_bytes_received is what this TCP has acknowledged. It stays readable after a reset.
 func bytesReceived(conn net.Conn) (int64, error) {
 	info, err := socketInfo(conn, 136)
 	if err != nil {
@@ -478,8 +437,6 @@ func socketInfo(conn net.Conn, need uint32) ([]byte, error) {
 	return info[:size], nil
 }
 
-// abortWhileHeld aborts the giver when the proxy holds bytes for the taker, and
-// says when that was. T is too long to matter.
 func (b *blockedTunnel) abortWhileHeld(ctx context.Context) (time.Time, error) {
 	const rest = time.Second
 	if err := b.watch(ctx, func() bool { return b.looked.After(b.still.Add(rest)) }); err != nil {
@@ -491,15 +448,12 @@ func (b *blockedTunnel) abortWhileHeld(ctx context.Context) (time.Time, error) {
 	if err := b.full(); err != nil {
 		return time.Time{}, err
 	}
-	b.quiet = true // a failed write to the giver would show the abort to the proxy
+	b.quiet = true
 	at := time.Now()
 	closeRuleReset(b.giver.conn)
 	return at, nil
 }
 
-// abortedWhileHeld is the part of FEAT-RULE-40 about a proxy that holds bytes
-// when a side aborts. With room, the living side gets them before its reset.
-// Without room it is reset when F is over.
 func abortedWhileHeld(ctx context.Context, cc *CaseContext, side string, room bool) error {
 	return runBlocked(ctx, cc, side, 60*time.Second, func(b *blockedTunnel) error {
 		at, err := b.abortWhileHeld(ctx)
@@ -528,12 +482,6 @@ func abortedWhileHeld(ctx context.Context, cc *CaseContext, side string, room bo
 	})
 }
 
-// takeHeld reads as the taker after the giver's abort at that time. Everything
-// has to come that the proxy held, and a reset only after all of it is
-// acknowledged, or when F is over.
-//
-// It reads at a steady pace. A program that took everything at once would
-// empty the proxy's send buffer before a rash reset could lose a byte of it.
 func (b *blockedTunnel) takeHeld(ctx context.Context, at time.Time, passed int64) error {
 	const pace, pause = time.Second, 2 * time.Millisecond
 	last := at.Add(ptF + ptTol)
@@ -542,9 +490,7 @@ func (b *blockedTunnel) takeHeld(ctx context.Context, at time.Time, passed int64
 	if err := errors.Join(err, err2); err != nil || own == nil {
 		return notMeasured("%s: its socket after the abort: %w", b.name, err)
 	}
-	// Head is what came before the tunnel, or is read already.
 	head := before - own.rx - b.buffered
-	// A proxy that would drop its bytes has to notice the abort first.
 	if err := sleepCtx(ctx, ptTol); err != nil {
 		return err
 	}
@@ -554,7 +500,7 @@ func (b *blockedTunnel) takeHeld(ctx context.Context, at time.Time, passed int64
 	}
 
 	buf := make([]byte, 1<<20)
-	var got, written, waiting int64 // waiting were not acknowledged when written had its last value
+	var got, written, waiting int64
 	_ = b.taker.conn.SetReadDeadline(last)
 	for err == nil {
 		due := int64(float64(b.given-b.queued) * float64(time.Since(begin)) / float64(pace))
@@ -569,7 +515,6 @@ func (b *blockedTunnel) takeHeld(ctx context.Context, at time.Time, passed int64
 		time.Sleep(pause)
 	}
 	end := time.Now()
-	// The program may have lost bytes that its TCP had, so its counter decides.
 	all, err2 := bytesReceived(b.taker.conn)
 	if err2 != nil {
 		return err2
@@ -588,31 +533,30 @@ func (b *blockedTunnel) takeHeld(ctx context.Context, at time.Time, passed int64
 	case all <= passed:
 		return fmt.Errorf("%s: it got %d bytes after the other side aborted, and all of them had been passed on before: the proxy dropped what it held, or reset too early", b.name, all)
 	case waiting == 0:
-		// A reset right after the last write would have lost nothing here.
 		return notMeasured("%s: its TCP took the last bytes at once, so a reset that comes too early does not show", b.name)
 	}
 	return nil
 }
 
-// writtenToTaker returns how many bytes the proxy has written to the taker at
-// least, and how many of them were not acknowledged. Bytes can be acknowledged
-// between two counts. So the older total goes with the newer queue, which can
-// only be too few.
 func (b *blockedTunnel) writtenToTaker() (written, waiting int64) {
 	first, err := tcpSocket(b.there, b.here)
 	if err != nil || first == nil {
 		return 0, 0
 	}
 	second, err := tcpSocket(b.there, b.here)
-	// Behind the end of sending there is only the FIN, which tx counts too.
+	// tx also counts the FIN.
 	if err != nil || second == nil || second.state != tcpEstablished && second.state != tcpCloseWait {
 		return 0, 0
 	}
-	written = first.acked + second.tx
-	if b.taker.accepted {
-		written-- // the SYN
+	return leastWritten(first, second, b.taker.accepted), second.tx
+}
+
+func leastWritten(earlier, later *tcpRow, dialled bool) int64 {
+	written := earlier.acked + later.tx
+	if dialled {
+		written-- // acked counts the SYN
 	}
-	return written, second.tx
+	return written
 }
 
 const blockedT = 3 * time.Second
@@ -651,8 +595,6 @@ func runBlocked(ctx context.Context, cc *CaseContext, side string, T time.Durati
 	return rig.srv.verdict()
 }
 
-// runPtRuleTunnel16Blocked is FEAT-RULE-41 for a write that finds no room: the
-// clock of that write ends the tunnel at T, while the other direction goes on.
 func runPtRuleTunnel16Blocked(ctx context.Context, cc *CaseContext) error {
 	runs := map[string]func() error{}
 	for _, side := range []string{"client", "far"} {
@@ -661,8 +603,6 @@ func runPtRuleTunnel16Blocked(ctx context.Context, cc *CaseContext) error {
 				if err := b.watch(ctx, b.over(blockedT)); err != nil {
 					return err
 				}
-				// An early cut can come before the flood has filled everything, so
-				// the cut is judged first.
 				if err := b.judgeCut(blockedT); err != nil {
 					return err
 				}
@@ -676,9 +616,6 @@ func runPtRuleTunnel16Blocked(ctx context.Context, cc *CaseContext) error {
 	return together(runs)
 }
 
-// runPtRuleTunnel16Discard is FEAT-RULE-41 for the bytes that found no room at
-// T: the silent side starts to read after T, and gets what was passed on
-// before and no more.
 func runPtRuleTunnel16Discard(ctx context.Context, cc *CaseContext) error {
 	return runBlocked(ctx, cc, "client", blockedT, func(b *blockedTunnel) error {
 		const room = blockedT + ptTol + 200*time.Millisecond

@@ -1,9 +1,6 @@
-//! Addresses: authorities in requests, CIDR ranges, the client allowlist and the bypass list.
-
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// A host as it is compared: names in lower case, addresses by value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Host {
     Name(String),
@@ -19,7 +16,7 @@ impl Host {
         if let Ok(address) = text.parse::<Ipv4Addr>() {
             return Some(Host::Ip(address.into()));
         }
-        // RFC 3986 reg-name. An empty name cannot be dialled.
+        // RFC 3986 reg-name; an empty name cannot be dialled.
         let valid = |b: u8| b.is_ascii_alphanumeric() || b"-._~%!$&'()*+,;=".contains(&b);
         let escapes = text.split('%').skip(1).all(|rest| {
             matches!(rest.as_bytes(), [a, b, ..] if a.is_ascii_hexdigit() && b.is_ascii_hexdigit())
@@ -38,17 +35,14 @@ impl fmt::Display for Host {
     }
 }
 
-/// The `host[:port]` of a request target or Host field.
 #[derive(Clone, Debug)]
 pub struct Authority {
-    /// The spelling the client used, which is what gets forwarded.
     text: String,
     pub host: Host,
     pub port: Option<u16>,
 }
 
 impl Authority {
-    /// Parses an authority without user information. That of a request target is removed before.
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim_matches([' ', '\t']);
         let (host, port) = Self::split(text)?;
@@ -63,13 +57,10 @@ impl Authority {
         })
     }
 
-    /// Whether `text` has the form of a Host field value. Unlike [`Authority::parse`], this does
-    /// not ask for a port that can be dialled.
     pub fn is_well_formed(text: &str) -> bool {
         Self::split(text).is_some()
     }
 
-    /// Takes `host[:digits]` apart.
     fn split(text: &str) -> Option<(Host, &str)> {
         let (host, port) = match text.rfind(':') {
             Some(at) if !text[at..].contains(']') => (&text[..at], &text[at + 1..]),
@@ -85,7 +76,6 @@ impl Authority {
         &self.text
     }
 
-    /// The endpoint this authority names when the scheme's port is `default_port`.
     pub fn endpoint(&self, default_port: u16) -> Endpoint {
         Endpoint {
             host: self.host.clone(),
@@ -94,7 +84,6 @@ impl Authority {
     }
 }
 
-/// A host and port to connect to. Two spellings of one place compare equal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
     pub host: Host,
@@ -110,7 +99,6 @@ impl fmt::Display for Endpoint {
     }
 }
 
-/// The host part of a `host:port` flag value, or the whole value when it has no port.
 pub fn host_of(address: &str) -> &str {
     let host = match address.rsplit_once(':') {
         Some((host, _)) if !host.contains(':') || host.starts_with('[') => host,
@@ -162,7 +150,6 @@ impl Cidr {
         }
     }
 
-    /// An IPv4-mapped range means the IPv4 range it maps.
     fn canonical(self) -> Self {
         match (self.network, self.prefix.checked_sub(96)) {
             (IpAddr::V6(v6), Some(prefix)) => match v6.to_ipv4_mapped() {
@@ -177,7 +164,6 @@ impl Cidr {
     }
 }
 
-/// Which clients may connect. An empty list allows everyone.
 #[derive(Clone, Debug, Default)]
 pub struct AllowList(Vec<Cidr>);
 
@@ -215,13 +201,11 @@ impl AllowList {
 enum Rule {
     All,
     Name(String),
-    /// A domain and everything under it, stored without the leading dot.
     Domain(String),
     Ip(IpAddr),
     Range(Cidr),
 }
 
-/// Hosts that are reached directly, without the upstream proxy.
 #[derive(Debug, Default)]
 pub struct NoProxy(Vec<(String, Rule)>);
 
@@ -250,7 +234,6 @@ impl NoProxy {
         )
     }
 
-    /// The pattern that covers `host`, as the operator wrote it.
     pub fn matching(&self, host: &Host) -> Option<&str> {
         self.0
             .iter()
@@ -268,7 +251,6 @@ impl NoProxy {
     }
 }
 
-/// The ports a CONNECT may name. An explicit `*` allows every valid port; an empty list is refused.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectPorts(Option<Vec<u16>>);
 

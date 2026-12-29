@@ -23,7 +23,7 @@ type sessionPlan struct {
 	Quick       bool              `json:"quick"`
 	Workload    string            `json:"workload_sha256"`
 	Binaries    map[string]string `json:"binary_sha256"`
-	Helpers     map[string]string `json:"helper_sha256"` // none in older sessions
+	Helpers     map[string]string `json:"helper_sha256"`
 	Seed        int64             `json:"order_seed"`
 	Blocks      int               `json:"blocks"`
 	Scenarios   []string          `json:"scenarios"`
@@ -31,7 +31,6 @@ type sessionPlan struct {
 }
 
 func writePlan(opts Options) error {
-	// Keep held-out workload details and binary paths out of the report.
 	shape, err := json.Marshal(opts.Workload)
 	if err != nil {
 		return err
@@ -45,7 +44,6 @@ func writePlan(opts Options) error {
 		}
 		plan.Binaries[c.Name] = hash
 	}
-	// They come from the checkout of the run, which need not be the one of this program.
 	for name, path := range map[string]string{"loadgen": opts.LoadgenBin, "upstreamd": opts.UpstreamdBin} {
 		if path == "" {
 			continue
@@ -61,13 +59,10 @@ func writePlan(opts Options) error {
 	return os.WriteFile(filepath.Join(opts.WorkDir, "plan.json"), append(data, '\n'), 0644)
 }
 
-// sameHelpers compares the generator and the upstream of two sessions, as far as both name them.
 func sameHelpers(a, b sessionPlan) bool {
 	return len(a.Helpers) == 0 || len(b.Helpers) == 0 || maps.Equal(a.Helpers, b.Helpers)
 }
 
-// Older sessions have only rows. An explicit count also detects a missing
-// tail there. Infer from all scenarios before applying any display filter.
 func readPlan(dir string, rows []Row, blocks int) (sessionPlan, bool, error) {
 	var plan sessionPlan
 	data, err := os.ReadFile(filepath.Join(dir, "plan.json"))
@@ -113,14 +108,13 @@ type pool struct {
 	opts     Options
 	rows     []Row
 	rates    map[string]float64
-	shapes   map[string]int // version of each scenario
+	shapes   map[string]int
 	revision string
 	versions map[string]string
 	sessions []string
 	plans    []sessionPlan
 }
 
-// PoolReport compares sessions of one race, with all metrics in one family.
 func PoolReport(dirs, scenarios []string) (string, error) {
 	return Report(dirs, ReportOptions{Scenarios: scenarios})
 }
@@ -180,8 +174,6 @@ func readPool(dirs []string, config ReportOptions) (*pool, error) {
 			}
 		}
 		if legacy {
-			// Without a schedule, absence cannot prove a scenario was
-			// deliberately left out of a follow-up session.
 			plan.Scenarios = nil
 		}
 		p.plans = append(p.plans, plan)
@@ -197,7 +189,7 @@ func readPool(dirs []string, config ReportOptions) (*pool, error) {
 			} else if version != row.Version {
 				return nil, fmt.Errorf("%s: %s is of version %d, but an earlier row of version %d", dir, row.Scenario, max(1, row.Version), max(1, version))
 			}
-			if row.Scenario != "S7" { // it offers each proxy its own capacity
+			if row.Scenario != "S7" {
 				if rate, ok := p.rates[row.Scenario]; !ok {
 					p.rates[row.Scenario] = row.Rate
 				} else if math.Abs(rate-row.Rate) > rate/100 {
@@ -246,7 +238,7 @@ func readRows(path string) (rows []Row, err error) {
 	sc := bufio.NewScanner(f)
 	sc.Buffer(nil, 1<<24)
 	for sc.Scan() {
-		// Unmarshalling null into a number would silently invent a zero.
+		// encoding/json unmarshals null into a plain number as a silent zero, so values are pointers.
 		var entry struct {
 			Row
 			Block   *int                `json:"block"`
@@ -269,7 +261,6 @@ func readRows(path string) (rows []Row, err error) {
 				row.Metrics[key] = *v
 			}
 		}
-		// Older rows have the time only as a field.
 		if _, ok := row.Metrics[transferSeconds]; !ok && row.Scenario == "S4" && row.WallSeconds > 0 {
 			row.Metrics[transferSeconds] = row.WallSeconds
 		}
@@ -284,8 +275,6 @@ func readRows(path string) (rows []Row, err error) {
 	return rows, nil
 }
 
-// A follow-up session can repeat just the scenarios with wide intervals.
-// Keep the original pooled IDs, even when one session skips a scenario.
 func (p *pool) blockIDs(scenario string) []string {
 	plans := p.plans
 	if len(plans) == 0 {
@@ -312,7 +301,6 @@ func (p *pool) compare() (*stats.Comparison, error) {
 	return input.compare(p.opts.Pairs, nil)
 }
 
-// compareDiagnostics is apart from compare, so that no claim shares its correction with them.
 func (p *pool) compareDiagnostics() (*stats.Comparison, error) {
 	input := comparisonInput{}
 	if err := input.add("", p, pairedMetrics); err != nil {
@@ -324,8 +312,6 @@ func (p *pool) compareDiagnostics() (*stats.Comparison, error) {
 	return input.compare(p.opts.Pairs, nil)
 }
 
-// Claims from different profiles share a correction, never a pair.
-// The profile and scenario are part of every metric key.
 type comparisonInput struct {
 	samples []stats.Sample
 	options stats.Options
@@ -347,7 +333,6 @@ func (in *comparisonInput) add(prefix string, p *pool, compared func(scenario st
 			o.HigherBetter[key] = higherBetterMetric(metric)
 		}
 	}
-	// Keep the full roster even if every value for a contestant is lost.
 	for _, c := range p.opts.Contestants {
 		in.samples = append(in.samples, stats.Sample{Block: "0", Contestant: c.Name})
 	}

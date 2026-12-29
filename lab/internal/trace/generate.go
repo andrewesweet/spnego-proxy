@@ -6,14 +6,11 @@ import (
 	"time"
 )
 
-// Focus narrows the generator, for a check of one mode or link.
 type Focus struct {
 	Modes []string
 	Links []string
 }
 
-// Keep the published seed numbers. A normal run adds a short series for
-// each rare outcome. Longer runs then resume the ordinary random draws.
 const (
 	tunnelDraws  = 300
 	breakerDraws = 100
@@ -22,18 +19,14 @@ const (
 	breakerCount = breakerDraws + 16
 )
 
-// generator writes one scenario. It only chooses events of the environment, and
-// it prefers to put two of them close together or next to a limit.
 type generator struct {
 	*rand.Rand
 	s *Scenario
 
-	clientOver, farOver bool // ended or reset
+	clientOver, farOver bool
 	clientDead, farDead bool
 }
 
-// Generate returns scenario number index of a seed. The same pair always gives
-// the same scenario.
 func Generate(seed uint64, index int, focus Focus) *Scenario {
 	if s := promised(seed, index, focus); s != nil {
 		return s
@@ -86,16 +79,12 @@ func Generate(seed uint64, index int, focus Focus) *Scenario {
 	if signal {
 		g.signal()
 	}
-	// Only a clock ends a far side that never answers.
 	if g.chance(12) || s.Far == "ignore" || s.Far == "hang" {
 		s.Limits = true
 	}
 	return s
 }
 
-// promised returns a scenario that aims at one of the promises that became rules
-// later, or nil for most numbers. It draws from numbers of its own, so the other
-// scenarios of a seed stay as they were.
 func promised(seed uint64, index int, focus Focus) *Scenario {
 	g := &generator{Rand: rand.New(rand.NewPCG(seed, 1<<40+uint64(index)))}
 	s := &Scenario{Seed: seed, Index: index, Mode: "upstream", Link: "plain", Far: "accept", Request: "good"}
@@ -106,7 +95,6 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		links = focus.Links
 	}
 	s.Link = links[g.IntN(len(links))]
-	// Each seed exercises all three TLS failures and a full listener.
 	if index >= cutEnd && index < tunnelCount && (len(focus.Modes) == 0 || slices.Contains(focus.Modes, "upstream")) {
 		if index == cutEnd && (len(focus.Links) == 0 || slices.Contains(focus.Links, "plain")) {
 			s.Crowd, s.Off, s.Link, s.Full, s.Limits = 2, true, "plain", true, true
@@ -121,7 +109,6 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 			return s
 		}
 	}
-	// Only a reset distinguishes this cut from a whole refusal.
 	if index >= tunnelDraws && index < cutEnd && (len(focus.Modes) == 0 || slices.Contains(focus.Modes, "upstream")) {
 		s.Off = g.chance(30)
 		g.add(Step{Who: "far", Op: "reply", Arg: "403close", Wait: "asked"})
@@ -139,7 +126,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 	}
 	first := Step{Wait: "asked", Gap: g.gap()}
 	switch {
-	case kind < 6: // the outcome is not settled, whatever comes, until S has passed
+	case kind < 6:
 		s.Setup, s.Limits = true, true
 		wait := first.Wait
 		if g.chance(50) {
@@ -147,7 +134,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 			wait = "asked:2"
 		}
 		if g.chance(30) {
-			s.Off = true // with R off, silence is enough
+			s.Off = true
 			break
 		}
 		for range 8 {
@@ -157,9 +144,9 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		if g.chance(40) {
 			reply("200", g.size(), "", g.gap())
 		}
-	case kind < 7: // an agreement in time ends S
+	case kind < 7:
 		s.Setup, s.Limits = true, true
-		if g.chance(70) { // and what was sent early leaves no clock behind
+		if g.chance(70) {
 			g.add(Step{Who: "client", Op: "send", N: g.size(), Fin: g.chance(70)})
 		}
 		reply("200", 1+g.IntN(100), first.Wait, first.Gap)
@@ -186,7 +173,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 			g.add(Step{Who: "client", Op: "send", N: g.size()})
 		}
 		g.add(Step{Who: "proxy", Op: "signal", Wait: first.Wait, Gap: first.Gap})
-	case kind < 14: // an admitted CONNECT outlives the signal
+	case kind < 14:
 		wait := first.Wait
 		if g.chance(40) {
 			reply("407", 20, wait, g.gap())
@@ -196,7 +183,7 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		g.add(Step{Who: "proxy", Op: "signal", Wait: wait, Gap: first.Gap})
 		reply("200", g.size(), "asked", time.Duration(g.IntN(500))*time.Millisecond)
 		g.tunnel("answered")
-	case kind < 17: // one side takes nothing while the tunnel is cut
+	case kind < 17:
 		s.Block, s.Limits, s.Off = true, true, g.chance(50)
 		if g.chance(50) {
 			s.Link = "plain"
@@ -209,13 +196,13 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		g.add(Step{Who: receiver, Op: "pause", Wait: "answered"})
 		n := 6<<20 + g.IntN(6<<20)
 		if g.chance(40) {
-			n = 1 + g.IntN(8<<10) // it all fits into the receiver's TCP
+			n = 1 + g.IntN(8<<10)
 		}
 		g.add(Step{Who: sender, Op: "send", N: n})
 		if s.Off || g.chance(40) {
 			g.add(Step{Who: sender, Op: "rst", Gap: time.Duration(20+g.IntN(80)) * time.Millisecond})
 		}
-	case kind < 20: // an end that was passed on, and then a cut
+	case kind < 20:
 		reply("200", g.size(), first.Wait, first.Gap)
 		sides := []string{"client", "far"}
 		if g.chance(50) {
@@ -223,11 +210,11 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		}
 		g.add(Step{Who: sides[0], Op: "send", N: g.size(), Wait: "answered", Fin: true})
 		g.add(Step{Who: sides[g.IntN(2)], Op: "rst", Gap: time.Duration(5+g.IntN(60)) * time.Millisecond})
-		if g.chance(40) { // T cuts it
+		if g.chance(40) {
 			g.s.Steps = g.s.Steps[:len(g.s.Steps)-1]
 			s.Limits = true
 		}
-	case kind < 22: // room comes only after T has cut the tunnel
+	case kind < 22:
 		s.Block, s.Limits, s.Link = true, true, "plain"
 		reply("200", 0, first.Wait, first.Gap)
 		sender, receiver := "far", "client"
@@ -237,10 +224,10 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		g.add(Step{Who: receiver, Op: "pause", Wait: "answered"})
 		g.add(Step{Who: sender, Op: "send", N: 6<<20 + g.IntN(6<<20)})
 		g.add(Step{Who: receiver, Op: "resume", Wait: "blocked", Gap: LimitT + Hard + time.Duration(100+g.IntN(900))*time.Millisecond})
-	case kind < 23: // S does not count from the connection
+	case kind < 23:
 		s.Setup, s.Limits, s.Off = true, true, true
 		s.Hold = time.Duration(1300+g.IntN(500)) * time.Millisecond
-	case kind < 24: // nor from the 407
+	case kind < 24:
 		s.Setup, s.Limits, s.Off = true, true, true
 		reply("407", 0, first.Wait, time.Duration(1350+g.IntN(400))*time.Millisecond)
 	case kind < 25:
@@ -248,27 +235,28 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 		reply("200", g.size(), first.Wait, first.Gap)
 		g.add(Step{Who: "client", Op: "send", N: g.size(), Wait: "answered"})
 		g.add(Step{Who: "proxy", Op: "signal", Gap: g.gap()})
-	case kind == 35: // more than the kernel and the product's 16 MiB can hold
+	// More than the kernel buffers and the product's 16 MiB bound can hold.
+	case kind == 35:
 		s.Block, s.Link = true, "plain"
 		reply("200", 0, first.Wait, first.Gap)
 		g.add(Step{Who: "client", Op: "pause", Wait: "answered"})
 		g.add(Step{Who: "far", Op: "send", N: flood})
 		g.add(Step{Who: "client", Op: "rst", Gap: 2200 * time.Millisecond})
-	case kind == 34: // what is sent to a tunnel after T goes nowhere
+	case kind == 34:
 		reply("200", g.size(), first.Wait, first.Gap)
 		who := []string{"client", "far"}[g.IntN(2)]
 		g.add(Step{Who: who, Op: "send", N: 1 + g.IntN(100), Wait: "answered", Gap: LimitT + Hard + time.Duration(100+g.IntN(400))*time.Millisecond})
-	case kind >= 30: // a length that is no number counts, but not in a 2xx
+	case kind >= 30:
 		arg := []string{"103", "200", "403", "407"}[g.IntN(4)] + []string{"nope", "nope+"}[g.IntN(2)]
 		reply(arg, 0, first.Wait, first.Gap)
 		if arg[0] == '2' {
 			g.tunnel("answered")
 		}
-	case kind < 26, kind >= 28: // the agreement is the commit, whatever follows it
+	case kind < 26, kind >= 28:
 		s.Link = "plain"
 		reply("200", g.IntN(100), first.Wait, first.Gap)
 		g.add(Step{Who: "far", Op: "rst", Gap: time.Duration(500+g.IntN(7500)) * time.Microsecond})
-	case kind < 28: // what the proxy holds outlives the abort of its sender
+	case kind < 28:
 		s.Block, s.Link = true, "plain"
 		reply("200", 0, first.Wait, first.Gap)
 		sender, receiver := "far", "client"
@@ -283,7 +271,6 @@ func promised(seed uint64, index int, focus Focus) *Scenario {
 	return s
 }
 
-// flood is what a proxy without a bound would take from a sender.
 const flood = 48 << 20
 
 func (g *generator) chance(percent int) bool { return g.IntN(100) < percent }
@@ -301,7 +288,6 @@ func (g *generator) gap() time.Duration {
 	}
 }
 
-// near returns a gap that ends within 3 ms of a limit.
 func (g *generator) near(limit time.Duration) time.Duration {
 	return limit + time.Duration(g.IntN(6000)-3000)*time.Microsecond
 }
@@ -320,14 +306,12 @@ func (g *generator) size() int {
 	return 32<<10 + g.IntN(200<<10)
 }
 
-// before is what the client sends together with its CONNECT.
 func (g *generator) before() {
 	s := g.s
 	s.Split = g.chance(10)
 	if g.chance(30) {
 		s.Early = 1 + g.IntN(600)
 		if g.chance(60) {
-			// Bytes that look like a request must not become one.
 			s.UpText = "GET http://x{id}.test/trap HTTP/1.1\r\nHost: x{id}.test\r\n\r\n"
 			s.Early = len(s.UpText) + 20
 		}
@@ -337,7 +321,6 @@ func (g *generator) before() {
 	}
 }
 
-// client is one act of the client.
 func (g *generator) client() {
 	if g.clientDead {
 		return
@@ -359,7 +342,6 @@ func (g *generator) client() {
 	g.add(st)
 }
 
-// target is one act of the far side in an open tunnel.
 func (g *generator) target() {
 	if g.farDead {
 		return
@@ -384,7 +366,6 @@ func (g *generator) target() {
 	g.add(st)
 }
 
-// upstream is the talk of the upstream proxy up to the final answer.
 func (g *generator) upstream() {
 	first := Step{Wait: "asked", Gap: g.gap()}
 	next := func(st Step) {
@@ -440,7 +421,7 @@ func (g *generator) upstream() {
 		next(Step{Who: "far", Op: "reply", Arg: []string{"101", "invalid", "10te", "10-103te", "103bad", "407bad", "403bad"}[g.IntN(7)]})
 	case n < 95:
 		next(Step{Who: "far", Op: []string{"rst", "fin"}[g.IntN(2)]})
-	default: // silence
+	default:
 		if g.chance(60) {
 			g.client()
 		}
@@ -475,7 +456,6 @@ func (g *generator) refusal(next func(Step)) {
 	}
 }
 
-// tunnel is what both sides do from the agreement on.
 func (g *generator) tunnel(wait string) {
 	from := len(g.s.Steps)
 	if g.chance(25) {
@@ -494,8 +474,6 @@ func (g *generator) tunnel(wait string) {
 			}
 		}
 	}
-	// The far side needs its connection. The client can act at any time, and
-	// often does so before it has the answer.
 	for i := from; i < len(g.s.Steps); i++ {
 		if st := &g.s.Steps[i]; st.Who == "far" {
 			if st.Wait == "" {
@@ -509,8 +487,6 @@ func (g *generator) tunnel(wait string) {
 	}
 }
 
-// steady lets one side send a little now and then for longer than T, while the
-// other one is silent. That must keep the tunnel open.
 func (g *generator) steady() {
 	who := "far"
 	if g.farOver || g.chance(50) && !g.clientOver {
@@ -521,8 +497,6 @@ func (g *generator) steady() {
 	}
 }
 
-// blocked fills the buffers of a side that does not read. Then something
-// happens to one of the two.
 func (g *generator) blocked(wait string) {
 	g.s.Block = true
 	sender, receiver := "far", "client"
@@ -539,23 +513,21 @@ func (g *generator) blocked(wait string) {
 	act := Step{Who: sender, Op: "rst", Wait: "blocked", Gap: g.gap()}
 	resume := Step{Who: receiver, Op: "resume", Gap: g.gap()}
 	switch n := g.IntN(100); {
-	case n < 40: // the abort comes while the proxy is stuck in a write
+	case n < 40:
 		g.add(act)
 		if g.chance(65) {
 			if g.chance(60) {
-				// Long enough for the proxy to notice the abort first.
 				resume.Gap = time.Duration(20+g.IntN(130)) * time.Millisecond
 			}
 			g.add(resume)
 		} else {
-			// Without R and T only the abort itself can end this.
 			g.s.Off, g.s.Limits = true, true
 		}
 	case n < 52:
 		act.Op = "fin"
 		g.add(act)
 		g.add(resume)
-	case n < 65: // the other direction must go on
+	case n < 65:
 		over := &g.clientOver
 		if receiver == "far" {
 			over = &g.farOver
@@ -567,7 +539,7 @@ func (g *generator) blocked(wait string) {
 	case n < 75:
 		act.Who = receiver
 		g.add(act)
-	default: // reverse traffic must not hide the blocked write
+	default:
 		over := g.clientOver
 		if receiver == "far" {
 			over = g.farOver
@@ -587,7 +559,6 @@ func (g *generator) blocked(wait string) {
 	}
 }
 
-// signal puts the signal to stop somewhere, and a new client behind it.
 func (g *generator) signal() {
 	at := g.IntN(len(g.s.Steps) + 1)
 	st := Step{Who: "proxy", Op: "signal", Gap: g.gap()}

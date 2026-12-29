@@ -63,9 +63,6 @@ func (r *runner) capacityTrial(ctx context.Context, scenario string, c Contestan
 	return tr, row
 }
 
-// searchCapacity finds a confirmed rate with a tested upper rate at most 10 %
-// higher that failed twice. It steps down after a failed confirmation, then
-// searches up again once a lower rate is confirmed.
 func searchCapacity(probe func(rate float64, dur time.Duration, label string) (CapacityTrial, error), initial, maxRate float64, capDur, confirmDur time.Duration) (float64, error) {
 	quickPass := map[int]bool{}
 	quickFail := map[int]bool{}
@@ -290,9 +287,6 @@ func (r *runner) findCapacity(ctx context.Context, scenario string, c Contestant
 	return rate, trials, nil
 }
 
-// findSaturation is the median throughput of three closed-loop runs. The capacity
-// that findCapacity returns has a latency limit, and one slow second can halve
-// it: in a race session it left Rust with room to spare at twice the "capacity".
 func (r *runner) findSaturation(ctx context.Context, c Contestant) (float64, error) {
 	var rates []float64
 	for range 3 {
@@ -307,7 +301,7 @@ func (r *runner) findSaturation(ctx context.Context, c Contestant) (float64, err
 			return 0, fmt.Errorf("S7 %s: %w", c.Name, err)
 		}
 		rate := row.Metrics["throughput_rps"]
-		if row.Valid && rate <= 0 { // S1 leaves out a rate that a helper may have limited
+		if row.Valid && rate <= 0 {
 			row.InvalidReason = fmt.Sprintf("the generator used %.0f %% of its CPUs and the upstream %.0f %%, and %.0f %% is the limit", row.GenCPUShare*100, row.UpstreamShare*100, helperLimit*100)
 		}
 		if !row.Valid || rate <= 0 {
@@ -319,10 +313,6 @@ func (r *runner) findSaturation(ctx context.Context, c Contestant) (float64, err
 	return median, nil
 }
 
-// undisturbed repeats a trial until other work on the host leaves it alone.
-// Interference says nothing about the proxy, so when every attempt is disturbed
-// it returns an error. Reporting a failed trial would send the search to a lower
-// rate and understate the capacity.
 func undisturbed(run func() (CapacityTrial, Row), wait func() error) (CapacityTrial, Row, error) {
 	for attempt := 0; ; attempt++ {
 		tr, row := run()
@@ -338,14 +328,12 @@ func undisturbed(run func() (CapacityTrial, Row), wait func() error) (CapacityTr
 	}
 }
 
-// Reruns are few, so each one waits until the disturbance has ended.
 const (
 	calmProbe   = 5 * time.Second
-	calmProbes  = 3                // this many quiet probes in a row
-	calmMaxWait = 10 * time.Minute // then try anyway; the rerun decides
+	calmProbes  = 3
+	calmMaxWait = 10 * time.Minute
 )
 
-// waitForCalm returns when other processes have been quiet for a while.
 func (r *runner) waitForCalm(ctx context.Context) error {
 	if r.opts.Quick {
 		return ctx.Err()
@@ -367,7 +355,6 @@ func (r *runner) waitForCalm(ctx context.Context) error {
 	})
 }
 
-// waitQuiet probes until want probes in a row are quiet, at most limit times.
 func waitQuiet(want, limit int, quiet func() (bool, error)) error {
 	run := 0
 	for n := 0; n < limit && run < want; n++ {

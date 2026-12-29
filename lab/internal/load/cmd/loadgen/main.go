@@ -1,17 +1,16 @@
-// Command loadgen is the lab's separate-process open-loop load generator.
-// It writes one JSON event object per line (S5 phases) and a final result
-// object with type "result" to stdout. It never imports contestant code.
 package main
 
 import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
 	"runtime"
+	"strconv"
 	"sync"
 	"syscall"
 	"time"
@@ -67,6 +66,14 @@ func main() {
 		cfg.Headers = append(cfg.Headers, h)
 		return nil
 	})
+	flag.Func("changing", "add a traceparent field, with a new value for this many requests in a hundred (S1, S6, S7)", func(s string) error {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 100 {
+			return errors.New("want 0 to 100")
+		}
+		cfg.Changing = &n
+		return nil
+	})
 	flag.StringVar(&outPath, "out", "", "optional path to also write the result JSON")
 	flag.Parse()
 
@@ -100,8 +107,6 @@ func main() {
 		_ = enc.Encode(ev)
 		outMu.Unlock()
 		if ev.Phase == "measure_start" {
-			// Give the runner a window to snapshot proxy/upstream counters after
-			// warm-up and before the first timed arrival.
 			time.Sleep(50 * time.Millisecond)
 		}
 	}

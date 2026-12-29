@@ -12,17 +12,13 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/stats"
 )
 
-// ReportOptions describes the measurements declared before an optimisation
-// round. Without Metrics the report uses the ordinary race margins instead.
 type ReportOptions struct {
 	Scenarios []string
 	Metrics   []string
-	Pair      [2]string // candidate, baseline
-	Blocks    int       // planned per session, for old results without plan.json
+	Pair      [2]string
+	Blocks    int
 }
 
-// Report reads existing sessions only. A profile label keeps different
-// budgets and network conditions separate within one family of claims.
 func Report(dirs []string, config ReportOptions) (string, error) {
 	if config.Blocks < 0 || len(dirs) == 0 {
 		return "", fmt.Errorf("need results directories and a non-negative block count")
@@ -74,6 +70,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	var input comparisonInput
 	var details strings.Builder
 	var labels, notes []string
+	unranked := map[string]bool{}
 	for label := range profiles {
 		labels = append(labels, label)
 	}
@@ -108,6 +105,7 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 			fmt.Fprintf(&details, "## Profile %s\n\n", strings.TrimSuffix(label, "/"))
 		}
 		p.opts.Pairs = [][2]string{pair}
+		unranked[label+"S4/"+transferSeconds] = helperLimited(pair, p.rows)
 		for _, note := range limitNotes(p.opts, p.rows) {
 			notes = append(notes, label+note)
 		}
@@ -121,9 +119,6 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// Extra blocks resolve uncertainty about harm. Never give a planned
-	// gain a second test at the same significance level. Incomplete claims
-	// stay at p=1, even if only the extension lost a pair.
 	gains := cmp
 	plan := maps.Clone(cmp.Options.Plan)
 	extended := false
@@ -142,11 +137,9 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 	}
 	var limits strings.Builder
 	renderLimits(&limits, notes)
-	return renderRound(gains, cmp, pair) + limits.String() + details.String(), nil
+	return renderRound(gains, cmp, pair, unranked) + limits.String() + details.String(), nil
 }
 
-// roundDecision implements "Accepting a round" in optimise.md. Both
-// percentages are changes from the baseline in the metric's own units.
 func roundDecision(r stats.Result, higher bool, blocks int) (gain, safe string) {
 	if r.Blocks != blocks {
 		return "not measured", "not measured"
@@ -154,8 +147,7 @@ func roundDecision(r stats.Result, higher bool, blocks int) (gain, safe string) 
 	if blocks != 12 && blocks != 24 {
 		return "exploratory", "exploratory"
 	}
-	// The canonical ratio may have gone through log, exp and a reciprocal.
-	// Allow for their rounding at an inclusive gain or strict loss boundary.
+	// The ratio passed through log, exp and a reciprocal; allow for their rounding at the boundaries.
 	const epsilon = 1e-14
 	improved := r.MedianRatio <= 1-r.Margin/2+epsilon && r.CIHigh < 1-epsilon
 	clear := r.CIHigh < 1+r.Margin-epsilon
@@ -193,7 +185,7 @@ func orient(r stats.Result, candidate string) stats.Result {
 	return r
 }
 
-func renderRound(gains, cmp *stats.Comparison, pair [2]string) string {
+func renderRound(gains, cmp *stats.Comparison, pair [2]string, unranked map[string]bool) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Optimisation round\n\nRatios are %s/%s. Holm correction covers %s. Other improvements are unplanned.\n\n", pair[0], pair[1], strings.Join(cmp.Options.NamedMetrics, ", "))
 	b.WriteString("Gain uses the first 12 planned blocks. A second row at 24 tests only for harm. Other counts are exploratory.\n\n")
@@ -211,6 +203,9 @@ func renderRound(gains, cmp *stats.Comparison, pair [2]string) string {
 		}
 		r = orient(r, pair[0])
 		gain, safe := roundDecision(r, higher, n)
+		if unranked[r.Metric] {
+			gain = notRanked
+		}
 		full := cmp.Results[i]
 		if full.Expected != n {
 			safe = "see 24 blocks"

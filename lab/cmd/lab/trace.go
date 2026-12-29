@@ -22,8 +22,6 @@ func init() {
 	isolated["trace"] = true
 }
 
-// Exit codes of lab trace: 0 accepted, 1 a scenario was rejected, 2 the tool
-// failed, 3 too much is undecided.
 func runTrace(args []string) int {
 	fs := flag.NewFlagSet("trace", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)

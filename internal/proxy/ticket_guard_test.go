@@ -19,7 +19,6 @@ func TestServiceTicketDoesNotWaitForRefresh(t *testing.T) {
 	if err != nil || !first.waited {
 		t.Fatalf("initial acquisition: waited %t, %v", first.waited, err)
 	}
-	// A request that has already waited once retries from the held ticket.
 	second, err := p.grant(t.Context(), &first)
 	if err != nil || second.token == first.token || second.generation != first.generation || second.waited {
 		t.Fatalf("retry from held ticket: waited %t, %v", second.waited, err)

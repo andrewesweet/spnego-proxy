@@ -9,8 +9,6 @@ import (
 	"time"
 )
 
-// Hold the writer just after the kernel has given it the reset. No
-// scheduler guarantee puts it back on the CPU before the reader sees EOF.
 func TestEndWhileWriterIsDescheduled(t *testing.T) {
 	for _, end := range []string{EvEnd, EvReset} {
 		t.Run(end, func(t *testing.T) {
@@ -62,9 +60,7 @@ func TestEndWhileWriterIsDescheduled(t *testing.T) {
 	}
 }
 
-// awaitClosed waits until the kernel has processed the peer's reset. Loopback
-// may deliver it after the peer's close has returned. TCP_INFO leaves the
-// pending error in place for the write.
+// Loopback can deliver a peer's reset after close returns; TCP_INFO keeps the pending error for the write.
 func awaitClosed(t *testing.T, c *net.TCPConn) {
 	t.Helper()
 	sc, err := c.SyscallConn()
@@ -76,7 +72,7 @@ func awaitClosed(t *testing.T, c *net.TCPConn) {
 		var state int
 		var infoErr error
 		if err := sc.Control(func(fd uintptr) {
-			// The first byte of struct tcp_info is the state.
+			// The first byte of struct tcp_info is the TCP state.
 			state, infoErr = syscall.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_INFO)
 		}); err != nil {
 			t.Fatal(err)

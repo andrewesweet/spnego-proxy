@@ -92,8 +92,6 @@ func authReq(token, target string) string {
 	return fmt.Sprintf("GET %s HTTP/1.1\r\nHost: any\r\nProxy-Authorization: Negotiate %s\r\n\r\n", target, token)
 }
 
-// The client can read the last byte before the server returns from
-// Write and updates BytesOut. A close after the response follows both.
 func waitForResponseEnd(t *testing.T, c net.Conn, br *bufio.Reader) {
 	t.Helper()
 	if err := c.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -156,7 +154,7 @@ func TestGETBytesHashAndCounters(t *testing.T) {
 
 func TestBulkBodies(t *testing.T) {
 	s := startServer(t)
-	const seed, size = 7, 100_000 // no whole number of chunks
+	const seed, size = 7, 100_000
 	stream := bulk.NewStream(seed, bulk.Chunk)
 	var body bytes.Buffer
 	if err := new(bulk.Writer).Write(&body, nil, &stream, 0, size); err != nil {

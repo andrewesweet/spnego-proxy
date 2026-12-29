@@ -26,7 +26,6 @@ func (s *slowState) addErr(kind string) {
 	s.mu.Unlock()
 }
 
-// streamSeedState matches the upstream's seedState FNV hash of seed=N.
 func streamSeedState(seed uint64) uint64 {
 	h := uint64(14695981039346656037)
 	for _, b := range []byte(strconv.FormatUint(seed, 10)) {

@@ -8,7 +8,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
 )
 
-// A profiler writes its file when the proxy gets SIGTERM. By default a proxy is killed.
 func TestTerminateLetsTheProxyWriteItsFile(t *testing.T) {
 	exe, err := os.Executable()
 	if err != nil {

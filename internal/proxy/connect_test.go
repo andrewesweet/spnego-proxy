@@ -1,16 +1,5 @@
 package proxy
 
-// connect_test.go — RFC compliance tests for CONNECT tunnel handling.
-//
-// Requirements covered:
-//
-//	D2 — Drain buffered data on tunnel close (RFC 9110 §9.3.6 MUST)
-//	D3 — No Transfer-Encoding in CONNECT 2xx response (RFC 9112 §6.1 MUST NOT)
-//	D4 — Restrict CONNECT to safe ports (RFC 9110 §9.3.6 SHOULD)
-//	D5 — Close connection when rejecting a CONNECT request (RFC 9112 §11.2 MUST)
-//	D6 — Wait for upstream 2xx before forwarding client payload (RFC 9110 §9.3.6 MUST)
-//	D7 — Do not send 2xx to client without established upstream connection (RFC 9110 §9.3.6 MUST NOT)
-
 import (
 	"bufio"
 	"context"
@@ -30,19 +19,6 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// Test helpers
-// ---------------------------------------------------------------------------
-
-// newMockConnectUpstream starts a TCP listener on a random port, spawns an
-// accept goroutine that performs the CONNECT handshake (reads the request,
-// validates it is a CONNECT, writes HTTP 200), and then calls afterConnect
-// with the raw net.Conn so the caller can implement custom post-handshake
-// behaviour (idle, echo, payload inspection, etc.).
-//
-// The accept goroutine is bound to t.Context() so it unblocks and exits
-// cleanly if the test panics or its deadline expires. The listener is
-// registered for cleanup via t.Cleanup.
 func newMockConnectUpstream(t *testing.T, afterConnect func(ctx context.Context, conn net.Conn)) net.Listener {
 	t.Helper()
 
@@ -61,7 +37,6 @@ func newMockConnectUpstream(t *testing.T, afterConnect func(ctx context.Context,
 		}
 		defer func() { _ = conn.Close() }()
 
-		// Unblock the blocking conn operations when the test context is done.
 		go func() {
 			<-ctx.Done()
 			_ = conn.SetDeadline(time.Now())
@@ -94,12 +69,6 @@ func newMockConnectUpstream(t *testing.T, afterConnect func(ctx context.Context,
 	return ln
 }
 
-// ---------------------------------------------------------------------------
-// D4 — Port restriction
-// ---------------------------------------------------------------------------
-
-// TestD4_ConnectPortRestriction verifies that when connectPorts is set, the
-// proxy allows CONNECT to listed ports and rejects unlisted ones with 403.
 func TestD4_ConnectPortRestriction(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -133,7 +102,6 @@ func TestD4_ConnectPortRestriction(t *testing.T) {
 					t.Errorf("body: want mention of http_request_denied, got %q", body)
 				}
 
-				// Upstream must not have received any request.
 				if n := len(reqs); n != 0 {
 					t.Errorf("upstream received %d request(s), want 0", n)
 				}
@@ -142,9 +110,7 @@ func TestD4_ConnectPortRestriction(t *testing.T) {
 	}
 }
 
-// TestD1_ConnectTargetWithoutValidPortRejected verifies that a CONNECT target
-// that is not host:port gets a 400 and goes nowhere (RFC 9110 §9.3.6), on
-// both routes and whatever the port list says.
+// RFC 9110 §9.3.6.
 func TestD1_ConnectTargetWithoutValidPortRejected(t *testing.T) {
 	for _, target := range []string{
 		"example.com", "example.com:", "example.com:0", "example.com:65536", "example.com:https",
@@ -170,15 +136,11 @@ func TestD1_ConnectTargetWithoutValidPortRejected(t *testing.T) {
 	}
 }
 
-// TestD4_EmptyPortListAllowsAll verifies that when connectPorts is empty
-// (the default), any port is allowed for CONNECT.
 func TestD4_EmptyPortListAllowsAll(t *testing.T) {
-	// nil respFunc: the default 200 OK mock is sufficient for CONNECT.
 	upstream := NewMockUpstreamProxy(t, nil)
 	t.Cleanup(upstream.Close)
 
 	proxy := NewProxyUnderTest(t, upstream.Addr())
-	// ConnectPorts is left empty — all ports allowed.
 	t.Cleanup(proxy.Close)
 
 	for _, port := range []string{"25", "443", "8080", "9999"} {
@@ -206,8 +168,6 @@ func TestD4_EmptyPortListAllowsAll(t *testing.T) {
 	}
 }
 
-// TestConnectPortWildcard verifies that using "*" in the allowed ports list
-// permits CONNECT to any port, including non-standard ones like 8080.
 func TestConnectPortWildcard(t *testing.T) {
 	raw := "CONNECT example.com:8080 HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"
 	resp, _ := proxyRawRoundTrip(t, raw, func(p *ProxyUnderTest) {
@@ -217,17 +177,6 @@ func TestConnectPortWildcard(t *testing.T) {
 	assertStatusCode(t, resp, http.StatusOK)
 }
 
-// ---------------------------------------------------------------------------
-// D6 — Payload gating: client payload must not reach upstream before 2xx
-// ---------------------------------------------------------------------------
-
-// TestD6_ClientPayloadNotSentBeforeUpstream2xx verifies that the proxy does
-// not forward any client-side tunnel data to the upstream until after the
-// upstream responds with 2xx for the CONNECT request.
-//
-// The test injects a 100ms upstream delay before sending the CONNECT response,
-// then checks whether any payload bytes arrived at the upstream before the
-// response was sent.
 func TestD6_ClientPayloadNotSentBeforeUpstream2xx(t *testing.T) {
 	const clientHello = "TLS-CLIENT-HELLO-BYTES"
 
@@ -263,7 +212,6 @@ func TestD6_ClientPayloadNotSentBeforeUpstream2xx(t *testing.T) {
 	}
 	_ = req.Body.Close()
 
-	// Check both the reader and the socket throughout the delay.
 	_ = peer.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
 	if _, err := reader.Peek(1); !isTimeoutError(err) {
 		t.Fatalf("expected no payload before 2xx, got %v", err)
@@ -279,7 +227,6 @@ func TestD6_ClientPayloadNotSentBeforeUpstream2xx(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// Read the payload before closing. Unread data can cause a TCP reset.
 	got := make([]byte, len(clientHello))
 	if _, err := io.ReadFull(reader, got); err != nil || string(got) != clientHello {
 		t.Fatalf("payload after 2xx = %q, %v", got, err)
@@ -378,14 +325,6 @@ func TestD6D7_ConnectInterimResponsesBeforeFinal(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// D7 — No premature 2xx: upstream non-2xx must be relayed to client, not 200
-// ---------------------------------------------------------------------------
-
-// TestD7_UpstreamNon2xxRelayedToClient verifies that when the upstream proxy
-// rejects a CONNECT request with a non-2xx response (e.g. 403), the proxy
-// relays the upstream status code to the client rather than synthesising its
-// own 200.
 func TestD7_UpstreamNon2xxRelayedToClient(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, func(_ *http.Request) *http.Response {
 		body := "CONNECT denied by upstream"
@@ -434,10 +373,8 @@ func TestD7_UpstreamNon2xxRelayedToClient(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// D7: client must receive the upstream's actual status, not a synthetic 200.
 	assertStatusCode(t, resp, http.StatusForbidden)
 
-	// Verify the upstream rejection body is forwarded intact.
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("read body: %v", err)
@@ -453,19 +390,13 @@ func TestD7_UpstreamNon2xxRelayedToClient(t *testing.T) {
 	waitForDone(t, done)
 }
 
-// ---------------------------------------------------------------------------
-// D5 — Close on rejection: connection closed after CONNECT rejection
-// ---------------------------------------------------------------------------
-
-// TestD5_ConnectionClosedAfterConnectRejection verifies that when a CONNECT
-// request is rejected (due to port restriction), the proxy closes the client
-// connection after sending the error response per RFC 9112 §11.2.
+// RFC 9112 §11.2.
 func TestD5_ConnectionClosedAfterConnectRejection(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, nil)
 	t.Cleanup(upstream.Close)
 
 	proxy := NewProxyUnderTest(t, upstream.Addr())
-	proxy.SetConnectPorts([]string{"443"}) // only 443 allowed
+	proxy.SetConnectPorts([]string{"443"})
 	t.Cleanup(proxy.Close)
 
 	client, err := net.DialTimeout("tcp", proxy.Addr(), 5*time.Second)
@@ -474,7 +405,6 @@ func TestD5_ConnectionClosedAfterConnectRejection(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
-	// Send CONNECT to disallowed port 25.
 	_, err = io.WriteString(client, "CONNECT example.com:25 HTTP/1.1\r\nHost: example.com:25\r\n\r\n")
 	if err != nil {
 		t.Fatalf("write CONNECT: %v", err)
@@ -488,8 +418,6 @@ func TestD5_ConnectionClosedAfterConnectRejection(t *testing.T) {
 	_, _ = io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 
-	// D5: after the error response the proxy must close the connection.
-	// Attempting to read from the connection should return EOF promptly.
 	_ = client.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 1)
 	_, err = client.Read(buf)
@@ -500,19 +428,10 @@ func TestD5_ConnectionClosedAfterConnectRejection(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// D2 — Drain buffered data on tunnel close
-// ---------------------------------------------------------------------------
-
-// TestD2_UpstreamBufferedDataDrainedOnClose verifies that when the upstream
-// closes its side of the CONNECT tunnel with pending data, all buffered bytes
-// are delivered to the client before EOF. This tests the upstream->client
-// direction of D2 (RFC 9110 §9.3.6).
+// RFC 9110 §9.3.6.
 func TestD2_UpstreamBufferedDataDrainedOnClose(t *testing.T) {
 	const tunnelPayload = "TUNNEL-DATA-FROM-UPSTREAM-THAT-MUST-ARRIVE"
 
-	// We need to inject tunnel data after the 200 response, so use a raw
-	// listener instead of MockUpstreamProxy.
 	rawUpstream, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
@@ -526,13 +445,11 @@ func TestD2_UpstreamBufferedDataDrainedOnClose(t *testing.T) {
 		}
 		defer func() { _ = conn.Close() }()
 
-		// Read the CONNECT request from the proxy.
 		reader := bufio.NewReader(conn)
 		if _, err := http.ReadRequest(reader); err != nil {
 			return
 		}
 
-		// Send 200 response.
 		resp := &http.Response{
 			StatusCode: http.StatusOK,
 			ProtoMajor: 1,
@@ -542,10 +459,7 @@ func TestD2_UpstreamBufferedDataDrainedOnClose(t *testing.T) {
 		}
 		_ = resp.Write(conn)
 
-		// Write tunnel data and close — the proxy must drain all of it
-		// to the client.
 		_, _ = conn.Write([]byte(tunnelPayload))
-		// Connection closes via defer, signaling EOF to the proxy.
 	}()
 
 	proxy := NewProxyUnderTest(t, rawUpstream.Addr().String())
@@ -557,13 +471,11 @@ func TestD2_UpstreamBufferedDataDrainedOnClose(t *testing.T) {
 	}
 	defer func() { _ = client.Close() }()
 
-	// Send CONNECT request.
 	_, err = io.WriteString(client, "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
 	if err != nil {
 		t.Fatalf("write CONNECT: %v", err)
 	}
 
-	// Read the 200 response.
 	br := bufio.NewReader(client)
 	resp, err := http.ReadResponse(br, nil)
 	if err != nil {
@@ -572,7 +484,6 @@ func TestD2_UpstreamBufferedDataDrainedOnClose(t *testing.T) {
 	_ = resp.Body.Close()
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// Read all tunnel data — the proxy must deliver every byte before EOF.
 	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 	data, err := io.ReadAll(br)
 	if err != nil {
@@ -583,20 +494,13 @@ func TestD2_UpstreamBufferedDataDrainedOnClose(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// D3 — RFC 9112 §6.1: No Transfer-Encoding in CONNECT 2xx response
-// ---------------------------------------------------------------------------
+// RFC 9112 §6.1.
 
-// TestD3_RFC9112_NoTransferEncodingInCONNECTResponse verifies that when the
-// upstream returns a 200 Connection Established response to a CONNECT request,
-// the proxy does not add or forward a Transfer-Encoding header to the client.
 func TestD3_RFC9112_NoTransferEncodingInCONNECTResponse(t *testing.T) {
 	upstream := NewMockUpstreamProxy(t, func(req *http.Request) *http.Response {
 		if req.Method != http.MethodConnect {
 			t.Errorf("expected CONNECT, got %s", req.Method)
 		}
-		// Return a minimal 200 Connection Established. The proxy must
-		// not inject Transfer-Encoding into the forwarded response.
 		return &http.Response{
 			StatusCode: http.StatusOK,
 			ProtoMajor: 1,
@@ -627,31 +531,19 @@ func TestD3_RFC9112_NoTransferEncodingInCONNECTResponse(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// The upstream returned 200; verify the forwarded response.
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// D3: Transfer-Encoding MUST NOT appear in the CONNECT 2xx response.
 	assertHeaderAbsent(t, resp.Header, "Transfer-Encoding")
 
-	// Content-Length and Connection: close MUST NOT appear in the CONNECT
-	// 2xx response — they cause Bun/undici to close the connection before
-	// the TLS handshake through the tunnel can begin.
+	// Content-Length and Connection: close make Bun/undici close before the TLS handshake.
 	assertHeaderAbsent(t, resp.Header, headerContentLength)
 	assertHeaderAbsent(t, resp.Header, headerConnection)
 }
 
-// ---------------------------------------------------------------------------
-// VR-006 — Idle timeout for CONNECT tunnels (issue #145)
-// ---------------------------------------------------------------------------
+// VR-006, issue #145.
 
-// TestConnectTunnelIdleTimeout verifies that a CONNECT tunnel is closed by the
-// proxy when no data flows in either direction within the idle timeout window.
 func TestConnectTunnelIdleTimeout(t *testing.T) {
-	// Mock upstream that accepts CONNECT and then idles.
 	connectUpstream := newMockConnectUpstream(t, func(_ context.Context, conn net.Conn) {
-		// Idle — block until either data arrives or the test context cancels.
-		// The deadline-setter goroutine in newMockConnectUpstream ensures we
-		// unblock on context cancellation, so a plain Read is sufficient.
 		buf := make([]byte, 1)
 		_, _ = conn.Read(buf)
 	})
@@ -677,7 +569,6 @@ func TestConnectTunnelIdleTimeout(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// Tunnel should close within the idle timeout + slack.
 	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
 	buf := make([]byte, 1)
 	_, err = conn.Read(buf)
@@ -810,13 +701,8 @@ func TestTunnelClockElapsedOffsets(t *testing.T) {
 	})
 }
 
-// TestConnectTunnelIdleTimeoutResetOnData verifies that observed transport
-// progress within each idle window keeps the tunnel open.
 func TestConnectTunnelIdleTimeoutResetOnData(t *testing.T) {
-	// Mock upstream that echoes data back.
 	connectUpstream := newMockConnectUpstream(t, func(_ context.Context, conn net.Conn) {
-		// Echo data back until the connection is closed (including when the
-		// test context cancels and newMockConnectUpstream sets the deadline).
 		buf := make([]byte, 1024)
 		for {
 			n, err := conn.Read(buf)
@@ -850,8 +736,6 @@ func TestConnectTunnelIdleTimeoutResetOnData(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// Send data every 100ms for 500ms total — all within the 200ms idle timeout
-	// because each send resets the deadline.
 	for range 5 {
 		time.Sleep(100 * time.Millisecond)
 		msg := []byte("ping")
@@ -869,15 +753,11 @@ func TestConnectTunnelIdleTimeoutResetOnData(t *testing.T) {
 	}
 }
 
-// TestConnectTunnelOneWayTransferOutlastsIdleTimeout verifies that the idle
-// timeout measures the tunnel as a whole rather than each direction. Observed
-// upload progress within each idle window keeps the silent reverse direction
-// available for the upstream's reply.
 func TestConnectTunnelOneWayTransferOutlastsIdleTimeout(t *testing.T) {
 	const (
 		idleTimeout = 500 * time.Millisecond
 		chunk       = "chunk\n"
-		chunks      = 30 // 3x the idle timeout at one chunk per idleTimeout/10.
+		chunks      = 30
 		reply       = "done\n"
 	)
 
@@ -915,7 +795,6 @@ func TestConnectTunnelOneWayTransferOutlastsIdleTimeout(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// Upload for 3x the idle timeout while the upstream sends nothing.
 	uploadStart := time.Now()
 	for range chunks {
 		if _, err := conn.Write([]byte(chunk)); err != nil {
@@ -939,15 +818,11 @@ func TestConnectTunnelOneWayTransferOutlastsIdleTimeout(t *testing.T) {
 	}
 }
 
-// TestConnectTunnelOneWayDownloadOutlastsIdleTimeout is the mirror of
-// TestConnectTunnelOneWayTransferOutlastsIdleTimeout: observed download progress
-// within each idle window keeps the silent upload direction open. An upstream
-// that reads EOF treats it as a disconnect and stops sending.
 func TestConnectTunnelOneWayDownloadOutlastsIdleTimeout(t *testing.T) {
 	const (
 		idleTimeout = 500 * time.Millisecond
 		chunk       = "chunk\n"
-		chunks      = 30 // 3x the idle timeout at one chunk per idleTimeout/10.
+		chunks      = 30
 	)
 
 	var mu sync.Mutex
@@ -956,8 +831,6 @@ func TestConnectTunnelOneWayDownloadOutlastsIdleTimeout(t *testing.T) {
 	downloadDone := make(chan struct{})
 	connectUpstream := newMockConnectUpstream(t, func(_ context.Context, conn net.Conn) {
 		defer close(downloadDone)
-		// Report how much had been sent when the client side of the tunnel
-		// first reads EOF, i.e. when the proxy half-closes the quiet direction.
 		go func() {
 			_, _ = conn.Read(make([]byte, 1))
 			mu.Lock()
@@ -999,7 +872,6 @@ func TestConnectTunnelOneWayDownloadOutlastsIdleTimeout(t *testing.T) {
 	defer func() { _ = resp.Body.Close() }()
 	assertStatusCode(t, resp, http.StatusOK)
 
-	// Read the whole download without sending anything back.
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	got, err := io.ReadAll(br)
 	<-downloadDone
@@ -1022,11 +894,6 @@ func TestConnectTunnelOneWayDownloadOutlastsIdleTimeout(t *testing.T) {
 	}
 }
 
-// TestConnectTunnelStalledReaderCloses verifies that a tunnel whose reader
-// stops reading is cut at the idle timeout and closed within the final drain.
-// Without a write deadline the proxy blocks in dst.Write once the socket
-// buffers fill, and nothing ends the tunnel until the stalled peer closes its
-// socket.
 func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 	const idleTimeout = 500 * time.Millisecond
 
@@ -1058,7 +925,6 @@ func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	// Handle exactly one client so the test can observe when its session ends.
 	sessionDone := make(chan struct{})
 	go func() {
 		clientConn, err := ln.Accept()
@@ -1103,9 +969,6 @@ func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 		<-uploadDone
 	}()
 
-	// Never read the tunnel body again: the proxy's writes to this client must
-	// eventually stall, the idle timeout must cut the tunnel, and the final
-	// drain must close the session.
 	closeBudget := idleTimeout + lingerTimeout + time.Second
 	select {
 	case <-sessionDone:
@@ -1117,8 +980,6 @@ func TestConnectTunnelStalledReaderCloses(t *testing.T) {
 		t.Fatalf("upstream received %d reverse-traffic bytes, want at least two uploads", got)
 	}
 
-	// The tunnel must have carried payload before it closed, so this test
-	// cannot pass on a session that ended before forwarding anything.
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	buffered, _ := io.ReadAll(br)
 	if len(buffered) == 0 {
@@ -1307,12 +1168,7 @@ func TestForwardTunnelStalledReaderClosesBothDirections(t *testing.T) {
 			t.Run(transport+"/"+direction, func(t *testing.T) {
 				run := func(t *testing.T) {
 					const timeout = time.Second
-					// The budget absorbs the platform ramp before the stall
-					// solidifies: darwin's receive autotuning
-					// delays the solid stall past Linux's millisecond-scale
-					// saturation. pipe has no kernel buffer, so its
-					// virtual-time budget only needs room for the final F
-					// drain after T.
+					// Darwin's receive autotuning delays a solid stall past Linux's saturation; pipe has no kernel buffer.
 					closeBudget := 30 * timeout
 					if transport == "pipe" {
 						closeBudget = timeout + lingerTimeout + time.Second
@@ -1447,7 +1303,6 @@ func TestForwardTunnelEOFAllowsReverseReply(t *testing.T) {
 	}
 }
 
-// isEOForClosed returns true if the error indicates a closed or EOF connection.
 func isEOForClosed(err error) bool {
 	if err == nil {
 		return false

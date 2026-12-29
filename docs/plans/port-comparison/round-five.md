@@ -31,6 +31,6 @@ that limit. The lab thread looks for a generator with more room. If it finds one
 
 They do not use up the allowance.
 
-- **Go:** the slow state in the p99 of S6, 1.045 [1.008, 1.827]. Explain it, and repair it if it is yours.
+- **Go:** nothing. The slow state in the p99 of S6 turned out to be in round three's program too.
 - **Rust:** win back the time that the repair for urgent marks costs in S2. It adds a `setsockopt` and a `recv` for each socket of a tunnel.
 - **Blood:** say where the 5 % of S2 CPU on two cores come from. `share` is meant to do nothing there.

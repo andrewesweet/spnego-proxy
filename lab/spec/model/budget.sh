@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Checks Budget.tla: the bound of BREAKER-15 (PROMISE-B2), and five changes that must break it.
 # Needs TLA2TOOLS (the path of tla2tools.jar, 1.7.4) and Java 11 or later.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -7,7 +6,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bad=0
-check() { # name, invariant, wanted verdict, constants...
+check() {
 	local name=$1 inv=$2 want=$3 got=broken
 	shift 3
 	mkdir "$work/$name"

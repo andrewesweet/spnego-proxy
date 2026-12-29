@@ -12,18 +12,14 @@ import (
 	"time"
 )
 
-// lingerLimit is generous: proxies commonly read on for 0.5 s to 2 s.
 const lingerLimit = 10 * time.Second
 
-// runEndlessClient sends a request that earns an error answer and never stops
-// sending. A proxy that reads on until the client is done would never close.
 func runEndlessClient(ctx context.Context, cc *CaseContext) error {
 	k, err := startFreshKDC(ctx)
 	if err != nil {
 		return err
 	}
 	defer k.Stop()
-	// A port that was just released, so nothing listens on it.
 	dead, stop, err := startRawTarget(func(net.Conn) {})
 	if err != nil {
 		return err
@@ -35,7 +31,6 @@ func runEndlessClient(ctx context.Context, cc *CaseContext) error {
 	}
 	defer p.Stop()
 
-	// Large writes without a pause: the proxy must always find more data to read.
 	chunk := strings.Repeat("x", 64<<10)
 	kinds := []struct {
 		name, request, more string
@@ -82,9 +77,7 @@ func endlessClient(addr, request, more string, status int) error {
 	}()
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	m, err := ReadResponse(bufio.NewReader(conn), false)
-	// A proxy that closes at once causes a reset, which can cost the client the
-	// answer. The writer may take the reset, and then the reader sees EOF. This
-	// rule is only about the end of the connection, so both are a pass.
+	// Closing with unread input sends RST, which may race the answer and surface as EOF.
 	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil
 	}

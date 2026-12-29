@@ -17,8 +17,6 @@ func http234TestError(status int, token, body string) []byte {
 		status, token, len(body), body))
 }
 
-// Covers the three http234-bare-cr-response-* cases: each uses the same
-// checker, and these mutations stand in for a proxy with each planted fault.
 func TestHTTP234BareCRCatchesPlantedFaults(t *testing.T) {
 	good := http234TestError(502, "http_protocol_error", "spnego-proxy error: http_protocol_error\n")
 	if err := http234CheckBareCRAnswer(good, io.EOF, false); err != nil {
@@ -49,8 +47,6 @@ func TestHTTP234BareCRCatchesPlantedFaults(t *testing.T) {
 	}
 }
 
-// Covers http234-chunk-lf-upstream and http234-chunk-lf-direct. Mutations of
-// the client answer plant the faults that the live case must reject.
 func TestHTTP234ChunkLFCatchesPlantedFaults(t *testing.T) {
 	const chunkedHead = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
 	good := []struct {
@@ -115,8 +111,6 @@ const (
 	http234WarnLog   = `{"level":"WARN","msg":"unrestricted listener: -allowed-ips is empty","addr":"[::]:1234"}`
 )
 
-// Covers the three http234-listener-* cases through the observer shared with
-// their live checks.
 func TestHTTP234ListenerCatchesPlantedFaults(t *testing.T) {
 	withOne := listenerObservation{
 		listenLogged:   true,
@@ -176,8 +170,6 @@ func http234TestTraceAnswer(body string) []byte {
 	return []byte(fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: message/http\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s", len(body), body))
 }
 
-// Covers http234-trace-forwarding-flags and the refusal checker used by
-// http234-trace-invalid-host and http234-trace-invalid-target.
 func TestHTTP234TraceCatchesPlantedFaults(t *testing.T) {
 	const want = "TRACE http://example.com/x HTTP/1.1\r\nHost: example.com\r\nMax-Forwards: 0\r\nForwarded: for=_old\r\n\r\n"
 	good := http234TestTraceAnswer(want)

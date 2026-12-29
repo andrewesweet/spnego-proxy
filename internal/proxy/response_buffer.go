@@ -5,22 +5,15 @@ import (
 	"sync"
 )
 
-// responseBufferSize holds a response head and a small body.
 const responseBufferSize = 8 << 10
 
 var responseBufferPool = sync.Pool{New: func() any { return new(responseBuffer) }}
 
-// responseBuffer joins the many small writes of one response into few. net/http
-// writes the status line, every header field and the body separately, and each
-// write to the socket is a system call and a segment.
-//
-// It holds bytes only while the proxy has more of the response in hand: the
-// responseConn that the response comes from flushes it before it waits for the
-// server. So a streamed body reaches the client as it arrives.
+// net/http writes the status line, each field and the body on their own.
 type responseBuffer struct {
 	conn net.Conn
 	n    int
-	err  error // the first write error
+	err  error
 	buf  [responseBufferSize]byte
 }
 
@@ -56,7 +49,6 @@ func (b *responseBuffer) Write(p []byte) (int, error) {
 	return max(int(n)-held, 0), err
 }
 
-// flush writes what is held.
 func (b *responseBuffer) flush() error {
 	if b.err != nil || b.n == 0 {
 		return b.err

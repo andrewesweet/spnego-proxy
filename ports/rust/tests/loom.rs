@@ -1,7 +1,3 @@
-//! A few clients ask for tokens while the logins fail, in every schedule that switches threads
-//! against their will at most three times.
-//!
-//! Run with `cargo test --release --features loom --test loom`.
 #![cfg(feature = "loom")]
 
 use std::time::Duration;

@@ -77,13 +77,10 @@ impl Default for Options {
 
 #[derive(Debug, PartialEq)]
 pub enum ParseError {
-    /// `-h` or `-help`.
     Help,
-    /// Anything the flag syntax rejects, with the message to print.
     Usage(String),
 }
 
-/// The place a flag's value is stored, which also decides how the value is read.
 enum Slot<'a> {
     Text(&'a mut String),
     Switch(&'a mut bool),
@@ -101,7 +98,7 @@ impl Slot<'_> {
         }
     }
 
-    /// The default to show in the usage text. Go leaves out empty and false values.
+    /// Go's usage default: empty and false values are omitted.
     fn default_text(&self) -> Option<String> {
         match self {
             Slot::Text(text) => (!text.is_empty()).then(|| format!("{text:?}")),
@@ -132,7 +129,6 @@ impl Slot<'_> {
     }
 }
 
-/// Every flag in alphabetical order, with the text for the usage message.
 #[expect(clippy::too_many_lines, reason = "one entry per flag")]
 fn flags(o: &mut Options) -> Vec<(&'static str, Slot<'_>, &'static str)> {
     use Slot::{Integer, Switch, Text, Time};
@@ -261,7 +257,6 @@ fn flags(o: &mut Options) -> Vec<(&'static str, Slot<'_>, &'static str)> {
     ]
 }
 
-/// Parses the arguments after the program name. Like Go, it stops at the first non-flag argument.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, ParseError> {
     let mut options = Options::default();
     let mut args = args.into_iter();
@@ -271,7 +266,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, ParseErr
         };
         let flag = flag.strip_prefix('-').unwrap_or(flag);
         if flag.is_empty() {
-            break; // "--" ends the flags.
+            break;
         }
         if flag.starts_with(['-', '=']) {
             return Err(ParseError::Usage(format!("bad flag syntax: {arg}")));
@@ -308,7 +303,6 @@ fn parse_bool(text: &str) -> Option<bool> {
     }
 }
 
-/// Reads an integer with Go's base prefixes (`0x`, `0o`, `0b`, and a leading `0` for octal).
 fn parse_int(text: &str) -> Option<i64> {
     let (sign, digits) = match text.as_bytes().first()? {
         b'-' => ("-", &text[1..]),
@@ -339,7 +333,6 @@ fn parse_int(text: &str) -> Option<i64> {
 
 const THRESHOLD_MAX: i64 = u32::MAX as i64;
 
-/// Rejects values that would silently change what the circuit breaker does.
 pub fn validate(options: &Options) -> Result<u32, String> {
     let threshold = u32::try_from(options.cb_threshold)
         .ok()
@@ -386,7 +379,6 @@ pub fn validate(options: &Options) -> Result<u32, String> {
     Ok(threshold)
 }
 
-/// The version line, from what the build environment provided.
 pub fn version_string() -> String {
     format_version(
         option_env!("SPNEGO_PROXY_VERSION").unwrap_or(""),
@@ -413,7 +405,6 @@ pub fn usage() -> String {
         let default = slot
             .default_text()
             .map_or_else(String::new, |value| format!(" (default {value})"));
-        // Writing to a String cannot fail.
         let _ = writeln!(text, "  -{name}{space}{kind}\n    \t{description}{default}");
     }
     text

@@ -6,12 +6,6 @@ import (
 	"time"
 )
 
-// The histogram is log-linear: values below 1024 ns are exact, and above
-// that each power of two is split into 128 equal-width sub-buckets. The
-// half-width of a bucket relative to its lower bound is at most 1/256
-// (0.39 %), comfortably below the lab's 1 % error budget. A quantile is
-// reported at its bucket midpoint, so its relative error is below 0.4 % for
-// every value >= 1 us.
 const (
 	histSubBits    = 7
 	histSubBuckets = 1 << histSubBits
@@ -20,8 +14,6 @@ const (
 	histBuckets    = histLinearMax + (histMaxBits-10)*histSubBuckets
 )
 
-// Histogram counts durations in nanoseconds with bounded relative error. It
-// is not safe for concurrent use; each worker keeps one and merges at the end.
 type Histogram struct {
 	counts [histBuckets]uint64
 	Count  uint64
@@ -30,7 +22,6 @@ type Histogram struct {
 	sumNS  float64
 }
 
-// Add records d. Negative durations are clamped to zero.
 func (h *Histogram) Add(d time.Duration) {
 	var ns uint64
 	if d > 0 {
@@ -48,7 +39,6 @@ func (h *Histogram) Add(d time.Duration) {
 	h.sumNS += float64(ns)
 }
 
-// Merge adds all observations from o into h.
 func (h *Histogram) Merge(o *Histogram) {
 	if o == nil || o.Count == 0 {
 		return
@@ -98,8 +88,6 @@ func histBucketValue(idx int) uint64 {
 	return low + step/2
 }
 
-// Quantile returns the q-quantile (0 <= q <= 1), or 0 when empty. For an
-// empty histogram it returns 0. Values are rounded to bucket midpoints.
 func (h *Histogram) Quantile(q float64) time.Duration {
 	if h == nil || h.Count == 0 {
 		return 0
@@ -127,8 +115,6 @@ func (h *Histogram) Quantile(q float64) time.Duration {
 	return time.Duration(h.Max)
 }
 
-// LatencySummary is the JSON-friendly form of a histogram's quantiles, in
-// milliseconds.
 type LatencySummary struct {
 	Count  int64   `json:"count"`
 	MinMs  float64 `json:"min_ms"`
@@ -140,7 +126,6 @@ type LatencySummary struct {
 	MeanMs float64 `json:"mean_ms"`
 }
 
-// Summary converts the histogram quantiles to milliseconds.
 func (h *Histogram) Summary() LatencySummary {
 	if h == nil || h.Count == 0 {
 		return LatencySummary{}

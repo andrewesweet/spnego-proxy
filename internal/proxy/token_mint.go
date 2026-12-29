@@ -23,11 +23,6 @@ import (
 	"github.com/jcmturner/gokrb5/v8/types"
 )
 
-// tokenMint makes SPNEGO tokens for one service ticket. Two tokens for the same
-// ticket differ only in the authenticator, which holds the time and a random
-// number. gokrb5 derives the keys and encodes the whole structure by reflection
-// for each token; tokenMint keeps the keys and every part that stays the same.
-// It is not safe for concurrent use.
 type tokenMint struct {
 	// library makes the tokens instead if the session key has another
 	// encryption type than those of RFC 3962. It is nil otherwise.
@@ -44,7 +39,7 @@ type tokenMint struct {
 	krb5OID       []byte
 	spnegoOID     []byte
 
-	plain []byte // scratch space
+	plain []byte
 }
 
 // macLength is the length of the truncated HMAC of RFC 3962.
@@ -52,7 +47,6 @@ const macLength = 12
 
 var errTokenShape = errors.New("unexpected token structure")
 
-// newTokenMint returns an error if the session key cannot make a token.
 func newTokenMint(cl *client.Client, ticket messages.Ticket, key types.EncryptionKey) (*tokenMint, error) {
 	sample, err := spnego.NewKRB5TokenAPREQ(cl, ticket, key, []int{gssapi.ContextFlagInteg, gssapi.ContextFlagConf}, nil)
 	if err != nil {
@@ -70,7 +64,6 @@ func newTokenMint(cl *client.Client, ticket messages.Ticket, key types.Encryptio
 	return &tokenMint{library: &sample, key: key}, nil
 }
 
-// libraryToken makes a token with gokrb5 from the sample token.
 func (m *tokenMint) libraryToken(now time.Time, microsecond int) (string, error) {
 	var random [4]byte
 	if _, err := rand.Read(random[:]); err != nil {
@@ -113,7 +106,6 @@ func (m *tokenMint) deriveKeys(key types.EncryptionKey) error {
 	return err
 }
 
-// copyStructure keeps the unchanging fields of a token made by gokrb5.
 func (m *tokenMint) copyStructure(token spnego.KRB5Token) error {
 	authenticator, err := token.APReq.Authenticator.Marshal()
 	if err != nil {
@@ -141,8 +133,6 @@ func (m *tokenMint) copyStructure(token spnego.KRB5Token) error {
 	return err
 }
 
-// fieldsBefore returns the encoded fields of a sequence up to the field with the
-// given context tag, and that field. der is the sequence inside one explicit tag.
 func fieldsBefore(der []byte, tag int) (fields, field []byte, err error) {
 	var outer, sequence, value asn1.RawValue
 	if _, err := asn1.Unmarshal(der, &outer); err != nil {
@@ -163,7 +153,6 @@ func fieldsBefore(der []byte, tag int) (fields, field []byte, err error) {
 	return nil, nil, errTokenShape
 }
 
-// Tags of the DER encoding.
 const (
 	derInteger         = 0x02
 	derOctetString     = 0x04
@@ -173,8 +162,6 @@ const (
 	derContext         = 0xa0 // constructed; add the number
 )
 
-// derWriter writes DER from the end to the start, because a value's length comes
-// before it.
 type derWriter struct {
 	buf   []byte
 	start int
@@ -185,8 +172,6 @@ func (w *derWriter) put(p ...byte) {
 	copy(w.buf[w.start:], p)
 }
 
-// wrap writes the tag and length of a value that ends at end and starts at the
-// current position.
 func (w *derWriter) wrap(end int, tags ...byte) {
 	for _, tag := range tags {
 		switch n := end - w.start; {
@@ -202,7 +187,6 @@ func (w *derWriter) wrap(end int, tags ...byte) {
 	}
 }
 
-// putInteger writes a number that is not negative.
 func (w *derWriter) putInteger(v uint32, tag byte) {
 	end := w.start
 	for {
@@ -215,8 +199,6 @@ func (w *derWriter) putInteger(v uint32, tag byte) {
 	w.wrap(end, derInteger, tag)
 }
 
-// token returns a new token in base64. Its authenticator has the second of now
-// and the given microseconds.
 func (m *tokenMint) token(now time.Time, microsecond int) (string, error) {
 	if m.library != nil {
 		return m.libraryToken(now, microsecond)
@@ -274,7 +256,7 @@ func (m *tokenMint) token(now time.Time, microsecond int) (string, error) {
 func encryptCTS(block cipher.Block, dst, plain []byte) {
 	const size = aes.BlockSize
 	var iv, last [size]byte
-	tail := (len(plain) - 1) / size * size // where the last block, whole or not, starts
+	tail := (len(plain) - 1) / size * size
 	mode := cipher.NewCBCEncrypter(block, iv[:])
 	mode.CryptBlocks(dst[:tail], plain[:tail])
 	copy(last[:], plain[tail:])

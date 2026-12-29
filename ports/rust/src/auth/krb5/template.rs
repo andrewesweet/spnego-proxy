@@ -1,26 +1,16 @@
-//! A token made from the parts that all tokens of a ticket share.
-//!
-//! `libkrb5` encodes the ticket and the authenticator anew for every token, and derives the same
-//! keys from the session key each time. Here it makes the first token. The others repeat its
-//! fixed parts and get their own time, subkey, sequence number and encryption. The library still
-//! does the encryption, so every encryption type works.
-//!
-//! The structures are those of RFC 4120 §5.5.1.
+//! The structures of RFC 4120 §5.5.1. libkrb5 does the encryption, so every encryption type works.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use super::{der, first_token};
+use super::der::{INTEGER, OCTETS, SEQUENCE, element, encode as der, whole};
+use super::first_token;
 
-const INTEGER: u8 = 0x02;
-const OCTETS: u8 = 0x04;
 const TIME: u8 = 0x18;
-const SEQUENCE: u8 = 0x30;
 const AP_REQ: u8 = 0x6e;
 const AUTHENTICATOR: u8 = 0x62;
 
-/// What is new in each authenticator.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Fresh<'a> {
     pub second: u32,
@@ -30,7 +20,6 @@ pub(super) struct Fresh<'a> {
     pub sequence: u32,
 }
 
-/// The parts of a ticket's tokens that stay the same.
 pub(super) struct Template {
     /// The fields of the AP-REQ before the encrypted authenticator, which includes the ticket.
     request: Vec<u8>,
@@ -44,9 +33,7 @@ pub(super) struct Template {
 
 struct Start {
     encrypted_length: usize,
-    /// All whole groups of three octets before the encrypted part.
     text: String,
-    /// Up to two octets that remain.
     rest: Vec<u8>,
 }
 
@@ -91,7 +78,6 @@ impl Template {
             .then_some(template)
     }
 
-    /// The authenticator, still to be encrypted.
     pub fn authenticator(&self, fresh: &Fresh) -> Zeroizing<Vec<u8>> {
         let subkey = Zeroizing::new(der(
             SEQUENCE,
@@ -113,7 +99,6 @@ impl Template {
         Zeroizing::new(der(AUTHENTICATOR, &[&content]))
     }
 
-    /// The AP-REQ around an encrypted authenticator.
     fn request(&self, cipher: &[u8]) -> Vec<u8> {
         let cipher = der(0xa2, &[&der(OCTETS, &[cipher])]);
         let encrypted = der(SEQUENCE, &[&self.encryption_type, &cipher]);
@@ -121,14 +106,12 @@ impl Template {
         der(AP_REQ, &[&content])
     }
 
-    /// The whole token in base64.
     pub fn token(&mut self, cipher: &[u8]) -> String {
         let start = match self.start.take() {
             Some(start) if start.encrypted_length == cipher.len() => start,
             _ => {
                 let token = first_token(&self.request(cipher));
-                // Each length in it depends only on the length of the encrypted part, which
-                // comes last.
+                // Each length in the token depends only on the encrypted length, which comes last.
                 let fixed = &token[..token.len() - cipher.len()];
                 let (groups, rest) = fixed.split_at(fixed.len() - fixed.len() % 3);
                 Start {
@@ -147,31 +130,6 @@ impl Template {
     }
 }
 
-/// Splits one DER element off: its tag, its content and what follows it.
-fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    let (&[tag, length], mut rest) = input.split_first_chunk()?;
-    let mut length = usize::from(length);
-    if length >= 0x80 {
-        let digits;
-        (digits, rest) = rest.split_at_checked(length - 0x80)?;
-        if digits.len() > 4 {
-            return None;
-        }
-        length = digits.iter().fold(0, |n, &d| n << 8 | usize::from(d));
-    }
-    let (content, rest) = rest.split_at_checked(length)?;
-    Some((tag, content, rest))
-}
-
-/// The content of the only element in the input.
-fn whole(input: &[u8], tag: u8) -> Option<&[u8]> {
-    match element(input)? {
-        (found, content, []) if found == tag => Some(content),
-        _ => None,
-    }
-}
-
-/// Exactly `N` elements, each with its tag and length.
 fn fields<const N: usize>(mut input: &[u8]) -> Option<[&[u8]; N]> {
     let mut out = [&[][..]; N];
     for field in &mut out {

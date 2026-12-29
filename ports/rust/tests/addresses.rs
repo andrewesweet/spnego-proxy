@@ -12,10 +12,6 @@ fn host_of(text: &str) -> Host {
         .host
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-NOPROXY-1
-// ---------------------------------------------------------------------------
-
 #[test]
 fn empty_noproxy_matches_nothing() {
     let matcher = NoProxy::parse("");
@@ -192,10 +188,6 @@ fn invalid_patterns_are_treated_as_exact_host_names() {
     assert_eq!(matcher.matching(&Host::Name("bad-host".into())), None);
 }
 
-// ---------------------------------------------------------------------------
-// FEAT-ALLOWLIST-1
-// ---------------------------------------------------------------------------
-
 fn ip(text: &str) -> IpAddr {
     text.parse().expect("test vector IP should parse")
 }
@@ -317,10 +309,6 @@ fn allowlist_reports_whether_it_is_empty() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// HTTP-2 and TUNNEL-3
-// ---------------------------------------------------------------------------
-
 #[test]
 fn connect_ports_refuse_an_empty_list_and_wildcard_allows_all() {
     for text in ["", " ", ",", " , \t, "] {
@@ -345,10 +333,6 @@ fn connect_ports_compare_by_port_number() {
         assert!(ConnectPorts::parse(text).is_err(), "{text:?}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// FEAT-KEEPALIVE-6
-// ---------------------------------------------------------------------------
 
 #[test]
 fn authority_endpoints_compare_equal_for_equivalent_spellings() {
@@ -439,10 +423,6 @@ fn malformed_authorities_are_refused() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Naive references and properties
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RefHost {

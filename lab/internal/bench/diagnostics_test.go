@@ -19,8 +19,6 @@ func diagnosticSession(t *testing.T, scenario string, metrics func(name string) 
 	return plantedSession(t, rows)
 }
 
-// The time comes from the wall clock of the row, so sessions from before the
-// metric have it too, and a busy generator marks it without removing it.
 func TestTransferTime(t *testing.T) {
 	const ratio = "| transfer_s | quick/slow | 6 | 0.750 (-25.0%) | [0.750, 0.750] |"
 	for _, c := range []struct {
@@ -68,7 +66,29 @@ func TestTransferTime(t *testing.T) {
 		if got := strings.Contains(round, "| p/S4/transfer_s | lower |"); got != c.judged {
 			t.Errorf("%s: the round judges the time: %t", c.name, got)
 		}
+		if !c.judged {
+			continue
+		}
+		race, gain := "| WIN | quick |", "| exploratory | exploratory |"
+		if c.note != "" {
+			race, gain = "| not ranked | - |", "| not ranked | exploratory |"
+		}
+		if !hasLine(claims, "| transfer_s | quick/slow |", race) {
+			t.Errorf("%s: want %q for the time in\n%s", c.name, race, claims)
+		}
+		if !hasLine(round, "| p/S4/transfer_s | lower |", gain) {
+			t.Errorf("%s: want %q for the time in\n%s", c.name, gain, round)
+		}
 	}
+}
+
+func hasLine(text, start, end string) bool {
+	for line := range strings.Lines(text) {
+		if strings.HasPrefix(line, start) && strings.HasSuffix(strings.TrimSpace(line), end) {
+			return true
+		}
+	}
+	return false
 }
 
 func plantedS4(budget int, quickShare, slowShare float64) (rows []Row) {
@@ -130,7 +150,6 @@ func TestLabRevision(t *testing.T) {
 	}
 }
 
-// One lab program can start helpers from two checkouts.
 func TestPoolRefusesOtherHelpers(t *testing.T) {
 	session := func(helper string) string {
 		dir := diagnosticSession(t, "S8", func(string) map[string]float64 { return map[string]float64{"startup_ms": 1} })

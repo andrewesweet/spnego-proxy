@@ -5,8 +5,6 @@ import (
 	"testing"
 )
 
-// The stream must be the same however it is cut, and no byte of it may change
-// or move without notice.
 func TestStream(t *testing.T) {
 	const size = 5*4096 + 1234
 	s := NewStream(3, 4096)
@@ -45,5 +43,14 @@ func TestStream(t *testing.T) {
 	}
 	if Proof(3, size) == Proof(4, size) || Proof(3, size) == Proof(3, size+1) {
 		t.Fatal("two bodies have one proof")
+	}
+}
+
+func TestLongerPoolStartsTheSame(t *testing.T) {
+	short, long := make([]byte, 1000), make([]byte, 4001)
+	Fill(short, 7)
+	Fill(long, 7)
+	if !bytes.HasPrefix(long, short) {
+		t.Fatal("a stream would change when the pool grows")
 	}
 }

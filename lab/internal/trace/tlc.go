@@ -16,12 +16,11 @@ import (
 	"time"
 )
 
-// TLC runs the model checker on many recordings at once, because a start of
-// the JVM costs seconds.
+// One JVM start costs seconds, so TLC checks many recordings per run.
 type TLC struct {
 	Java, Jar string
-	Models    string // directory of the modules
-	Keep      string // keeps the generated modules here if not empty
+	Models    string
+	Keep      string
 
 	mu      sync.Mutex
 	Runs    int
@@ -29,7 +28,6 @@ type TLC struct {
 	Elapsed time.Duration
 }
 
-// NewTLC finds the tools as the scripts in lab/spec/model do.
 func NewTLC(models string) (*TLC, error) {
 	t := &TLC{Java: os.Getenv("JAVA"), Jar: os.Getenv("TLA2TOOLS"), Models: models}
 	if t.Java == "" {
@@ -47,8 +45,6 @@ func NewTLC(models string) (*TLC, error) {
 	return t, nil
 }
 
-// explained is how far TLC came with one recording: Got outputs of Want. Used
-// are the known differences that the explanation needs.
 type explained struct {
 	Got, Want int
 	Used      []string
@@ -62,8 +58,6 @@ var (
 	statesLine  = regexp.MustCompile(`(\d+) states generated, (\d+) distinct states found, 0 states left on queue`)
 )
 
-// run checks one module with TLC and returns the progress of each of n records.
-// Any end other than a complete search is an error, never a verdict.
 func (t *TLC) run(ctx context.Context, module, cfg string, n int) ([]explained, error) {
 	dir, err := os.MkdirTemp("", "lab-tlc-")
 	if err != nil {
@@ -92,9 +86,9 @@ func (t *TLC) run(ctx context.Context, module, cfg string, n int) ([]explained, 
 			_ = os.WriteFile(filepath.Join(t.Keep, filepath.Base(dir)+"-"+name), []byte(text), 0o600)
 		}
 	}
+	// TLC unpacks its standard modules into the temp dir; two JVMs sharing one dir
+	// read each other's half-written files.
 	started := time.Now()
-	// TLC unpacks its standard modules into the temporary directory, and two of
-	// them in one directory read each other's half-written files.
 	cmd := exec.CommandContext(ctx, t.Java, "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-Xss8m", "-Xmx1500m", "-Djava.io.tmpdir="+dir, "-cp", t.Jar, "tlc2.TLC",
 		"-workers", "1", "-metadir", filepath.Join(dir, "states"), "-config", "Run.cfg", "Run.tla")
 	cmd.Dir = dir
@@ -183,9 +177,6 @@ func tunnelModule(recs []recording) string {
 	return b.String()
 }
 
-// planted returns a recording that the model must explain and one that it must
-// not: a tunnel that opens, and one that ends without a reason. A TLC run that
-// says otherwise about them is worth nothing.
 func planted(mode string) (good, bad recording) {
 	good = recording{far: "accept", req: "good", outs: []output{{kind: "conn", n: 1, c: 1}}}
 	h := 0
@@ -201,12 +192,8 @@ func planted(mode string) (good, bad recording) {
 	return good, bad
 }
 
-// Explain judges recordings of one mode and link. It splits them into batches
-// and runs two TLC at once.
-// setting is what the recordings of one TLC run share: the mode and the link.
 type setting [2]string
 
-// explainAll judges the recordings of every setting.
 func (t *TLC) explainAll(ctx context.Context, groups map[setting][]recording) (map[setting][]explained, error) {
 	out := map[setting][]explained{}
 	var errs []error
@@ -227,8 +214,6 @@ func (t *TLC) explainAll(ctx context.Context, groups map[setting][]recording) (m
 	return out, errors.Join(errs...)
 }
 
-// subsets returns every choice from a list with fewer than n of its members, the
-// small ones first.
 func subsets(list []string, n int) [][]string {
 	out := [][]string{}
 	for bits := range 1 << len(list) {

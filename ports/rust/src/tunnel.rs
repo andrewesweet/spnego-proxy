@@ -1,5 +1,3 @@
-//! The byte relay behind a CONNECT, and its idle timeout.
-
 use socket2::SockRef;
 use std::cell::RefCell;
 use std::future::poll_fn;
@@ -17,41 +15,32 @@ use tokio::net::TcpStream;
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, Sleep, sleep_until};
 
-use crate::receive::Receive;
+use crate::receive::{Receive, count_left};
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const COPY_BUFFER: usize = 64 * 1024;
 
 thread_local! {
-    /// Where every tunnel of this thread reads to. No tunnel owns a buffer while it is idle.
     static SCRATCH: RefCell<Box<[u8]>> = RefCell::new(vec![0; COPY_BUFFER].into());
 }
 
-/// Which connection of the tunnel a stream is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Client = 0,
     Server = 1,
 }
 
-/// When bytes last moved in a tunnel, and which writes are stuck.
-///
-/// Times are nanoseconds since `origin`. One task polls both directions, so the atomics only
-/// serve to share the values between the two streams.
 #[derive(Debug)]
 pub struct Activity {
     origin: Instant,
     last: AtomicU64,
-    /// When a part of a TLS record came that is not whole yet, or 0. It may hold bytes of the tunnel.
+    /// When a partial TLS record began, or 0. It may hold bytes of the tunnel.
     partial: AtomicU64,
-    /// Whether what goes out to each side has bytes of the tunnel in it.
     carries: [AtomicBool; 2],
-    /// When the oldest unfinished write to each side began, or [`NOT_STUCK`].
     stuck: [AtomicU64; 2],
 }
 
 const NOT_STUCK: u64 = u64::MAX;
-/// The time of the last byte, while no tunnel has begun.
 const ASLEEP: u64 = u64::MAX;
 
 impl Activity {
@@ -66,7 +55,6 @@ impl Activity {
         }
     }
 
-    /// For a tunnel that has rested since its last byte.
     pub(crate) fn resumed(last: Instant) -> Self {
         Self {
             origin: last,
@@ -79,14 +67,12 @@ impl Activity {
         u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(NOT_STUCK - 1)
     }
 
-    /// The tunnel begins. An ordinary exchange before that needs no times.
     fn start(&self) {
         if !self.started() {
             self.last.store(self.now(), Ordering::Relaxed);
         }
     }
 
-    /// When the last byte moved, in a tunnel without a stuck write.
     pub(crate) fn last(&self) -> Instant {
         self.idle_at(Duration::ZERO)
     }
@@ -106,8 +92,8 @@ impl Activity {
         }
     }
 
-    /// More of a TLS record came. If it turns out to hold no bytes of the tunnel, as an end, a session
-    /// ticket or a key update, then it never counted.
+    /// Records whether the TLS record is whole. End, ticket or key update records carry no bytes of
+    /// the tunnel, so they never counted.
     fn received(&self, whole: bool) {
         let partial = if whole { 0 } else { self.now() };
         self.partial.store(partial, Ordering::Relaxed);
@@ -128,8 +114,6 @@ impl Activity {
         }
     }
 
-    /// When the tunnel counts as idle if nothing changes: `idle` after the last byte moved, or
-    /// after a write got stuck, whatever the other direction does.
     fn idle_at(&self, idle: Duration) -> Instant {
         let last = self.last.load(Ordering::Relaxed);
         let since = self
@@ -167,30 +151,23 @@ impl<S: Socket> Socket for Prefixed<S> {
     }
 }
 
-/// A stream that reports the bytes it moves to an [`Activity`].
 #[derive(Debug)]
 pub struct Tracked<S> {
     inner: S,
     side: Side,
-    /// Only below TLS, where not every byte belongs to the tunnel.
     records: Option<Records>,
     receive: Receive,
     activity: Arc<Activity>,
 }
 
-/// Where the received bytes end within a TLS record.
 #[derive(Debug, Default)]
 struct Records {
-    /// How much of the next header has come.
     header: u8,
-    /// The first byte of the length.
     high: u8,
-    /// What is missing of the current body.
     left: u16,
 }
 
 impl Records {
-    /// Returns whether the last record is whole.
     fn follow(&mut self, mut data: &[u8]) -> bool {
         while let [first, rest @ ..] = data {
             if self.left > 0 {
@@ -226,12 +203,26 @@ impl<S> Tracked<S> {
         }
     }
 
-    /// For a transport that TLS runs on, from its first byte.
     pub fn below_tls(inner: S, side: Side, activity: Arc<Activity>) -> Self {
         Self {
             records: Some(Records::default()),
             ..Self::new(inner, side, activity)
         }
+    }
+
+    pub(crate) fn count(&mut self, untouched: bool)
+    where
+        S: Socket,
+    {
+        let Some(tcp) = self.inner.socket() else {
+            return;
+        };
+        count_left(tcp);
+        self.receive = if untouched {
+            Receive::Drained
+        } else {
+            Receive::New
+        };
     }
 
     pub fn activity(&self) -> &Arc<Activity> {
@@ -242,7 +233,6 @@ impl<S> Tracked<S> {
         self.inner
     }
 
-    /// The stream itself, for uses that are not part of a tunnel.
     pub fn untracked(&mut self) -> &mut S {
         &mut self.inner
     }
@@ -256,9 +246,10 @@ impl<S: AsyncRead + Unpin + Socket> AsyncRead for Tracked<S> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let this = &mut *self;
-        // Heads and bodies outside a tunnel are read as usual.
         let result = ready!(match this.inner.socket() {
-            Some(tcp) if this.activity.started() => this.receive.poll(cx, tcp, buf),
+            Some(tcp) if this.receive != Receive::Off || this.activity.started() => {
+                this.receive.poll(cx, tcp, buf)
+            }
             _ => Pin::new(&mut this.inner).poll_read(cx, buf),
         });
         if let Some(records) = &mut self.records {
@@ -293,7 +284,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
     }
 }
 
-/// A stream with bytes that were read from it before the relay began.
 #[derive(Debug)]
 pub struct Prefixed<S> {
     prefix: BytesMut,
@@ -335,7 +325,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Prefixed<S> {
         buf.put_slice(&self.prefix[..count]);
         self.prefix.advance(count);
         if self.prefix.is_empty() {
-            self.prefix = BytesMut::new(); // Gives the memory back for the life of the tunnel.
+            self.prefix = BytesMut::new();
         }
         Poll::Ready(Ok(()))
     }
@@ -359,39 +349,30 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Prefixed<S> {
     }
 }
 
-/// Why a tunnel ended.
 #[derive(Debug)]
 pub enum End {
-    /// Both sides finished their streams.
     Finished,
     Idle,
     Failed(io::Error),
-    /// Not an end. Nothing has moved for a while, and nothing is held back.
     Quiet,
 }
 
-/// One direction of a tunnel.
 struct Flow {
-    /// The side that the bytes go to.
     to: Side,
     fault: Side,
     sent: u64,
-    /// Bytes that were read, but that the other side has not taken yet.
     waiting: BytesMut,
     unflushed: bool,
     stage: Stage,
-    /// Set while a lot arrives at once.
     bulk: bool,
     can_splice: bool,
     splice: Splice,
-    /// How much was spliced since the reading side last had nothing.
     burst: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     Open,
-    /// The reading side has finished. The other side has yet to be told.
     Ending,
     Ended,
 }
@@ -419,15 +400,11 @@ impl Flow {
         }
     }
 
-    /// Whether the other side may still hold back bytes of the tunnel. The head of the answer to the
-    /// CONNECT is none.
     fn hold(&mut self, activity: &Activity, some: bool) {
         self.unflushed = some;
         activity.carry(self.to, some);
     }
 
-    /// Moves what it can. Completes when the reading side has finished and the other has been
-    /// told.
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
@@ -485,7 +462,6 @@ impl Flow {
         }
         if self.stage == Stage::Ending {
             self.fault = self.to;
-            // The end is no progress, so what is before it has to go first.
             ready!(Pin::new(&mut *to).poll_flush(cx))?;
             self.hold(activity, false);
             if !to.tls12() {
@@ -496,7 +472,6 @@ impl Flow {
         Poll::Ready(Ok(()))
     }
 
-    /// Splices until the reading side has finished, or sends too little for this to pay.
     fn poll_splice(
         &mut self,
         cx: &mut Context<'_>,
@@ -560,16 +535,13 @@ impl Flow {
     }
 }
 
-/// The guard owns both counters, including while a cut is draining. Cancellation at
-/// the shutdown deadline drops it just like an ordinary return.
 pub(crate) struct Relay {
     up: Flow,
     down: Flow,
     header: u64,
     reason: &'static str,
     peer: Option<Names>,
-    /// What broke while the tunnel had no task, as an error of the system. A socket reports that only
-    /// once.
+    /// A socket reports its error only once, so a fault at rest is kept until the task sees it.
     fault: Option<(Side, i32)>,
 }
 
@@ -580,16 +552,13 @@ pub(crate) struct Paused {
     peer: Option<(std::net::SocketAddr, Short, Option<Arc<str>>)>,
 }
 
-/// What a tunnel at rest could not finish. Its task has to do that.
 #[derive(Default)]
 pub(crate) struct Left {
-    /// Bytes that this side did not take.
     unsent: Option<(Side, BytesMut)>,
     fault: Option<(Side, i32)>,
 }
 
 impl Paused {
-    /// Passes one message on without a task. Returns how much it read, and what is left to do.
     pub(crate) fn pass(
         &mut self,
         side: Side,
@@ -605,7 +574,6 @@ impl Paused {
             |side, error: &io::Error| Some((side, error.raw_os_error().unwrap_or(libc::EIO)));
         SCRATCH.with_borrow_mut(|scratch| {
             let count = match retried(|| (&*from).read(scratch)) {
-                // The end stays there for the task to see.
                 Ok(0) => return (0, left(None, None)),
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return (0, None),
@@ -623,7 +591,6 @@ impl Paused {
                     None,
                 )
             } else if count == scratch.len() {
-                // There may be more, and nothing would tell of it again.
                 left(None, None)
             } else {
                 None
@@ -642,8 +609,8 @@ fn retried<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     }
 }
 
-/// A name that is stored in place if it is short, as nearly all are. A block for each of them would
-/// lie between larger ones that are free, and keep whole pages from going back to the system.
+/// A short name stored inline. A block for each would fragment the heap and keep whole pages from
+/// going back to the system.
 enum Short {
     Inline(u8, [u8; 46]),
     Boxed(Box<str>),
@@ -671,7 +638,6 @@ impl From<Short> for Box<str> {
     }
 }
 
-/// What the logs call a tunnel: the client, the target and the upstream proxy.
 pub(crate) type Names = (std::net::SocketAddr, Box<str>, Option<Arc<str>>);
 
 impl Drop for Relay {
@@ -694,16 +660,14 @@ impl Drop for Relay {
     }
 }
 
-/// Keep abortive close armed until both ends have been passed on. In particular,
-/// dropping the task at D must not turn a truncated stream into a clean EOF.
+// Keep abortive close armed until both ends have been passed on. A drop at D must not turn a
+// truncated stream into a clean EOF.
 fn abortive(s: &impl Socket, arm: bool) {
     if let Some(tcp) = s.tcp() {
         let _ = SockRef::from(tcp).set_linger(arm.then_some(Duration::ZERO));
     }
 }
 
-/// The tunnel begins. From here on its idle limit counts, and whatever drops it resets both sides,
-/// also if no task has run it yet.
 pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &Activity) {
     abortive(client, true);
     abortive(server, true);
@@ -717,7 +681,6 @@ fn acknowledged(tcp: &TcpStream) -> bool {
     result == 0 && pending == 0
 }
 
-/// The side whose TCP reports its connection as dead, and why.
 fn dead(client: Option<&TcpStream>, server: Option<&TcpStream>) -> Option<(Side, io::Error)> {
     [(Side::Client, client), (Side::Server, server)]
         .into_iter()
@@ -727,8 +690,8 @@ fn dead(client: Option<&TcpStream>, server: Option<&TcpStream>) -> Option<(Side,
 trait Peer: AsyncRead + AsyncWrite + Unpin + Socket {}
 impl<S: AsyncRead + AsyncWrite + Unpin + Socket> Peer for S {}
 
-/// Each surviving socket has its own F. After an abort its remaining bytes still
-/// count. After T the only remaining work is to wait for acknowledgements.
+// Each surviving socket has its own F. After an abort its remaining bytes still count.
+// After T the only remaining work is to wait for acknowledgements.
 async fn drain(peer: &mut Option<impl Peer>, flow: &mut Flow, deliver: bool) {
     drain_open(peer.as_mut().expect("open"), flow, deliver).await;
     *peer = None;
@@ -780,8 +743,6 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
     let _ = tokio::time::timeout(Duration::from_secs(5), finish).await;
 }
 
-/// Tells when a tunnel has been silent for too long, or for long enough to rest. It cannot rest while
-/// it holds something back. `rest` says since when the tunnel runs, and how long it takes.
 fn poll_silence(
     cx: &mut Context<'_>,
     mut timer: Pin<&mut Sleep>,
@@ -819,7 +780,6 @@ fn poll_silence(
     }
 }
 
-/// What the record says if this side broke the tunnel off.
 fn aborted(side: Side) -> &'static str {
     match side {
         Side::Client => "client_aborted",
@@ -841,7 +801,6 @@ impl Relay {
         }
     }
 
-    /// What is left to know of a quiet tunnel. No record is written.
     pub(crate) fn pause(mut self) -> Paused {
         Paused {
             up: self.up.sent,
@@ -859,11 +818,9 @@ impl Relay {
         relay
     }
 
-    /// Takes over what the tunnel could not do at rest. Its times go to `activity`.
     pub(crate) fn finish(&mut self, left: Left, activity: &Activity) {
         self.fault = left.fault;
         if let Some((side, _)) = left.fault {
-            // Also for the record of a tunnel that is cut before it runs.
             self.reason = aborted(side);
         }
         if let Some((to, bytes)) = left.unsent {
@@ -873,7 +830,6 @@ impl Relay {
             };
             flow.waiting = bytes;
             flow.hold(activity, true);
-            // It is stuck from now on, and not from the first time that a task tries.
             activity.wrote(to, &Poll::<()>::Pending);
         }
     }
@@ -882,10 +838,6 @@ impl Relay {
         self.peer.as_ref()
     }
 
-    /// Relays until the tunnel ends, and closes both connections. For a tunnel that is [`committed`].
-    ///
-    /// Thousands of these may wait at a time. So the streams stay with the caller, as a future
-    /// has room for each argument twice, and what follows the relay has its own allocations.
     pub(crate) async fn run<A, B>(
         &mut self,
         client: &mut Option<A>,
@@ -921,19 +873,17 @@ impl Relay {
                 }
             }
             if tls12 && down.stage != Stage::Open {
-                // TLS 1.2 closes both directions. Reply now if the transport
-                // accepts it. Buffered upload ciphertext must never delay the
-                // client end or turn a received close_notify into an abort.
+                // TLS 1.2 closes both directions. Reply now if the transport accepts it; buffered upload must
+                // not delay the client end or turn close_notify into an abort.
                 let _ = Pin::new(&mut *b).poll_shutdown(cx);
                 up.stage = Stage::Ended;
             }
             if down.stage == Stage::Ended && up.stage == Stage::Ended {
                 return Poll::Ready(Ok(End::Finished));
             }
-            // A blocked destination or an earlier FIN can leave no read pending on
-            // the other socket. Check SO_ERROR in that case, even with T disabled.
+            // A blocked destination or an earlier FIN can leave no read pending. Check SO_ERROR, even with
+            // T disabled.
             if !up.blocked() && !down.blocked() {
-                // Busy tunnels are blocked again soon, so it goes only after it has rung.
                 if probe.as_ref().is_some_and(|probe| probe.is_elapsed()) {
                     probe = None;
                 }
@@ -942,7 +892,9 @@ impl Relay {
                     .as_mut()
                     .is_none_or(|p| p.as_mut().poll(cx).is_ready())
             {
-                if let Some(dead) = dead(a.tcp(), b.tcp()) {
+                if probe.is_some()
+                    && let Some(dead) = dead(a.tcp(), b.tcp())
+                {
                     return Poll::Ready(Err(dead));
                 }
                 let next = Instant::now() + Duration::from_millis(25);
@@ -1012,7 +964,6 @@ impl Flow {
     }
 }
 
-/// Relays two streams without a CONNECT response or a session log.
 pub async fn relay<A, B>(client: A, server: B, activity: &Activity, idle: Option<Duration>) -> End
 where
     A: AsyncRead + AsyncWrite + Unpin + Socket,

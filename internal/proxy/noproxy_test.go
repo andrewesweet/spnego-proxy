@@ -4,10 +4,6 @@ import (
 	"testing"
 )
 
-// ----------------------------------------------------------------------------
-// NoProxyMatcher tests
-// ----------------------------------------------------------------------------
-
 func TestNoProxyMatcher_Empty(t *testing.T) {
 	m := NewNoProxyMatcher("")
 	hosts := []string{"example.com", "192.168.1.1", "10.0.0.1", "foo.bar.com"}
@@ -58,9 +54,9 @@ func TestNoProxyMatcher_Wildcard_StarDot(t *testing.T) {
 	}{
 		{"foo.corp.com", true},
 		{"bar.corp.com", true},
-		{"corp.com", true},         // base domain itself must also match
-		{"CORP.COM", true},         // case insensitive
-		{"foo.corp.com:443", true}, // with port
+		{"corp.com", true},
+		{"CORP.COM", true},
+		{"foo.corp.com:443", true},
 		{"nested.foo.corp.com", true},
 		{"notcorp.com", false},
 		{"corp.com.evil.com", false},
@@ -87,7 +83,7 @@ func TestNoProxyMatcher_Wildcard_LeadingDot(t *testing.T) {
 	}{
 		{"foo.corp.com", true},
 		{"bar.corp.com", true},
-		{"corp.com", true}, // base domain itself must also match
+		{"corp.com", true},
 		{"nested.foo.corp.com", true},
 		{"corp.com:8080", true},
 		{"notcorp.com", false},
@@ -207,7 +203,6 @@ func TestNoProxyMatcher_WhitespaceTrimming(t *testing.T) {
 }
 
 func TestNoProxyMatcher_ReturnedPatternMatchesOriginalInput(t *testing.T) {
-	// Verify that the raw original pattern (before lowercasing) is returned.
 	tests := []struct {
 		pattern string
 		host    string
@@ -256,10 +251,6 @@ func TestNoProxyMatcher_BareStarMatchesAll(t *testing.T) {
 		})
 	}
 }
-
-// ----------------------------------------------------------------------------
-// resolveNoProxy tests
-// ----------------------------------------------------------------------------
 
 func TestResolveNoProxy_FlagTakesPrecedence(t *testing.T) {
 	t.Setenv("NO_PROXY", "env-no-proxy.com")

@@ -3,7 +3,6 @@
 use std::fmt;
 use std::time::Duration;
 
-/// A signed duration in nanoseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span(i64);
 
@@ -16,7 +15,6 @@ impl Span {
         Self(nanos)
     }
 
-    /// The span as a time limit. Zero and negative spans mean "no limit".
     pub fn limit(self) -> Option<Duration> {
         u64::try_from(self.0)
             .ok()
@@ -24,12 +22,10 @@ impl Span {
             .map(Duration::from_nanos)
     }
 
-    /// Whether the span lies below zero.
     pub const fn is_negative(self) -> bool {
         self.0 < 0
     }
 
-    /// Reads Go's syntax: an optional sign, then decimal numbers each with a unit.
     pub fn parse(text: &str) -> Option<Self> {
         let (negative, mut rest) = match text.as_bytes().first()? {
             b'-' => (true, &text[1..]),
@@ -54,7 +50,6 @@ impl Span {
     }
 }
 
-/// Parses one `<number><unit>` term, returning its nanoseconds and the remaining text.
 fn parse_term(text: &str) -> Option<(i128, &str)> {
     let digits = |s: &str| {
         s.bytes()
@@ -87,7 +82,6 @@ fn parse_term(text: &str) -> Option<(i128, &str)> {
     } else {
         i128::from(whole.parse::<u64>().ok()?)
     };
-    // 18 decimal places are beyond a nanosecond in every unit up to an hour.
     let fraction = &fraction[..fraction.len().min(18)];
     let mut nanos = whole.checked_mul(scale)?;
     if !fraction.is_empty() {

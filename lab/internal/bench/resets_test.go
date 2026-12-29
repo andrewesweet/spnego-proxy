@@ -14,7 +14,6 @@ import (
 	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
 
-// tcpPacket builds the parts of a packet that connEnds reads.
 func tcpPacket(from, to uint16, flags byte, options int) []byte {
 	b := make([]byte, 20+options+20)
 	b[0] = 0x40 | byte((20+options)/4)
@@ -96,7 +95,7 @@ func TestRowExcusesAllItsFailuresOrNone(t *testing.T) {
 		resets  []int64
 		watch   error
 		excused int64
-		reason  string // empty: valid
+		reason  string
 	}{
 		"no failure":                {resets: []int64{15}},
 		"proved":                    {errs: load.Errors{Status: 1}, lost: one, resets: []int64{15}, excused: 1},
@@ -121,7 +120,7 @@ func TestRowExcusesAllItsFailuresOrNone(t *testing.T) {
 func TestRaceLimitsExcusedFailures(t *testing.T) {
 	for _, tc := range []struct {
 		blocks int
-		at     []int // blocks in which "new" had an excused failure
+		at     []int
 		over   bool
 	}{
 		{12, nil, false},
@@ -129,7 +128,7 @@ func TestRaceLimitsExcusedFailures(t *testing.T) {
 		{12, []int{0, 5, 6, 11}, true},
 		{24, []int{0, 5, 11, 20}, false},
 		{24, []int{0, 5, 11, 13, 20}, true},
-		{24, []int{0, 1, 2, 3}, true}, // the first 12 blocks decide the gain
+		{24, []int{0, 1, 2, 3}, true},
 		{6, []int{0, 1}, false},
 		{6, []int{0, 1, 2}, true},
 		{1, []int{0}, false},
@@ -167,9 +166,7 @@ func TestRaceLimitsExcusedFailures(t *testing.T) {
 	}
 }
 
-// The upstream's socket vanishes without a packet (TCP_REPAIR), so the kernel answers
-// the request with the same reset as in the race. It needs the rights of the lab's
-// private network: `unshare -rn go test -run ResetWatch ./internal/bench`.
+// TCP_REPAIR makes the upstream socket vanish without a packet, so the kernel answers with the same reset as in the race.
 func TestResetWatch(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -200,11 +197,11 @@ func TestResetWatch(t *testing.T) {
 		return err
 	}
 
-	client, server := pair() // the proxy ends its connection
+	client, server := pair()
 	client.Close()
 	_ = read(server)
 	server.Close()
-	client, server = pair() // the proxy resets it
+	client, server = pair()
 	_ = client.SetLinger(0)
 	client.Close()
 	_ = read(server)

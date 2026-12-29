@@ -10,55 +10,41 @@ import (
 // userHZ is the tick rate of /proc/<pid>/stat on x86-64 Linux.
 const userHZ = 100
 
-// otherCPUSample is the CPU used so far by every process that is not part of
-// this lab run.
 type otherCPUSample struct {
 	ticks int64
-	busy  int64 // the whole guest
-	drops int64 // page-cache drops since boot
-	freed int64 // pages that memory.reclaim took back since boot
+	busy  int64
+	drops int64
+	freed int64
 	tcp   tcpCounters
 	at    time.Time
 }
 
 type procStat struct {
 	ppid  int
-	ticks int64 // own time plus that of the children it has reaped
+	ticks int64 // own time plus reaped children
 }
 
-// sampleOtherCPU adds up processes rather than subtracting ours from the
-// machine total. The kernel's network softirq work appears in the total but not
-// always in a process, so subtraction blamed our own traffic on others.
+// Network softirq work appears in the machine total but not always in a process, so this adds processes instead of subtracting.
 func sampleOtherCPU() otherCPUSample {
 	return otherCPUSample{ticks: otherTicks(readProcs(), os.Getpid()), busy: busyTicks(), drops: cacheDrops(readFile("/proc/vmstat")), freed: reclaimedPages(readFile(sharedMemoryStat)), tcp: readTCPCounters(readFile("/proc/net/netstat")), at: time.Now()}
 }
 
-// labCPUSeconds is all the CPU the guest used for this run: proxy, helpers and
-// the kernel work that no process is charged for. A proxy that looks cheap
-// only because its cost moved elsewhere does not look cheap here.
 func labCPUSeconds(start, end otherCPUSample) float64 {
 	return max(0, float64((end.busy-start.busy)-(end.ticks-start.ticks))/userHZ)
 }
 
-// systemCPUSeconds is all the CPU the whole guest used, including other processes.
 func systemCPUSeconds(start, end otherCPUSample) float64 {
 	return max(0, float64(end.busy-start.busy)/userHZ)
 }
 
-// sharedMemoryStat covers every process that somebody started here, the lab too.
 const sharedMemoryStat = "/sys/fs/cgroup/user.slice/memory.stat"
 
-// maxReclaimedPages is 16 MiB. The host's timer takes back 100 MiB or more at a
-// time, and proxies then stand still for up to 0.7 s.
+// 16 MiB; the host's timer reclaims 100 MiB or more at a time, stalling proxies up to 0.7 s.
 const maxReclaimedPages = 4096
 
-// cacheDrops counts the times somebody emptied the page cache. The next reads
-// then come from the disk.
 func cacheDrops(vmstat string) int64 { return counter(vmstat, "drop_pagecache ") }
 
-// reclaimedPages counts what was taken back through memory.reclaim. The kernel
-// counts it with the reclaim of a group that has met its limit, and not in
-// /proc/vmstat.
+// Kernel accounting for memory.reclaim appears as pgsteal_direct in memory.stat, not /proc/vmstat.
 func reclaimedPages(memoryStat string) int64 { return counter(memoryStat, "pgsteal_direct ") }
 
 func counter(text, name string) int64 {
@@ -71,10 +57,10 @@ func counter(text, name string) int64 {
 	return 0
 }
 
-// tcpCounters cover the whole network namespace, other programs included.
+// TCP counters cover the whole network namespace, including other programs.
 type tcpCounters struct {
-	pressures int64 // times TCP reached the kernel's memory limit, which drops segments
-	timeouts  int64 // retransmission timeouts on open connections, each a pause of 200 ms or more
+	pressures int64 // TCP reached its memory limit, dropping segments
+	timeouts  int64 // retransmission timeouts, each a pause of 200 ms or more
 	overflows int64 // connections refused because a listener's queue was full
 }
 
@@ -107,9 +93,8 @@ func readTCPCounters(netstat string) tcpCounters {
 				c.overflows = n
 			}
 		}
-		// TCPTimeouts also counts each retry to open a connection. A program
-		// that keeps calling a port nobody serves raises it once a second. A
-		// proxy that drops an opening shows up in ListenOverflows instead.
+		// TCPTimeouts also counts each retry to open a connection.
+		// A proxy that drops an opening shows up in ListenOverflows instead.
 		c.timeouts -= opening
 		return c
 	}
@@ -142,7 +127,6 @@ func busyTicks() int64 {
 	return busy
 }
 
-// otherCores is the mean number of cores other processes used between samples.
 func otherCores(start, end otherCPUSample) float64 {
 	elapsed := end.at.Sub(start.at).Seconds()
 	if elapsed <= 0 || end.ticks <= start.ticks {
@@ -151,9 +135,7 @@ func otherCores(start, end otherCPUSample) float64 {
 	return float64(end.ticks-start.ticks) / userHZ / elapsed
 }
 
-// otherTicks skips self and its descendants, and kernel threads. Counting
-// reaped children keeps the sum steady when a process exits, so short-lived
-// processes such as compiler jobs still count.
+// Counting reaped children keeps the sum steady when a process exits.
 func otherTicks(procs map[int]procStat, self int) int64 {
 	var sum int64
 	for pid, p := range procs {
@@ -191,7 +173,7 @@ func readProcs() map[int]procStat {
 		}
 		data, err := os.ReadFile("/proc/" + e.Name() + "/stat")
 		if err != nil {
-			continue // it exited since ReadDir
+			continue
 		}
 		if p, ok := parseProcStat(string(data)); ok {
 			procs[pid] = p

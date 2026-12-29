@@ -10,16 +10,13 @@ import (
 	"time"
 )
 
-// TestBlockedCutWithWindowProbe scripts what the kernel says while a proxy
-// cuts a blocked tunnel. The numbers are from a run of the Go port. At 3.3 s
-// TCP probed the closed window, 26,624 bytes moved into the taker's queue, and
-// their acknowledgement took 40 ms.
+// The kernel probes a closed window at 3.3 s, and its acknowledgement takes 40 ms. The event values are from a Go port run.
 func TestBlockedCutWithWindowProbe(t *testing.T) {
 	const T = 3 * time.Second
 	type event struct {
 		at        time.Duration
-		rx, acked int64 // the taker's queue, and what the proxy's TCP knows of it
-		written   int64 // by the proxy
+		rx, acked int64
+		written   int64
 	}
 	full := event{80 * time.Millisecond, 100352, 100352, 4087808}
 	probe := []event{{3302 * time.Millisecond, 126976, 100352, 4087808}, {3342 * time.Millisecond, 126976, 126976, 4087808}}
@@ -30,7 +27,7 @@ func TestBlockedCutWithWindowProbe(t *testing.T) {
 		name   string
 		cut    time.Duration
 		events []event
-		want   string // "" for a right cut
+		want   string
 	}{
 		{"on time, no probe", T, []event{full}, ""},
 		{"on time, probe after the cut", T, append([]event{full}, probe...), ""},
@@ -54,7 +51,7 @@ func TestBlockedCutWithWindowProbe(t *testing.T) {
 					own := &tcpRow{state: tcpEstablished, rx: now.rx, got: now.rx}
 					peer := &tcpRow{state: tcpEstablished, tx: now.written - now.acked, acked: now.acked}
 					if accepted {
-						peer.acked++ // for the SYN
+						peer.acked++
 					}
 					b.sample(zero.Add(at), zero.Add(at+time.Millisecond), own, peer)
 					if at%trickleEvery == 0 {
@@ -79,8 +76,6 @@ func TestBlockedCutWithWindowProbe(t *testing.T) {
 	}
 }
 
-// TestPassedCountsOnce compares the kernel's counts with what was written, on
-// both kinds of connection and at every moment of a window that opens again.
 func TestPassedCountsOnce(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -114,7 +109,11 @@ func TestPassedCountsOnce(t *testing.T) {
 		}
 		b := &blockedTunnel{taker: end, passed: -1, quiet: true,
 			here: end.conn.LocalAddr().(*net.TCPAddr).Port, there: end.conn.RemoteAddr().(*net.TCPAddr).Port}
+		t.Logf("accepted=%t: the kernel took %d bytes", end.accepted, written)
 		for range 300 {
+			if written-read < 8<<10 {
+				break
+			}
 			if err := b.look(); err != nil {
 				t.Fatal(err)
 			}
@@ -131,8 +130,6 @@ func TestPassedCountsOnce(t *testing.T) {
 	}
 }
 
-// TestQueuedForTheProxy has a flood that nobody reads. All of it is in the
-// kernel then, whatever its buffers can hold, and nothing in the proxy.
 func TestQueuedForTheProxy(t *testing.T) {
 	for _, size := range []int{0, 32 << 10, 2 << 20} {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -174,5 +171,18 @@ func TestQueuedForTheProxy(t *testing.T) {
 				t.Errorf("buffer %d, accepted=%t: %d bytes in the kernel, want %d, %v", size, giver.accepted, queued, given-taken, err)
 			}
 		}
+	}
+}
+
+func TestBytesAcknowledgedBetweenTwoLooksNeverCountTwice(t *testing.T) {
+	const written = 150
+	earlier := &tcpRow{acked: 100, tx: 50}
+	for _, later := range []*tcpRow{{acked: 100, tx: 50}, {acked: 130, tx: 20}, {acked: 150}} {
+		if got := leastWritten(earlier, later, false); got > written || got < earlier.acked {
+			t.Errorf("%+v: %d bytes, want 100 to %d", later, got, written)
+		}
+	}
+	if got := leastWritten(earlier, earlier, true); got != written-1 {
+		t.Errorf("a dialled connection: %d bytes, want %d without the SYN", got, written-1)
 	}
 }

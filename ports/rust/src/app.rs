@@ -1,5 +1,3 @@
-//! Start-up: from parsed options to a running proxy.
-
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -22,7 +20,6 @@ use crate::session::Config;
 
 const NO_NATIVE_LOGIN: &str = "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication";
 
-/// Runs the proxy until a signal stops it. Every start-up error is logged and exits with 1.
 pub fn run(options: &Options) -> ExitCode {
     if options.addr.is_empty() || options.proxy.is_empty() {
         log!(Error, "-addr and -proxy are required");
@@ -69,8 +66,8 @@ pub fn run(options: &Options) -> ExitCode {
     let Some(_) = end else {
         return ExitCode::FAILURE;
     };
-    // Cancel the worker's file and KDC waits while its runtime can still drive timers. A runtime
-    // without workers does that only inside `block_on`.
+    // Cancel the worker's waits while the runtime can still drive timers. A runtime without
+    // workers does so only inside `block_on`.
     stop.cancel();
     if let Err(error) = runtime.block_on(join(move || worker.join())) {
         log!(Error, "failed to close the token provider", "error" => error);
@@ -79,9 +76,8 @@ pub fn run(options: &Options) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Waits for the end of a thread that may still need the timers of this runtime. That takes a
-/// thread of its own: name lookups can hold all threads that tokio keeps for blocking work, and
-/// nothing can cancel them.
+/// Waits on a thread that may need this runtime's timers. A thread of its own is needed because
+/// name lookups can hold all tokio blocking threads and cannot be cancelled.
 async fn join<E>(wait: impl FnOnce() -> Result<(), E> + Send + 'static) -> Result<(), String>
 where
     E: std::fmt::Display + Send + 'static,
@@ -96,8 +92,6 @@ where
     closed.await.map_err(|error| error.to_string())?
 }
 
-/// With one worker there is nobody to share work with. Then the main thread does all of it, and
-/// needs neither the queues between threads nor a second thread that wakes the first.
 fn runtime() -> std::io::Result<Runtime> {
     let one = match std::env::var("TOKIO_WORKER_THREADS") {
         Ok(count) => count.trim() == "1",
@@ -133,10 +127,8 @@ fn credentials(options: &Options) -> Result<(Kerberos, Secret), String> {
     Ok((Kerberos::new(&options.user, &options.realm, &spn)?, secret))
 }
 
-/// Serves until a signal. Returns whether every session ended in time, or `None` if start-up
-/// failed.
 async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
-    let listener = match server::listen(&options.addr).await {
+    let listener = match server::listen(&options.addr, options.keepalive.limit()).await {
         Ok(listener) => listener,
         Err(error) => {
             log!(Error, "failed to listen", "error" => error.to_string(), "addr" => options.addr);
@@ -186,8 +178,8 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
         log!(Info, "listening", "addr" => options.addr, "proxy" => options.proxy,
             "via_pseudonym" => config.pseudonym);
     }
-    // This function runs on the main thread, outside the runtime's workers. There, each new
-    // connection would wake that thread, which would then have to wake a worker.
+    // The main thread runs outside the runtime workers, so each connection would wake it
+    // only to wake a worker.
     let accepting = tokio::spawn(server::run(
         listener,
         config,
@@ -201,7 +193,6 @@ async fn serve(options: &Options, tokens: queue::Tokens) -> Option<bool> {
     }
 }
 
-/// Builds what the sessions share. The error is a log message and its cause.
 fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static str, String)> {
     let allow_list =
         AllowList::parse(&options.allowed_ips).map_err(|e| ("invalid -allowed-ips", e))?;
@@ -260,7 +251,7 @@ mod tests {
     use super::*;
     use crate::auth::{AuthError, TokenSource};
 
-    /// TUNNEL-17. Name lookups may hold every thread that tokio has for blocking work.
+    /// TUNNEL-17: name lookups can hold every tokio blocking thread.
     #[test]
     fn the_end_of_the_credential_thread_does_not_wait_for_blocking_work() {
         let runtime = Builder::new_current_thread()
