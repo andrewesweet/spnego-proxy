@@ -201,7 +201,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 - Paired log-ratios within a block, their median, and an interval from a bootstrap over whole blocks. The
   p-value comes from the exact Wilcoxon signed-rank test, with Holm's correction over every metric and
   every pair compared. The final race names its pairs in advance (`-pairs`): each language against its own
-  baseline, and the three optimised versions against each other.
+  baseline, and the optimised versions against each other.
 - A pair with a missing block is shown as not measured. A zero is a value and loses.
 - Margin: 10 %, and 25 % for p99. Interval wholly beyond the margin: a win. Wholly inside:
   equivalent. Anything else: inconclusive. The margin is symmetric on the log scale, so the order in
@@ -271,8 +271,8 @@ stopped by the compiler, violated in a model, caught in running code, false alar
   dropped tunnels, deferred GC and leaks show.
 - Build timings copy only what git tracks or would track, use an empty build cache for the clean
   build and the same warm cache for the no-op and one-line builds, keep downloaded dependencies
-  available, and include C shims. Go's GOCACHE, Cargo's target dir and Blood's BLOOD_CACHE_DIR
-  store outside the source copy; each row records the cache state. A different contestant goes
+  available, and include C shims. Go's GOCACHE, Cargo's target dir, Blood's BLOOD_CACHE_DIR
+  and Goose's GOOSE_HOME store outside the source copy; each row records the cache state. A different contestant goes
   first in each repetition. PGO preparation time is listed separately.
 - Report: winner, value, interval and any regression per scenario. No combined score: it would
   count capacity and CPU twice and hide a bad tail.
