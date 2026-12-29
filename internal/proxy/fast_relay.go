@@ -194,7 +194,7 @@ func (s *ClientSession) sendFastRequest(fr fastRequest) (rest int64, sent bool, 
 }
 
 func (s *ClientSession) sendFastBody(rest int64) (int64, error) {
-	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0)
+	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0, nil)
 	if err != nil {
 		return rest, err
 	}
@@ -220,7 +220,9 @@ func (s *ClientSession) finishFastResponse(out []byte, rest int64) bool {
 		rest -= read
 	}
 	if err == nil {
-		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
+		room := newSendRoom(s.conn)
+		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout, room)
+		room.limit(false)
 	}
 	if err == nil {
 		_, err = copyExactly(s.conn, s.proxyConn.reader, rest)
