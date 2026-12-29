@@ -4,7 +4,6 @@ package proxy
 
 import "net"
 
-// socketCopier exists on Linux only. Elsewhere idleCopy moves the bytes.
 type socketCopier struct {
 	sent    int64
 	writing bool

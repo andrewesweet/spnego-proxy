@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// TestUserAgentNotInvented checks that a request without User-Agent is
-// forwarded without one, and that the client's own value is kept.
 func TestUserAgentNotInvented(t *testing.T) {
 	for _, route := range []string{"upstream", "direct", "CONNECT"} {
 		for _, agent := range []string{"", "test-agent/1.0"} {

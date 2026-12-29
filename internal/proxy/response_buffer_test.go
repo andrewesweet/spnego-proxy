@@ -9,7 +9,6 @@ import (
 	"testing/synctest"
 )
 
-// recordingConn records each write as one element.
 type recordingConn struct {
 	net.Conn
 	writes []string
@@ -20,8 +19,6 @@ func (c *recordingConn) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// TestResponseIsWrittenAtOnce checks that a response that has arrived whole
-// reaches the client in one write.
 func TestResponseIsWrittenAtOnce(t *testing.T) {
 	const head = "HTTP/1.1 200 OK\r\nServer: test\r\nX-Other: 1\r\n"
 	for name, message := range map[string]string{
@@ -49,9 +46,6 @@ func TestResponseIsWrittenAtOnce(t *testing.T) {
 	}
 }
 
-// TestStreamedResponseIsNotHeldBack checks that the client has every byte the
-// server sent before the proxy waits for more, also in the middle of a chunk
-// header.
 func TestStreamedResponseIsNotHeldBack(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		near, far := net.Pipe()

@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// startsWithRelayedInterim reports whether answer begins with a 1xx response
-// other than 101 that the proxy relays to the client before the local error.
 func startsWithRelayedInterim(answer string) bool {
 	line, _, _ := strings.Cut(answer, "\r\n")
 	status, ok := strings.CutPrefix(line, "HTTP/1.1 ")
@@ -24,9 +22,6 @@ func startsWithRelayedInterim(answer string) bool {
 	return err == nil && n >= 100 && n < 200 && n != 101
 }
 
-// checkUnusableResponse checks on both routes that the server's answer becomes a
-// 502 http_protocol_error, that the server connection closes, and that the
-// client connection is kept open or closed as HTTP-14 decides.
 func checkUnusableResponse(t *testing.T, answer string) {
 	t.Helper()
 	wantClose := startsWithRelayedInterim(answer)

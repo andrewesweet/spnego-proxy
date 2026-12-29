@@ -18,8 +18,6 @@ import (
 	"github.com/jcmturner/krb5test"
 )
 
-// writeMockKDCKrb5Conf writes a minimal krb5.conf pointing to the mock KDC's
-// ephemeral address, forcing TCP and restricting enctypes to aes256.
 func writeMockKDCKrb5Conf(t *testing.T, kdcAddr, realm string) string {
 	t.Helper()
 	content := fmt.Sprintf(`[libdefaults]
@@ -47,9 +45,6 @@ func writeMockKDCKrb5Conf(t *testing.T, kdcAddr, realm string) string {
 	return f
 }
 
-// startMockKDC creates and starts a mock KDC, then returns a Gokrb5TokenProvider
-// configured to authenticate as user against servicePrincipal. Call the returned
-// cleanup function to shut down the KDC and close the provider.
 func startMockKDC(t *testing.T, user, servicePrincipal string) (*Gokrb5TokenProvider, func()) {
 	t.Helper()
 
@@ -85,17 +80,12 @@ func startMockKDC(t *testing.T, user, servicePrincipal string) (*Gokrb5TokenProv
 	}
 }
 
-// spnegoOID is the DER-encoded SPNEGO mechanism OID (1.3.6.1.5.5.2).
 var spnegoOID = []byte{0x06, 0x06, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x02}
 
-// TestProxyChainWithRealToken verifies the full proxy chain: mock KDC →
-// Gokrb5TokenProvider → handleClient → upstream receives a valid SPNEGO token
-// in the Proxy-Authorization header.
 func TestProxyChainWithRealToken(t *testing.T) {
 	provider, cleanup := startMockKDC(t, "testuser", "HTTP/proxy.test.realm.com")
 	defer cleanup()
 
-	// Start a fake upstream proxy that captures the Proxy-Authorization and Via headers.
 	gotAuth := make(chan string, 1)
 	gotVia := make(chan string, 1)
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
@@ -125,7 +115,6 @@ func TestProxyChainWithRealToken(t *testing.T) {
 		_, _ = conn.Write([]byte(resp))
 	}()
 
-	// Set up the local proxy listener.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -142,7 +131,6 @@ func TestProxyChainWithRealToken(t *testing.T) {
 		handleClient(conn, Config{Upstream: upstream.Addr().String(), Provider: provider, Pseudonym: testPseudonym, DialTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second})
 	}()
 
-	// Connect and send a request through the proxy.
 	clientConn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -167,10 +155,8 @@ func TestProxyChainWithRealToken(t *testing.T) {
 		t.Errorf("expected body 'OK', got %q", body)
 	}
 
-	// Close client to unblock the forwarding goroutines in handleClient.
 	_ = clientConn.Close()
 
-	// Validate the Proxy-Authorization header received by upstream.
 	select {
 	case auth := <-gotAuth:
 		if !strings.HasPrefix(auth, "Negotiate ") {
@@ -191,7 +177,6 @@ func TestProxyChainWithRealToken(t *testing.T) {
 		t.Fatal("timed out waiting for upstream to receive request")
 	}
 
-	// Validate the Via header was added to the forwarded request.
 	wantVia := "1.1 " + testPseudonym
 	select {
 	case via := <-gotVia:
@@ -209,8 +194,6 @@ func TestProxyChainWithRealToken(t *testing.T) {
 	}
 }
 
-// TestGokrb5TokenProviderWrongPassword verifies that GetToken returns a
-// meaningful error when the provider is configured with an incorrect password.
 func TestGokrb5TokenProviderWrongPassword(t *testing.T) {
 	l := log.New(os.Stderr, "KDC: ", log.LstdFlags)
 	principals := map[string][]string{
@@ -246,8 +229,6 @@ func TestGokrb5TokenProviderWrongPassword(t *testing.T) {
 	t.Logf("got expected error: %v", err)
 }
 
-// TestGokrb5TokenProviderWrongRealm verifies that GetToken returns a
-// meaningful error when the provider is configured with a mismatched realm.
 func TestGokrb5TokenProviderWrongRealm(t *testing.T) {
 	l := log.New(os.Stderr, "KDC: ", log.LstdFlags)
 	principals := map[string][]string{
@@ -284,11 +265,7 @@ func TestGokrb5TokenProviderWrongRealm(t *testing.T) {
 	t.Logf("got expected error: %v", err)
 }
 
-// TestCircuitBreakerWithRealProvider verifies the circuit breaker works with
-// a real Gokrb5TokenProvider: successful calls pass through, and when the KDC
-// becomes unavailable, the circuit opens after consecutive failures.
 func TestCircuitBreakerWithRealProvider(t *testing.T) {
-	// Phase 1: Verify successful token acquisition passes through.
 	provider, cleanup := startMockKDC(t, "testuser", "HTTP/proxy.test.realm.com")
 
 	cb := NewCircuitBreakerTokenProvider(provider, CBConsecutiveFailures, CBTimeout)
@@ -303,9 +280,6 @@ func TestCircuitBreakerWithRealProvider(t *testing.T) {
 	}
 	cleanup()
 
-	// Phase 2: Create a fresh provider pointing to a closed KDC address.
-	// Using a fresh provider avoids cached tickets from the first phase.
-	// Grab a port and close it immediately so the provider gets ECONNREFUSED.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -329,7 +303,6 @@ func TestCircuitBreakerWithRealProvider(t *testing.T) {
 
 	cb2 := NewCircuitBreakerTokenProvider(failProvider, CBConsecutiveFailures, CBTimeout)
 
-	// Drive consecutive failures to trip the circuit breaker.
 	for i := range int(CBConsecutiveFailures) {
 		_, err := cb2.GetToken()
 		if err == nil {
@@ -337,8 +310,6 @@ func TestCircuitBreakerWithRealProvider(t *testing.T) {
 		}
 	}
 
-	// The circuit should now be open — the next call should be rejected
-	// without reaching the inner provider.
 	_, err = cb2.GetToken()
 	if err == nil {
 		t.Fatal("expected circuit breaker to reject after consecutive failures")

@@ -15,8 +15,8 @@ type tunnelConn struct {
 	clock        atomic.Pointer[tunnelClock]
 	writeClosed  atomic.Bool
 	tlsTransport bool
-	records      tlsRecords  // read so far; for the reading goroutine only
-	passesOn     atomic.Bool // what TLS writes now holds bytes of the tunnel
+	records      tlsRecords
+	passesOn     atomic.Bool
 }
 
 // crypto/tls accepts a transport FIN between records as EOF. For a proxy
@@ -40,7 +40,7 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		return c.readTransport(p)
 	}
 	if c.tlsTransport && c.records.whole() {
-		clock.arriving.Store(0) // TLS has used all of them, and asks for the next
+		clock.arriving.Store(0)
 	}
 	for {
 		if clock.stopped.Load() {
@@ -53,7 +53,7 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
 			return 0, err
 		}
-		if clock.stopped.Load() { // see idleCopy
+		if clock.stopped.Load() {
 			return 0, net.ErrClosed
 		}
 		n, err := c.readTransport(p)
@@ -141,11 +141,10 @@ type upstreamTLSConn struct {
 	transport *tunnelConn
 }
 
-// tlsRecords follows the boundaries of the TLS records in a stream.
 type tlsRecords struct {
 	head [5]byte
-	have int // of head
-	left int // of the content
+	have int
+	left int
 }
 
 func (r *tlsRecords) follow(p []byte) {
@@ -163,7 +162,6 @@ func (r *tlsRecords) follow(p []byte) {
 	}
 }
 
-// whole reports whether the last record has arrived in full.
 func (r *tlsRecords) whole() bool { return r.have == 0 && r.left == 0 }
 
 // Read sets the idle clock back for bytes of the tunnel only. An alert, a session
@@ -179,17 +177,12 @@ func (c *upstreamTLSConn) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Write marks what it passes on, because an alert or a new key is no progress.
 func (c *upstreamTLSConn) Write(p []byte) (int, error) {
 	c.transport.passesOn.Store(true)
 	defer c.transport.passesOn.Store(false)
 	return c.Conn.Write(p)
 }
 
-// CloseWrite half-closes the TLS connection. The close_notify alert is sent
-// first, while the tunnel's write deadline still applies, so a peer that stops
-// reading cannot make the alert write outlive the idle timeout. Only then is
-// the write side marked closed, so later writes skip the deadline bookkeeping.
 func (c *upstreamTLSConn) CloseWrite() error {
 	err := c.Conn.CloseWrite()
 	c.transport.writeClosed.Store(true)

@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// TestMalformedLaterRequest checks that a malformed request gets a 400 when it
-// is not the first on its connection (RFC 9112 §3.2, §6.3), and that a partial request gets 408 on timeout.
 func TestMalformedLaterRequest(t *testing.T) {
 	const oldPost = "POST http://HOST/ HTTP/1.0\r\nHost: HOST\r\nTransfer-Encoding: chunked\r\n"
 	const post = "POST http://HOST/ HTTP/1.1\r\nHost: HOST\r\n"

@@ -10,7 +10,7 @@ func TestAuthErrors(t *testing.T) {
 	type errorCase struct {
 		name        string
 		constructor func(msg string, cause error) error
-		asTarget    func() (any, func() string) // returns (&target, func() string { return target.msg })
+		asTarget    func() (any, func() string)
 	}
 
 	cases := []errorCase{

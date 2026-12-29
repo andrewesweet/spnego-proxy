@@ -12,8 +12,6 @@ import (
 	gobreaker "github.com/sony/gobreaker/v2"
 )
 
-// tripBreaker drives cbConsecutiveFailures failures through the provider to
-// open the circuit. The inner stub must already have a non-nil err.
 func tripBreaker(t *testing.T, cb *CircuitBreakerTokenProvider) {
 	t.Helper()
 	for i := range int(CBConsecutiveFailures) {
@@ -49,7 +47,6 @@ func TestCircuitBreakerOpensAfterConsecutiveFailures(t *testing.T) {
 		t.Fatalf("expected %d inner calls, got %d", CBConsecutiveFailures, inner.calls.Load())
 	}
 
-	// Next call should be rejected without calling inner
 	callsBefore := inner.calls.Load()
 	_, err := cb.GetToken()
 	if err == nil {
@@ -67,13 +64,11 @@ func TestCircuitBreakerDoesNotTripOnIntermittentFailures(t *testing.T) {
 	inner := &stubTokenProvider{token: "tok"}
 	cb := NewCircuitBreakerTokenProvider(inner, CBConsecutiveFailures, CBTimeout)
 
-	// Fail twice (below threshold), then succeed
 	inner.err = errors.New("transient")
 	for range int(CBConsecutiveFailures) - 1 {
 		_, _ = cb.GetToken()
 	}
 
-	// Recover — consecutive counter resets
 	inner.err = nil
 	token, err := cb.GetToken()
 	if err != nil {
@@ -83,13 +78,11 @@ func TestCircuitBreakerDoesNotTripOnIntermittentFailures(t *testing.T) {
 		t.Errorf("expected tok, got %s", token)
 	}
 
-	// Fail again — should still go through (counter was reset)
 	inner.err = errors.New("transient again")
 	_, err = cb.GetToken()
 	if err == nil {
 		t.Fatal("expected error")
 	}
-	// Should be the inner error, not a circuit breaker error
 	if strings.Contains(err.Error(), "circuit breaker") {
 		t.Errorf("circuit should not have tripped, got: %v", err)
 	}
@@ -113,7 +106,6 @@ func TestCircuitBreakerOpenRejectsWithoutCallingInner(t *testing.T) {
 
 	tripBreaker(t, cb)
 
-	// Circuit is now open — verify purely through observable behavior
 	callsBefore := inner.calls.Load()
 	_, err := cb.GetToken()
 	if err == nil {
@@ -173,9 +165,6 @@ func TestCacheWaiterCanLeaveBeforeLoginEnds(t *testing.T) {
 }
 
 func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {
-	// Use a single stub that starts in "fail" mode to trip the breaker, then
-	// switches to "slow success" mode for the half-open probe. This avoids
-	// directly mutating cb.inner and keeps the test decoupled from field names.
 	inner := &stubTokenProvider{
 		err:   errors.New("fail"),
 		token: "recovered",
@@ -184,7 +173,7 @@ func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {
 	cb := newCircuitBreakerTokenProvider(inner, gobreaker.Settings{
 		Name:        "test-concurrent",
 		MaxRequests: 1,
-		Timeout:     50 * time.Millisecond, // fast transition to half-open
+		Timeout:     50 * time.Millisecond,
 		ReadyToTrip: func(counts gobreaker.Counts) bool {
 			return counts.ConsecutiveFailures >= CBConsecutiveFailures
 		},
@@ -192,8 +181,6 @@ func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {
 
 	tripBreaker(t, cb)
 
-	// Poll until the circuit transitions to half-open instead of using a
-	// fixed sleep, which is fragile on slow or overloaded CI systems.
 	deadline := time.After(2 * time.Second)
 	for cb.cb.State() != gobreaker.StateHalfOpen {
 		select {
@@ -203,9 +190,6 @@ func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {
 		}
 	}
 
-	// Switch the stub to succeed slowly so the probe blocks while concurrent
-	// callers arrive. No goroutines are running at this point, so the
-	// unsynchronised write is safe.
 	inner.err = nil
 
 	const concurrency = 5
@@ -219,8 +203,6 @@ func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {
 	}
 	wg.Wait()
 
-	// Callers that arrive while a probe is in flight queue behind it instead
-	// of being rejected, so every caller gets a token.
 	for i := range concurrency {
 		if errs[i] != nil {
 			t.Errorf("caller %d was rejected while a probe was in flight: %v", i, errs[i])
@@ -230,8 +212,6 @@ func TestCircuitBreakerSerialisesConcurrentCallersWhileHalfOpen(t *testing.T) {
 			t.Errorf("expected token 'recovered', got %q", tokens[i])
 		}
 	}
-	// Serialisation is the property that bounds failed logins: the credential
-	// backend never runs two acquisitions at once.
 	if got := inner.maxInFlight.Load(); got != 1 {
 		t.Errorf("credential backend ran %d acquisitions at once, want 1", got)
 	}

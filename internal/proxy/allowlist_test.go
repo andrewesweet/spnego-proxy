@@ -49,6 +49,8 @@ func TestIPAllowed(t *testing.T) {
 		want bool
 	}{
 		{"192.168.1.5", true},
+		{"::ffff:192.168.1.5", true},
+		{"::ffff:192.168.2.1", false},
 		{"192.168.1.255", true},
 		{"192.168.2.1", false},
 		{"10.0.0.1", true},
@@ -72,7 +74,6 @@ func TestIPAllowedEmptyList(t *testing.T) {
 func TestAllowlistRejectsUnlisted(t *testing.T) {
 	raw := "GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n"
 	resp, _ := proxyRawRoundTrip(t, raw, func(p *ProxyUnderTest) {
-		// Test client connects from 127.0.0.1. Allow only 10.0.0.1.
 		list, _ := ParseAllowList("10.0.0.1")
 		p.SetAllowedIPs(list)
 	})

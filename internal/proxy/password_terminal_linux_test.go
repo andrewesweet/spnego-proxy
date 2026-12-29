@@ -13,8 +13,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Run the real prompt on a private terminal. Compare the input in the
-// child so that the only bytes crossing back are the prompt and newline.
 func TestGetPasswordReadsFromTerminal(t *testing.T) {
 	const sample = "synthetic terminal sample"
 	if os.Getenv("PROXY_TEST_TERMINAL") == "1" {

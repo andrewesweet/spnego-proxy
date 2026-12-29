@@ -1,17 +1,4 @@
 #!/usr/bin/env bash
-# Tests the capacity-cancellation predicate embedded in
-# .github/workflows/rerun-capacity-cancellations.yml.
-#
-# That workflow checks out nothing by design, so the predicate cannot live
-# in a repository script the workflow would read at run time. Instead the
-# predicate is embedded in the workflow YAML between the JQ_CAPACITY_PREDICATE
-# heredoc markers. This test extracts those exact lines and evaluates them
-# against recorded Actions API responses
-# (GET /repos/{owner}/{repo}/actions/runs/<id>/attempts/<n>/jobs) from
-# andrewesweet/spnego-proxy, plus synthetic policy and attempt-metadata cases.
-#
-# Usage: .github/scripts/test-rerun-capacity-cancellations.sh
-# Requires: jq, sed, awk
 set -euo pipefail
 
 script_dir="$(dirname "$0")"
@@ -25,9 +12,6 @@ step_file="$(mktemp)"
 step_temp="$(mktemp -d)"
 trap 'rm -f "$predicate_file" "$composite_a" "$composite_b" "$step_file"; rm -rf "$step_temp"' EXIT
 
-# Extract the predicate verbatim from the workflow's run block (the block
-# scalar indents every line uniformly, so stripping leading whitespace on
-# each line reproduces the executed script).
 sed -n "/<<'JQ_CAPACITY_PREDICATE'/,/^[[:space:]]*JQ_CAPACITY_PREDICATE[[:space:]]*\$/p" \
   "$workflow" | sed '1d;$d; s/^[[:space:]]*//' > "$predicate_file"
 
@@ -36,21 +20,15 @@ if [ ! -s "$predicate_file" ]; then
   exit 1
 fi
 
-# Composite 1: a capacity-cancelled job alongside a genuinely failed job.
-# Re-run-failed-jobs would repeat the real failure, so this must be false.
 jq --slurpfile gf "$testdata/genuine-failure.json" \
   '.jobs += [($gf[0].jobs[] | select(.conclusion == "failure"))]' \
   "$testdata/cap-bt-attempt5.json" > "$composite_a"
 
-# Composite 2: the cancelled job acquired a runner and ran a step (a
-# mid-run cancellation or a timeout), so the shape is not capacity.
 jq '.jobs[0].runner_name = "GitHub Actions 1000000000"
     | .jobs[0].steps = [{"name": "Set up job", "conclusion": "success", "number": 1, "started_at": "2026-11-05T16:20:00Z", "completed_at": "2026-11-05T16:20:10Z"}]' \
   "$testdata/cap-bt-attempt5.json" > "$composite_b"
 
-# Evaluate the predicate exactly as production does. The workflow reads it
-# with "gh api --paginate --slurp", which wraps the response pages in a JSON
-# array; "jq '[.]'" wraps a recorded single-page fixture the same way.
+# gh api --paginate --slurp emits an array of page documents.
 evaluate() {
   jq '[.]' "$1" | jq -e --arg capacity_conclusion "$2" -f "$predicate_file" > /dev/null
 }
@@ -117,9 +95,6 @@ for labels in '["windows-latest"]' '["self-hosted","macos-latest"]' '["self-host
   check "policy: unsupported runner labels $labels" "$step_temp/labels.json" failure false
 done
 
-# Extract the step script verbatim: locate the run: | block containing the
-# rerun-failed-jobs call (instead of assuming the first block or a fixed
-# indentation), derive the block's actual content indentation, and strip it.
 awk '
   function ind(s) { return match(s, /[^ \t]/) - 1 }
   /^[ \t]*run: \|[ \t]*$/ && (!in_block || ind($0) <= block_indent) {
@@ -160,17 +135,11 @@ if [ ! -s "$step_file" ]; then
   echo "FAIL: no run block containing rerun-failed-jobs extracted from $workflow" >&2
   exit 1
 fi
-# Evaluate the workflow's job-level if: expression (the attempt cap and
-# conclusion gate) the way GitHub would: substitute the two event fields and
-# translate GitHub operators and string quoting to jq. This pins the cap
-# boundary to the workflow file itself, so removing the cap fails a test.
 if_expr="$(awk '/^[ \t]*if: >-[ \t]*$/ {in_if = 1; next} in_if && /^[ \t]*[A-Za-z_-]+:/ {in_if = 0} in_if {print}' "$workflow" | sed 's/^[[:space:]]*//')"
 if [ -z "$if_expr" ]; then
   echo "FAIL: could not extract the job if: expression from $workflow" >&2
   exit 1
 fi
-# The $conclusion and $attempt tokens below are jq program text, not shell
-# expansions.
 # shellcheck disable=SC2016
 jq_if_expr="$(printf '%s' "$if_expr" \
   | sed -e 's/github\.event\.workflow_run\.conclusion/$conclusion/g' \

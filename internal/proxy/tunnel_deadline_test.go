@@ -18,8 +18,6 @@ import (
 	"time"
 )
 
-// lateDeadline holds back the read deadline that a copy sets for its idle time
-// until a cut has set its own. So the later one replaces it each time.
 type lateDeadline struct {
 	*net.TCPConn
 	cut  chan struct{}
@@ -36,10 +34,7 @@ func (c *lateDeadline) SetReadDeadline(at time.Time) error {
 	return err
 }
 
-// TestTunnelTLS12EndForceInterruptsClientDrain covers a TLS 1.2 upstream end
-// while the client stays open: the end reaches the client, and cancelling the
-// force context (shutdown D) ends the final drain well before F. This also holds
-// if the upload sets its idle deadline just after the end has set another one.
+// Shutdown D interrupts the final drain before F.
 func TestTunnelTLS12EndForceInterruptsClientDrain(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) { testTLS12EndForce(t, late) })
@@ -87,7 +82,6 @@ func testTLS12EndForce(t *testing.T, late bool) {
 	}
 }
 
-// cutConn is cut while a read of the tunnel sets its deadline.
 type cutConn struct {
 	net.Conn
 	clock *tunnelClock
@@ -101,8 +95,6 @@ func (c cutConn) SetReadDeadline(at time.Time) error {
 	return c.Conn.SetReadDeadline(at)
 }
 
-// TestTunnelReadNoticesCutAfterDeadline checks that a read does not wait with
-// the deadline that has replaced the one of a cut.
 func TestTunnelReadNoticesCutAfterDeadline(t *testing.T) {
 	local, remote := net.Pipe()
 	defer func() { _ = local.Close() }()
@@ -125,9 +117,6 @@ func TestTunnelReadNoticesCutAfterDeadline(t *testing.T) {
 	}
 }
 
-// TestTunnelTLS12EndWithBlockedUploadReachesClient checks that a TLS 1.2
-// upstream end still reaches the client promptly with T=0 while the upload is
-// blocked on the unread upstream.
 func TestTunnelTLS12EndWithBlockedUploadReachesClient(t *testing.T) {
 	client, conn, peer, upstream := newTunnelTestConnections(t, "tls12")
 	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), 0)
@@ -185,9 +174,6 @@ func TestTunnelTLS12EndWithBlockedUploadReachesClient(t *testing.T) {
 		t.Fatalf("client got the end after %v, want <1s", elapsed)
 	}
 	_ = client.Close()
-	// The blocked TLS alert can use the full drain budget. On a busy
-	// runner the deadline callback and tunnel goroutines still need
-	// time to run. Allow two seconds here, after the prompt EOF check.
 	select {
 	case <-done:
 	case <-time.After(lingerTimeout + 2*time.Second):
@@ -195,8 +181,7 @@ func TestTunnelTLS12EndWithBlockedUploadReachesClient(t *testing.T) {
 	}
 }
 
-// TestTunnelSetupTimeoutSilentUpstream checks that TUNNEL-6's CONNECT setup
-// timeout ends a silent upstream wait with 504 http_response_timeout.
+// TUNNEL-6: CONNECT setup timeout ends a silent upstream wait with 504.
 func TestTunnelSetupTimeoutSilentUpstream(t *testing.T) {
 	const setupTimeout = 200 * time.Millisecond
 	const body = "spnego-proxy error: http_response_timeout\n\nTunnel setup timed out while waiting for the CONNECT response.\n\nSuggested action: Retry the request. If setup needs longer, raise -tunnel-setup-timeout.\n"
@@ -219,8 +204,6 @@ func TestTunnelSetupTimeoutSilentUpstream(t *testing.T) {
 	waitForServerClosure(t, events)
 }
 
-// TestTunnelSetupClientAbortClosesSilentUpstream checks that a client abort
-// before the CONNECT commit closes an upstream that never answers.
 func TestTunnelSetupClientAbortClosesSilentUpstream(t *testing.T) {
 	seen := make(chan struct{}, 1)
 	closed := make(chan error, 1)
@@ -296,8 +279,6 @@ func TestTunnelCutReasons(t *testing.T) {
 				tunnel.force = force
 				done := make(chan struct{})
 				go func() { defer close(done); tunnel.run() }()
-				// The upload is blocked on the unread upstream. A download continues
-				// to advance the shared idle clock, isolating the write deadline.
 				if _, err := client.Write([]byte("held")); err != nil {
 					t.Fatal(err)
 				}
@@ -334,7 +315,6 @@ func TestTunnelCutReasons(t *testing.T) {
 func TestTunnelTimeoutDiscardsHeldBytesBeforeDrain(t *testing.T) {
 	_, conn, peer, upstream := newTunnelTestConnections(t, "pipe")
 	tunnel := newTunnel(conn, peer, bufio.NewReader(conn), bufio.NewReader(peer), time.Second)
-	// A write has already tried to deliver the held byte and found no room.
 	waiting := make(chan error, 1)
 	go func() { _, err := peer.Write([]byte("x")); waiting <- err }()
 	tunnel.cut("idle_timeout")

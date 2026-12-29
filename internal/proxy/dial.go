@@ -13,8 +13,7 @@ import (
 	"time"
 )
 
-// NewTCPDialer gives the preferred address family a head start within
-// the shared connection budget. Go starts its timer after DNS.
+// NewTCPDialer gives the preferred address family a head start within the shared connection budget.
 func NewTCPDialer(timeout time.Duration) *net.Dialer {
 	return &net.Dialer{Timeout: timeout, FallbackDelay: fallbackDelay(timeout)}
 }
@@ -27,9 +26,6 @@ func fallbackDelay(limit time.Duration) time.Duration {
 	return max(10*time.Millisecond, min(normal, limit/4))
 }
 
-// Authentication and a previous CONNECT can consume part of the setup
-// budget. Shorten the delay for this dial only, leaving the shared dialler
-// unchanged for other clients.
 func setupDialer(ctx context.Context, d *net.Dialer) *net.Dialer {
 	if deadline, ok := ctx.Deadline(); ok {
 		if delay := fallbackDelay(time.Until(deadline)); delay < d.FallbackDelay {
@@ -41,8 +37,6 @@ func setupDialer(ctx context.Context, d *net.Dialer) *net.Dialer {
 	return d
 }
 
-// extractHost returns the host portion of addr, stripping any port suffix.
-// If addr has no port, it is returned unchanged.
 func extractHost(addr string) string {
 	if h, _, err := net.SplitHostPort(addr); err == nil {
 		return h
@@ -55,17 +49,13 @@ type UpstreamTLSConfig struct {
 	Enabled            bool
 	CAFile             string
 	InsecureSkipVerify bool
-	// TLSConfig is the pre-built *tls.Config constructed once at startup.
-	// dialUpstream clones it and sets ServerName per connection.
-	// Call buildTLSConfig to populate it from the other fields.
+	// TLSConfig is the pre-built TLS config populated by BuildTLSConfig.
 	TLSConfig *tls.Config
-	// Dialer is the pre-allocated net.Dialer constructed once at startup.
+	// Dialer is the pre-allocated net.Dialer.
 	Dialer *net.Dialer
 }
 
-// BuildTLSConfig constructs a *tls.Config from the fields of UpstreamTLSConfig
-// and stores it in TLSConfig. It is called once at startup (and in tests) so
-// that dialUpstream can clone the result without re-reading the CA file per connection.
+// BuildTLSConfig constructs a *tls.Config from UpstreamTLSConfig and stores it in TLSConfig.
 func (c *UpstreamTLSConfig) BuildTLSConfig() error {
 	tc := &tls.Config{MinVersion: tls.VersionTLS12}
 	if c.CAFile != "" {
@@ -86,8 +76,6 @@ func (c *UpstreamTLSConfig) BuildTLSConfig() error {
 	return nil
 }
 
-// dialUpstream connects to the upstream proxy, optionally using TLS.
-// tlsCfg.Dialer must be non-nil; it is pre-allocated at startup by main().
 func dialUpstream(addr string, tlsCfg UpstreamTLSConfig) (net.Conn, error) {
 	return dialUpstreamContext(context.Background(), addr, tlsCfg)
 }

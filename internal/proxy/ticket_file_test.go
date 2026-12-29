@@ -26,8 +26,6 @@ func holdPasswordRead(t *testing.T, file string) *os.File {
 	return pipe
 }
 
-// Hold a file read in the kernel, not the KDC. A refresh must leave the
-// held service usable and shutdown must not need the writer to finish.
 func TestBlockedPasswordRefresh(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	file := writePasswordFile(t, kdc.Principals[testKDCUser].Password, 0o600)
@@ -104,8 +102,7 @@ func TestOpenBreakerDoesNotWaitForBlockedFile(t *testing.T) {
 	}
 }
 
-// An open breaker says "wait", but waiting does not bring a password. The
-// first row of BREAKER-13 comes first, unless a TGT is held.
+// BREAKER-13: an open breaker reports a missing password first, unless a TGT is held.
 func TestOpenBreakerNamesMissingPassword(t *testing.T) {
 	for _, tc := range []struct {
 		name, content string
@@ -221,8 +218,7 @@ func TestPasswordPipeDiscardsIncompleteRead(t *testing.T) {
 	}
 }
 
-// A shell password helper closes the pipe between writes. Login needs
-// one value for admission and another for the proof.
+// A shell password helper closes the pipe between writes; login reads it twice.
 func TestPasswordPipeBetweenWrites(t *testing.T) {
 	kdc, _ := startLockoutKDC(t, 0)
 	password := kdc.Principals[testKDCUser].Password
@@ -290,5 +286,87 @@ func TestPasswordPauseWithoutTicket(t *testing.T) {
 		if err == nil || errors.Is(err, context.DeadlineExceeded) || tokenErrorToProxyError(err).statusCode != want {
 			t.Fatalf("blocked=%t, want prompt %d, got %v", blocked, want, err)
 		}
+	}
+}
+
+func (p *Gokrb5TokenProvider) waitForRead(t *testing.T) (running chan struct{}) {
+	t.Helper()
+	for end := time.Now().Add(rawIOTimeout); running == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("nobody reads the password")
+		}
+		p.mu.Lock()
+		running = p.fileDone
+		p.mu.Unlock()
+	}
+	return running
+}
+
+// answerPasswordRead waits in the kernel until the pipe has a reader.
+func answerPasswordRead(t *testing.T, file, password string) {
+	t.Helper()
+	if err := os.WriteFile(file, []byte(password), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNoWarningAfterAChangeDuringTheRead(t *testing.T) {
+	for name, change := range map[string]func(p *Gokrb5TokenProvider){
+		"close": func(p *Gokrb5TokenProvider) { _ = p.Close() },
+		"login": func(p *Gokrb5TokenProvider) {
+			p.mu.Lock()
+			p.passwordRejected = false
+			p.mu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logs := captureSlog(t)
+			file := t.TempDir() + "/password"
+			if err := syscall.Mkfifo(file, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			p := &Gokrb5TokenProvider{passwordFile: file, passwordRejected: true}
+			p.rejectedFingerprint = p.passwordFingerprint([]byte("rejected"))
+			ticks, stop, ended := make(chan time.Time), make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(ended)
+				p.repeatPasswordRejectionWarnings(&time.Ticker{C: ticks}, stop)
+			}()
+			ticks <- time.Now()
+			p.waitForRead(t)
+			change(p)
+			answerPasswordRead(t, file, "rejected")
+			close(stop)
+			<-ended
+			if got := logs.String(); got != "" {
+				t.Errorf("logged %s", got)
+			}
+		})
+	}
+}
+
+func TestOneReadOfThePasswordAtATime(t *testing.T) {
+	file := t.TempDir() + "/password"
+	if err := syscall.Mkfifo(file, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &Gokrb5TokenProvider{passwordFile: file}
+	first := make(chan string, 1)
+	go func() {
+		pass, _ := p.attemptPassword(t.Context())
+		first <- string(pass)
+	}()
+	running := p.waitForRead(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := p.attemptPassword(ctx); !isTimeoutError(err) {
+		t.Errorf("the second read gave %v", err)
+	}
+	if p.waitForRead(t) != running {
+		t.Fatal("a second read began beside the first")
+	}
+	answerPasswordRead(t, file, "password")
+	if pass := <-first; pass != "password" {
+		t.Errorf("the first read gave %q", pass)
 	}
 }
