@@ -173,3 +173,16 @@ func TestQueuedForTheProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestBytesAcknowledgedBetweenTwoLooksNeverCountTwice(t *testing.T) {
+	const written = 150
+	earlier := &tcpRow{acked: 100, tx: 50}
+	for _, later := range []*tcpRow{{acked: 100, tx: 50}, {acked: 130, tx: 20}, {acked: 150}} {
+		if got := leastWritten(earlier, later, false); got > written || got < earlier.acked {
+			t.Errorf("%+v: %d bytes, want 100 to %d", later, got, written)
+		}
+	}
+	if got := leastWritten(earlier, earlier, true); got != written-1 {
+		t.Errorf("a dialled connection: %d bytes, want %d without the SYN", got, written-1)
+	}
+}

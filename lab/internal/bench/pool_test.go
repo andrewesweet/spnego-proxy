@@ -3,6 +3,7 @@ package bench
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -73,5 +74,14 @@ func TestPoolRefusesAnotherVersion(t *testing.T) {
 	}
 	if _, err := PoolReport([]string{session(0), session(now)}, nil); err == nil || !strings.Contains(err.Error(), "version") {
 		t.Errorf("old and new S4 were pooled: %v", err)
+	}
+}
+
+func TestBlocksKeepTheirNumbersWhenASessionSkipsAScenario(t *testing.T) {
+	p := &pool{plans: []sessionPlan{{Blocks: 2}, {Blocks: 3, Scenarios: []string{"S1"}}, {Blocks: 2}}}
+	for scenario, want := range map[string][]string{"S1": {"0", "1", "2", "3", "4", "5", "6"}, "S4": {"0", "1", "5", "6"}} {
+		if got := p.blockIDs(scenario); !slices.Equal(got, want) {
+			t.Errorf("%s: blocks %v, want %v", scenario, got, want)
+		}
 	}
 }

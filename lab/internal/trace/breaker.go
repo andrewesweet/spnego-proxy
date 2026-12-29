@@ -844,7 +844,7 @@ func (l *life) arrive(method string) error {
 			return
 		}
 		c.decided = true
-		l.mend()
+		l.mendLocked()
 		if len(got) > 0 {
 			h, _, _ := finalAnswer(string(got))
 			l.rec.add(Event{Conn: name, Kind: EvHead, Num: int64(h.status), Text: string(got), T0: first})
@@ -881,7 +881,7 @@ func complete(raw []byte) bool {
 	return b.whole || b.bad != ""
 }
 
-func (l *life) mend() {
+func (l *life) mendLocked() {
 	for kind := range l.lossy {
 		st := l.policy[kind]
 		st.Arg = "ok"

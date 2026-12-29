@@ -60,7 +60,7 @@ func (a *auth) refusal(value string, named bool) refusal {
 	if empty && a.barred(value) && a.fault != "hide-stop" || named && a.fault != "hide-name" {
 		return refusal{config: true}
 	}
-	until := a.open
+	until := a.closedFrom
 	if empty && a.spent() && a.free.After(until) && a.fault != "short-retry" {
 		until = a.free
 	}

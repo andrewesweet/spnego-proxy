@@ -549,7 +549,11 @@ func runCachedTicketReuse(ctx context.Context, cc *CaseContext) error {
 func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	// MIT's GSS library renews a ticket with less than 30 s left when a
 	// credential is first used, and asks the KDC twice.
-	const lifetime = 36 * time.Second
+	const (
+		lifetime      = 36 * time.Second
+		beforeRefresh = 27 * time.Second
+		leastWindow   = 1500 * time.Millisecond
+	)
 	k, relay, err := startWatchedKDC(ctx, env.KDCOptions{TicketLifetime: lifetime})
 	if err != nil {
 		return err
@@ -583,7 +587,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 		return fmt.Errorf("first request: %d TGS requests, want 1", seen.tgs)
 	}
 	// Kerberos times have one-second granularity.
-	if err := sleepCtx(ctx, time.Until(tStart.Add(27*time.Second))); err != nil {
+	if err := sleepCtx(ctx, time.Until(tStart.Add(beforeRefresh))); err != nil {
 		return err
 	}
 	m, err = sendRequestAndRead(p.Addr, testGET)
@@ -601,7 +605,7 @@ func runCachedTicketRefresh(ctx context.Context, cc *CaseContext) error {
 	latestRefresh := tResp.Add(lifetime * 5 / 6)
 	earliestExpiry := tStart.Add(lifetime - time.Second)
 	window := earliestExpiry.Sub(latestRefresh)
-	if window < 1500*time.Millisecond {
+	if window < leastWindow {
 		return notMeasured("only %s between the latest refresh and the earliest end of the TGT", window)
 	}
 	afterAt := latestRefresh.Add(window / 2)

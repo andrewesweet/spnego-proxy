@@ -838,6 +838,10 @@ func startLibrary235ScriptedDNS(want string, delay time.Duration) (*library235Sc
 	if err != nil {
 		return nil, notMeasured("start private DNS: %w", err)
 	}
+	return serveLibrary235ScriptedDNS(conn, want, delay), nil
+}
+
+func serveLibrary235ScriptedDNS(conn *net.UDPConn, want string, delay time.Duration) *library235ScriptedDNS {
 	d := &library235ScriptedDNS{conn, make(chan time.Time, 1), make(chan struct{})}
 	go func() {
 		defer close(d.done)
@@ -859,7 +863,7 @@ func startLibrary235ScriptedDNS(want string, delay time.Duration) (*library235Sc
 			}
 		}
 	}()
-	return d, nil
+	return d
 }
 func (d *library235ScriptedDNS) Close() { _ = d.conn.Close(); <-d.done }
 

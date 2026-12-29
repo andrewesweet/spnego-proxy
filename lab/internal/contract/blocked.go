@@ -548,11 +548,15 @@ func (b *blockedTunnel) writtenToTaker() (written, waiting int64) {
 	if err != nil || second == nil || second.state != tcpEstablished && second.state != tcpCloseWait {
 		return 0, 0
 	}
-	written = first.acked + second.tx
-	if b.taker.accepted {
+	return leastWritten(first, second, b.taker.accepted), second.tx
+}
+
+func leastWritten(earlier, later *tcpRow, dialled bool) int64 {
+	written := earlier.acked + later.tx
+	if dialled {
 		written-- // acked counts the SYN
 	}
-	return written, second.tx
+	return written
 }
 
 const blockedT = 3 * time.Second

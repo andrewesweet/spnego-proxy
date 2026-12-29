@@ -451,3 +451,16 @@ func TestBrokenModuleIsAnError(t *testing.T) {
 		t.Fatal("no error")
 	}
 }
+
+func TestSignatureDropsTimesAndKeepsNames(t *testing.T) {
+	key := func(text string) string {
+		k, _ := (&Judgement{Findings: []Finding{{Rule: "TUNNEL-5", Verdict: Rejected, Text: text}}}).signature()
+		return k
+	}
+	if a, b := key("after 1.5s and 20 bytes, <200cl>"), key("after 350ms and 7 bytes, <200cl>"); a != b {
+		t.Errorf("two times give two signatures: %q and %q", a, b)
+	}
+	if a, b := key("the answer <200cl>"), key("the answer <403cl>"); a == b {
+		t.Errorf("two answers give one signature %q", a)
+	}
+}

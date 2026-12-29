@@ -3,7 +3,9 @@ package contract
 import (
 	"bytes"
 	"encoding/binary"
+	"net"
 	"testing"
+	"time"
 )
 
 func TestLibraryDNS(t *testing.T) {
@@ -47,6 +49,40 @@ func TestLibraryTypeReport(t *testing.T) {
 	} {
 		if localTypeReport(c.log, "empty-tgs-open") != c.want {
 			t.Errorf("diagnostic %q: want %t", c.log, c.want)
+		}
+	}
+}
+
+func TestScriptedDNSDelaysTheFirstQueryOnly(t *testing.T) {
+	const delay = 500 * time.Millisecond
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := serveLibrary235ScriptedDNS(server, "x.test", delay)
+	defer d.Close()
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	sent := time.Now()
+	for _, typ := range []byte{1, 28, 1} {
+		if _, err := client.Write([]byte{1, 2, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 'x', 4, 't', 'e', 's', 't', 0, 0, typ, 0, 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	buf := make([]byte, 512)
+	_ = client.SetReadDeadline(sent.Add(10 * time.Second))
+	for i := range 3 {
+		if _, err := client.Read(buf); err != nil {
+			t.Fatalf("answer %d: %v", i+1, err)
+		}
+		if i == 0 {
+			if waited := time.Since(sent); waited < delay {
+				t.Errorf("the first answer came after %s, want at least %s", waited, delay)
+			}
+			_ = client.SetReadDeadline(time.Now().Add(delay * 4 / 5))
 		}
 	}
 }
