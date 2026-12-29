@@ -1121,11 +1121,15 @@ more expensive.** For each tunnel, with two loops:
 - Page faults stay below one for each tunnel. Thread switches are equal, about 6.
 - `slim`, the smaller slot, saves memory writes and adds none.
 
-So `share` does do nothing there. Two suspects are left, and we can't tell them apart
-without the laptop. One is the layout of the new build: its profile is new, and
-every function moved. The other is a cost that both programs have and that depends
-on timing: each new connection wakes both loops, see `one` below. A race of the same
-source with a second profile would settle the first.
+So `share` does do nothing there. One suspect was a cost that both programs have and
+that depends on timing: each new connection wakes both loops, and one of them finds
+nothing. We set the exclusive wake-up of Linux from outside, in eight pairs. It saves
+one of 6.4 thread switches for each tunnel. The CPU did not fall, and with a single
+loop it did not either. So that is not it.
+
+What is left is the build itself. Its profile is new, and every function moved. We
+can't prove that here. A race of the same source with a second profile would: if two
+builds of one source differ by some percent, the 5 % are of that kind.
 
 ### Answers to the ideas of round four
 
@@ -1188,7 +1192,7 @@ that large because the proxy read the first MiB at full speed.
 | Name | Step | Metric | Evidence |
 | --- | --- | --- | --- |
 | `slow` | The proxy holds what a client takes in about a tenth of a second, and not what fits. `TCP_NOTSENT_LOWAT` bounds what waits in the socket. A client that keeps up gets the full room after a few rounds | S6, peak memory | The option alone, set from outside: 157 to 111 MiB. The window of the upstream should follow once less is read ahead |
-| `one` | A new connection wakes one loop and not all of them | S2 CPU on two cores | Exclusive wake-ups, set from outside: 5.6 thread switches for each tunnel and not 6.8, the same as with one loop |
+| `one` | A new connection wakes one loop and not all of them | S2 CPU on two cores | Not taken. One thread switch less for each tunnel, and no CPU less, see above. The port would need its own poller for it |
 | `plain` | A request pays only for what is new in it: fields that stand as they should go out in one copy, the date is written once a second, and a head like the last one on its connection is not parsed again | S1max | About 5,500 of 19,100 instructions. At 16 % that is 4.6 %, and more where the kernel is faster, so this one is at the border |
 | One buffer of calls for the kernel, `io_uring` | | S1max | Not taken. Containers often forbid it, so the port would need both ways |
 | Changes of state and not states | | S1max | Round three measured 1.018 |
