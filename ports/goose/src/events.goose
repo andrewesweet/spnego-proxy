@@ -154,27 +154,18 @@ fn release(place: conn::Place) {
     if waiting { shared::wake_all(hub); }
 }
 
-fn mark(s: net::Sock&, events: u32) {
-    let bad = (events & sys::EPOLLERR) != 0 || ((events & sys::EPOLLHUP) != 0 && !s.shut);
-    if bad { s.aborted = true; }
-    if bad || (events & (sys::EPOLLIN | sys::EPOLLRDHUP | sys::EPOLLPRI | sys::EPOLLHUP)) != 0 { s.readable = true; }
-    if bad || (events & sys::EPOLLOUT) != 0 { s.writable = true; }
-    if (events & sys::EPOLLPRI) != 0 { s.urgent = true; }
-    if bad || (events & (sys::EPOLLRDHUP | sys::EPOLLHUP)) != 0 { s.leaving = true; }
-}
-
 // An event names a slot and one registration in it. An old one finds nobody.
 fn dispatch(tag: u64, events: u32) {
     let k = (tag >> 32) as i64;
     if k >= conn::header.top { return; }
     load(k);
     if conn::cur.place == conn::Place.None { return; }
-    if tag == conn::cur.tags[conn::CLIENT] { mark(conn::cur.client, events); }
-    else if tag == conn::cur.tags[conn::SERVER] { mark(conn::cur.server, events); }
+    if tag == conn::cur.tags[conn::CLIENT] { net::mark(conn::cur.client, events); }
+    else if tag == conn::cur.tags[conn::SERVER] { net::mark(conn::cur.server, events); }
     else {
         let t = find_index(conn::cur.tries) { it.tag == tag && it.fd >= 0 };
         if t < 0 { return; }
-        conn::cur.tries[t].ready = true;
+        conn::cur.tries[t].events = events;
     }
     step(k);
 }
@@ -255,7 +246,6 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     live += 1;
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
     run_marker(k);
-    net::tune(fd);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, fd, sys::EPOLL_CTL_ADD);
     let start = serve::session {};
     put_frame(conn::frame_at(k), start, frame_size as u64);

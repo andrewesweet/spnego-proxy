@@ -111,7 +111,7 @@ bare-end      live last-word no close_notify
 early-end     live half-close assert facts["1.3"] == facts["1.2"]
 no-write-clock live idle p.said("tunnel closed", reason="write_timeout")
 no-idle-clock live idle a silent tunnel lives on
-small-pieces  live calls too many calls: [512, 512], 0
+small-pieces  live calls too many calls: [505, 505], 0
 busy-clock    live calls AssertionError: the clock was set
 late-look     live discovery assert p.get(c=c)[0] == 503
 any-interim   live hints the connection stays open after a final answer

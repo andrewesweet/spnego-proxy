@@ -38,6 +38,16 @@ struct Sock {
 fn none() -> Sock { Sock { fd: -1, .. } }
 fn over(fd: i32) -> Sock { Sock { fd: fd, readable: true, writable: true, .. } }
 
+// Notes what epoll has told.
+fn mark(s: net::Sock&, events: u32) {
+    let bad = (events & sys::EPOLLERR) != 0 || ((events & sys::EPOLLHUP) != 0 && !s.shut);
+    if bad { s.aborted = true; }
+    if bad || (events & (sys::EPOLLIN | sys::EPOLLRDHUP | sys::EPOLLPRI | sys::EPOLLHUP)) != 0 { s.readable = true; }
+    if bad || (events & sys::EPOLLOUT) != 0 { s.writable = true; }
+    if (events & sys::EPOLLPRI) != 0 { s.urgent = true; }
+    if bad || (events & (sys::EPOLLRDHUP | sys::EPOLLHUP)) != 0 { s.leaving = true; }
+}
+
 fn held(s: const Sock&) -> i64 { blob::len(s.out) }
 
 fn fail(s: Sock&, fault: tls::Fault) {

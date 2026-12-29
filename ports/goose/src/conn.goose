@@ -30,10 +30,11 @@ enum Stage { Head, Body, Done }
 
 enum Mode { Plain, Refusal, Tunnel, Cut, Ended }
 
-struct Try { fd: i32, tag: u64, ready: bool }
+struct Try { fd: i32, tag: u64, events: u32 }
 
-// One direction of a tunnel. pipe is an index, -1 while no byte waits in one.
-struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool }
+// One direction of a tunnel. pipe is an index, -1 while no byte waits in one. bulk is
+// true while so much comes that a splice costs less than a copy.
+struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool, bulk: bool }
 
 struct Conn {
     client: net::Sock,

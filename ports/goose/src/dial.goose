@@ -133,14 +133,15 @@ fn start() -> answer::Cause {
         sys::close(fd);
         return cause;
     }
-    conn::cur.tries[k] = conn::Try { fd: fd, tag: conn::watch(conn::FIRST_TRY + k, fd, sys::EPOLL_CTL_ADD), ready: false };
+    conn::cur.tries[k] = conn::Try { fd: fd, tag: conn::watch(conn::FIRST_TRY + k, fd, sys::EPOLL_CTL_ADD), events: 0 };
     return answer::Cause.None;
 }
 
 // Looks at the attempts that epoll has told of. Gives the one that is connected, or -1.
 fn finished(cause: answer::Cause&) -> i64 {
     for k in conn::TRIES {
-        if conn::cur.tries[k].fd < 0 || !conn::cur.tries[k].ready { continue; }
+        if conn::cur.tries[k].fd < 0 || conn::cur.tries[k].events == 0 { continue; }
+        if (conn::cur.tries[k].events & (sys::EPOLLERR | sys::EPOLLHUP)) == 0 { return k; }
         var failed: i32 = 0;
         var n:      u32 = 4;
         sys::getsockopt(conn::cur.tries[k].fd, sys::SOL_SOCKET, sys::SO_ERROR, failed, n);
@@ -159,7 +160,9 @@ fn keep(k: i64) {
     conn::note(conn::SERVER, fd);
     conn::note(conn::FIRST_TRY + k, -1);
     conn::cur.server = net::over(fd);
-    conn::cur.tags[conn::SERVER] = conn::watch(conn::SERVER, fd, sys::EPOLL_CTL_MOD);
+    conn::cur.server.readable = secured();
+    net::mark(conn::cur.server, conn::cur.tries[k].events);
+    conn::cur.tags[conn::SERVER] = conn::cur.tries[k].tag;
     conn::drop_tries();
     blob::drop(conn::cur.route);
 }
@@ -187,6 +190,8 @@ coro fn connect() -> answer::Cause {
 }
 
 // ---- TLS
+
+fn secured() -> bool { config::v.tls && !conn::cur.direct }
 
 fn shake() -> tls::Went, answer::Cause {
     if conn::cur.server.ssl == 0 {
@@ -228,7 +233,7 @@ coro fn dial() -> answer::Cause {
     if named != answer::Cause.None { return named; }
     let connected = connect();
     if connected != answer::Cause.None { return connected; }
-    if conn::cur.direct || !config::v.tls { return answer::Cause.None; }
-    let secured = secure();
-    return secured;
+    if !secured() { return answer::Cause.None; }
+    let safe = secure();
+    return safe;
 }

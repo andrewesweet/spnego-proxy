@@ -18,6 +18,8 @@ import log;
 namespace tunnel;
 
 const ROUNDS = 16;
+// So many bytes at once make a direction bulky.
+const GLANCE = 16384;
 const SPLICE = 3;       // SPLICE_F_MOVE | SPLICE_F_NONBLOCK
 const FIRST_POLL = 1000000;
 const LAST_POLL = 50 * 1000000;
@@ -85,15 +87,18 @@ fn fill(f: conn::Flow&, from: net::Sock&) -> bool {
 }
 
 fn pump(f: conn::Flow&, from: net::Sock&, to: net::Sock&) {
+    let plain = from.ssl == 0 && to.ssl == 0;
+    let before = from.got;
     for round in ROUNDS {
         if !drain(f, to) || to.gone || f.ended { return; }
         if from.ended { f.ended = true; return; }
         if from.gone || !from.readable { return; }
-        if from.ssl == 0 && to.ssl == 0 && !from.urgent && take_pipe(f) {
+        if plain && f.bulk && !from.urgent && take_pipe(f) {
             if fill(f, from) { continue; }
-            if !from.readable { return; }
+            if !from.readable { f.bulk = from.got - before >= GLANCE; return; }
         }
-        let n = net::receive(from, net::WIRE);
+        let n = net::receive(from, if plain && !f.bulk { GLANCE } else { net::WIRE });
+        if n == GLANCE { f.bulk = true; }
         if n > 0 { net::give(to, net::wire[..n]); }
         else if !from.ended { return; }
     }
@@ -183,14 +188,19 @@ fn step() -> bool {
     if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
     if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
     if conn::cur.server.old_tls && conn::cur.server.ended { answer_old_end(); }
-    if conn::cur.flows[1].ended && !holds(conn::cur.flows[1], conn::cur.client) { net::end(conn::cur.client); }
+    if conn::cur.flows[1].ended && !holds(conn::cur.flows[1], conn::cur.client) { end_side(conn::cur.client, conn::cur.server); }
     if conn::cur.flows[0].ended && !holds(conn::cur.flows[0], conn::cur.server) && !conn::cur.server.old_tls {
-        net::end(conn::cur.server);
+        end_side(conn::cur.server, conn::cur.client);
     }
     if conn::cur.client.shut && net::said_end(conn::cur.server) { finish("completed"); return true; }
     if late(moved) { return true; }
     if moved && (conn::cur.client.aborted || conn::cur.server.aborted) { conn::cur.again = true; }
     return false;
+}
+
+// The last of the four ends needs no call: the close that follows sends it.
+fn end_side(s: net::Sock&, other: const net::Sock&) {
+    if s.ssl == 0 && s.ended && other.shut && net::said_end(other) { s.shut = true; } else { net::end(s); }
 }
 
 // TLS 1.2 ends both directions at once: the proxy replies, and what waits for the

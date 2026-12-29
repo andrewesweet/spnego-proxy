@@ -64,8 +64,8 @@ fn wake_up() {
     var evs: sys::EpollEvent[8] = [sys::EpollEvent { 0, 0 }; 8];
     let n = sys::epoll_wait(conn::header.epoll, evs[0], 8, 0);
     for i in n {
-        if evs[i].data == conn::cur.tags[conn::CLIENT] { events::mark(conn::cur.client, evs[i].events); }
-        if evs[i].data == conn::cur.tags[conn::SERVER] { events::mark(conn::cur.server, evs[i].events); }
+        if evs[i].data == conn::cur.tags[conn::CLIENT] { net::mark(conn::cur.client, evs[i].events); }
+        if evs[i].data == conn::cur.tags[conn::SERVER] { net::mark(conn::cur.server, evs[i].events); }
     }
 }
 
@@ -98,6 +98,8 @@ fn start() {
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, client, sys::EPOLL_CTL_ADD);
     conn::cur.tags[conn::SERVER] = conn::watch(conn::SERVER, server, sys::EPOLL_CTL_ADD);
     conn::cur.host = "a.test";
+    // Little is copied, and only much is spliced. The rounds with pipes splice all.
+    for k in 2 { conn::cur.flows[k].bulk = pipes > 0; }
     over = false;
     reason = "";
     shift = 0;
