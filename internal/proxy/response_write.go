@@ -29,6 +29,11 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 	if armed {
 		_ = tc.SetLinger(0)
 	}
+	if resp.ContentLength < 0 || resp.ContentLength > responseBufferSize {
+		var lift func()
+		conn, lift = boundWrites(conn)
+		defer lift()
+	}
 	out := newResponseBuffer(conn)
 	server.beforeWait = out.flush
 	err := resp.Write(out)
