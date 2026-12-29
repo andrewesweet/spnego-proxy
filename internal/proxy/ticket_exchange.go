@@ -291,7 +291,6 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	if err != nil {
 		return err
 	}
-	// We replace the TGT on demand, never from a renewal timer.
 	types.UnsetFlag(&req.ReqBody.KDCOptions, flags.Renewable)
 	types.UnsetFlag(&req.ReqBody.KDCOptions, flags.RenewableOK)
 	req.ReqBody.RTime = time.Time{}
@@ -313,8 +312,6 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 		return err
 	}
 
-	// The file may have changed since admission. Only this value may be
-	// marked by the result, even if the file changes again before the reply.
 	pass, _ := p.passwordFor(ctx, a)
 	if a.missing || a.marked || a.spent || ctx.Err() != nil {
 		clear(pass)
@@ -353,7 +350,6 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	return nil
 }
 
-// addPreauth answers a KDC challenge using gokrb5's encrypted timestamp.
 func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBError) error {
 	var hints types.PADataSequence
 	if err := hints.Unmarshal(challenge.EData); err != nil {

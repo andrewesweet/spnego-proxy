@@ -5,7 +5,7 @@ import "testing"
 func TestReadRandomFillsAll(t *testing.T) {
 	var before [20]byte
 	var changed [20]bool
-	for range 20 { // a byte stays the same by chance in one of 256 calls
+	for range 20 {
 		p := before
 		if err := readRandom(p[:]); err != nil {
 			t.Fatal(err)

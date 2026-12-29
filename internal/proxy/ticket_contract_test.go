@@ -25,8 +25,6 @@ import (
 	"github.com/jcmturner/gokrb5/v8/types"
 )
 
-// platformCache stands for the credential cache of the platform. kinit can
-// replace its content at any time. An empty one gives an error.
 type platformCache struct {
 	mu      sync.Mutex
 	content string
@@ -51,8 +49,7 @@ func (c *platformCache) GetToken() (string, error) {
 
 func (c *platformCache) Close() error { return nil }
 
-// FEAT-RULE-67, BREAKER-7 and 9. Each eligible attempt reads the cache again.
-// Replacing it does not end the cooldown.
+// FEAT-RULE-67, BREAKER-7, BREAKER-9.
 func TestContractCacheReplacement(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const threshold, cooldown = 2, 30 * time.Second
@@ -86,8 +83,7 @@ func TestContractCacheReplacement(t *testing.T) {
 	})
 }
 
-// steppedClock is a system clock that a test controls. Setting step moves the
-// wall clock alone, as an administrator or NTP does.
+// steppedClock moves the wall clock alone, as an administrator or NTP does.
 type steppedClock struct {
 	base          time.Time
 	elapsed, step time.Duration
@@ -102,8 +98,7 @@ func (c *steppedClock) now() time.Time {
 	return now
 }
 
-// FEAT-RULE-68, BREAKER-9 and 11. Authenticators stay distinct and follow the
-// corrected wall clock. The cooldown follows the elapsed time.
+// FEAT-RULE-68, BREAKER-9, BREAKER-11.
 func TestContractClockSteps(t *testing.T) {
 	clock := &steppedClock{base: time.Now()}
 	clock.step = -time.Hour
@@ -120,8 +115,7 @@ func TestContractClockSteps(t *testing.T) {
 			microsecond int
 		}
 		seen := map[pair]bool{}
-		// Replacing the ticket must not start the sequence again. The last
-		// type is one that gokrb5 encrypts.
+		// The last type is one that gokrb5 encrypts.
 		for _, etype := range []int32{etypeID.AES256_CTS_HMAC_SHA1_96, etypeID.AES128_CTS_HMAC_SHA1_96, etypeID.RC4_HMAC} {
 			cl, ticket, key, _ := newTestTicket(t, etype)
 			mint, err := newTokenMint(cl, ticket, key)
@@ -160,8 +154,6 @@ func TestContractClockSteps(t *testing.T) {
 		}
 	})
 
-	// A long time with a wrong clock uses many numbers. None may return with
-	// a second that was used before, in any order of steps.
 	t.Run("sequence", func(t *testing.T) {
 		type pair struct {
 			second int64
@@ -227,8 +219,6 @@ func TestContractClockSteps(t *testing.T) {
 	})
 }
 
-// startRewritingKDC relays each exchange with the KDC at upstream and lets
-// rewrite change the reply.
 func startRewritingKDC(t *testing.T, upstream string, rewrite func(request, reply []byte) ([]byte, error)) string {
 	t.Helper()
 	read := func(r io.Reader) ([]byte, error) {
@@ -272,8 +262,7 @@ func startRewritingKDC(t *testing.T, upstream string, rewrite func(request, repl
 	}).Addr()
 }
 
-// FEAT-RULE-69, BREAKER-8 and 10. A service grant whose key makes no token is
-// a counted failure. It never takes the place of a ticket.
+// FEAT-RULE-69, BREAKER-8, BREAKER-10.
 func TestContractUnusableServiceKey(t *testing.T) {
 	for name, bad := range map[string]types.EncryptionKey{
 		"short AES key":   {KeyType: etypeID.AES256_CTS_HMAC_SHA1_96, KeyValue: make([]byte, 31)},
@@ -331,14 +320,12 @@ func TestContractUnusableServiceKey(t *testing.T) {
 						p.service == service, p.guard.failures, failures, grants.Load(), requests)
 				}
 			}
-			// A refresh after a 407 must leave the usable ticket in place.
 			spoil.Store(true)
 			first.waited = false
 			if g, err := cb.grant(t.Context(), &first); err != nil || g.generation != first.generation {
 				t.Fatalf("refresh with an unusable key: generation %d, want %d, %v", g.generation, first.generation, err)
 			}
 			state(held, 1, 2)
-			// Without one the request is refused, and may be tried again.
 			p.mu.Lock()
 			p.service = nil
 			p.mu.Unlock()

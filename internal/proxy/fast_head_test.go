@@ -15,8 +15,6 @@ import (
 	"time"
 )
 
-// generalRequest returns what the general path forwards for the request at the
-// start of message, or nil if it does not forward it.
 func generalRequest(message string) (sent *http.Request, raw []byte) {
 	req, err := newHeadReader(strings.NewReader(message)).readRequest()
 	if err != nil {
@@ -48,8 +46,7 @@ func generalRequest(message string) (sent *http.Request, raw []byte) {
 	return sent, out.Bytes()
 }
 
-// joined returns header with the lines of each field joined, which means the
-// same (RFC 9110 §5.3).
+// RFC 9110 §5.3.
 func joined(header http.Header) map[string]string {
 	out := map[string]string{}
 	for name, values := range header {
@@ -58,8 +55,7 @@ func joined(header http.Header) map[string]string {
 	return out
 }
 
-// rawFields returns the fields of a message head as they are sent. net/http adds
-// and removes some when it reads a head, and would hide a difference.
+// rawFields reads fields as sent; net/http adds and removes some when parsing.
 func rawFields(t *testing.T, head []byte) map[string]string {
 	t.Helper()
 	r := textproto.NewReader(bufio.NewReader(bytes.NewReader(head)))
@@ -75,8 +71,6 @@ func rawFields(t *testing.T, head []byte) map[string]string {
 	return joined(http.Header(fields))
 }
 
-// checkFastRequest fails if appendFastRequest accepts a request that the
-// general path refuses or forwards with another meaning.
 func checkFastRequest(t *testing.T, message string) (accepted bool) {
 	t.Helper()
 	head := message[:headEnd([]byte(message))]
@@ -104,8 +98,6 @@ func checkFastRequest(t *testing.T, message string) (accepted bool) {
 	return true
 }
 
-// checkFastResponse fails if appendFastResponse accepts a response that the
-// general path refuses or relays with another meaning.
 func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	t.Helper()
 	head := message[:headEnd([]byte(message))]
@@ -133,7 +125,6 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	if err != nil {
 		t.Fatalf("%q was relayed as %q: %v", message, out, err)
 	}
-	// The two paths may add the date in different seconds.
 	dates := got.Header[headerDate]
 	if len(dates) == 0 || strings.Contains(strings.ToLower(message), "\ndate:") && !slices.Equal(dates, want.Header[headerDate]) {
 		t.Errorf("%q was relayed with Date %q", message, dates)
@@ -145,8 +136,6 @@ func checkFastResponse(t *testing.T, message string) (accepted bool) {
 	return true
 }
 
-// checkFastConnectReply fails if appendFastConnectReply accepts an answer that
-// the general path refuses or relays differently.
 func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
 	t.Helper()
 	head := message[:headEnd([]byte(message))]
@@ -159,8 +148,6 @@ func checkFastConnectReply(t *testing.T, message string) (accepted bool) {
 	if err != nil {
 		t.Fatalf("the general path refuses %q: %v", message, err)
 	}
-	// The two readers can see different seconds. Check the generated date
-	// before using it for the byte comparison below.
 	r := textproto.NewReader(bufio.NewReader(bytes.NewReader(got)))
 	if _, err := r.ReadLine(); err != nil {
 		t.Fatal(err)
@@ -290,8 +277,6 @@ var otherResponses = []string{
 	"HTTP/1.1 200 OK\nContent-Length: 0\n\n",
 }
 
-// TestFastHeadsMatchGeneralPath checks that the short way takes plain messages,
-// leaves the others alone, and forwards what the general path would.
 func TestFastHeadsMatchGeneralPath(t *testing.T) {
 	for _, tc := range []struct {
 		messages []string
@@ -331,8 +316,6 @@ func TestFastRequestHeadBoundFallback(t *testing.T) {
 	}
 }
 
-// TestAllValueBytesAgreesWithTable checks each byte at each place of the eight
-// that are looked at together, and in the rest.
 func TestAllValueBytesAgreesWithTable(t *testing.T) {
 	for size := 1; size <= 17; size++ {
 		for at := range size {

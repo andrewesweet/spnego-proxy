@@ -17,8 +17,6 @@ import (
 	"github.com/jcmturner/gokrb5/v8/types"
 )
 
-// newTestTicket returns a client, a service ticket for it, the session key and
-// the service's keytab.
 func newTestTicket(t testing.TB, etype int32) (*client.Client, messages.Ticket, types.EncryptionKey, *keytab.Keytab) {
 	t.Helper()
 	const realm, spn = "TEST.REALM", "HTTP/proxy.test"
@@ -36,8 +34,6 @@ func newTestTicket(t testing.TB, etype int32) (*client.Client, messages.Ticket, 
 	return cl, ticket, key, service
 }
 
-// TestTokenMintMatchesLibrary checks that a service accepts the tokens and that
-// they hold what a token from gokrb5 holds.
 func TestTokenMintMatchesLibrary(t *testing.T) {
 	second := time.Now().Truncate(time.Second).Add(-time.Minute)
 	for name, etype := range map[string]int32{"aes128": etypeID.AES128_CTS_HMAC_SHA1_96, "aes256": etypeID.AES256_CTS_HMAC_SHA1_96} {
@@ -54,8 +50,7 @@ func TestTokenMintMatchesLibrary(t *testing.T) {
 			want := decodeToken(t, &spnego.SPNEGOToken{Init: true, NegTokenInit: init}, key)
 
 			seen := map[string]bool{}
-			// The microseconds and the random sequence number change the
-			// length of the encoded token.
+			// The microseconds and the sequence number change the encoded token's length.
 			for _, micros := range []int{0, 100, 32750, 400000, 999980} {
 				second = second.Add(2 * time.Second) // the replay cache is shared
 				now := second.Add(time.Duration(micros) * time.Microsecond)
@@ -100,7 +95,6 @@ func TestTokenMintMatchesLibrary(t *testing.T) {
 	}
 }
 
-// decodeToken returns the AP-REQ of a token with its authenticator decrypted.
 func decodeToken(t *testing.T, token *spnego.SPNEGOToken, key types.EncryptionKey) messages.APReq {
 	t.Helper()
 	var krb5 spnego.KRB5Token
@@ -113,7 +107,6 @@ func decodeToken(t *testing.T, token *spnego.SPNEGOToken, key types.EncryptionKe
 	return krb5.APReq
 }
 
-// Tokens for the other encryption types must be as good as those of gokrb5.
 func TestTokenMintLeavesOtherEncryptionToLibrary(t *testing.T) {
 	now := time.Now()
 	for _, etype := range []int32{etypeID.RC4_HMAC, etypeID.AES128_CTS_HMAC_SHA256_128} {

@@ -13,7 +13,6 @@ import (
 	"time"
 )
 
-// heldConn collects writes while hold is set and sends them with the next one.
 type heldConn struct {
 	net.Conn
 	hold bool
@@ -30,10 +29,7 @@ func (c *heldConn) Write(p []byte) (int, error) {
 	return len(p), err
 }
 
-// TestUnsolicitedBytesDoNotAnswerNextRequest checks that bytes sent after a
-// complete response are never the answer to the next request (RFC 9112 §9.2),
-// and that the next request gets its own answer on a new connection. It also
-// covers a server that closes the connection between two requests.
+// RFC 9112 §9.2.
 func TestUnsolicitedBytesDoNotAnswerNextRequest(t *testing.T) {
 	const (
 		first = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"
@@ -131,8 +127,6 @@ func TestUnsolicitedBytesDoNotAnswerNextRequest(t *testing.T) {
 						t.Errorf("answer to %s = %q, want %q", path, body, want)
 					}
 					if path == "/one" {
-						// The write has returned; on a busy host the kernel may
-						// deliver it a little later.
 						<-sent
 						time.Sleep(100 * time.Millisecond)
 					}

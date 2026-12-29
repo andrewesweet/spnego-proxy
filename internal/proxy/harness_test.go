@@ -12,28 +12,11 @@ import (
 	"time"
 )
 
-// ---------------------------------------------------------------------------
-// RecordedRequest
-// ---------------------------------------------------------------------------
-
-// RecordedRequest stores an HTTP request received by MockUpstreamProxy along
-// with its body bytes.  The original body is drained during processing so that
-// the connection is not blocked; the captured bytes are available via BodyBytes.
 type RecordedRequest struct {
 	*http.Request
 	BodyBytes []byte
 }
 
-// ---------------------------------------------------------------------------
-// MockUpstreamProxy
-// ---------------------------------------------------------------------------
-
-// MockUpstreamProxy is a programmable mock upstream proxy for white-box
-// integration testing.  It listens on a dynamic TCP port, records every
-// incoming HTTP request, and responds according to a configurable
-// ResponseFunc.
-//
-// A nil ResponseFunc return simulates a premature connection closure.
 type MockUpstreamProxy struct {
 	listener     net.Listener
 	responseFunc func(*http.Request) *http.Response
@@ -45,8 +28,6 @@ type MockUpstreamProxy struct {
 	closed chan struct{}
 }
 
-// NewMockUpstreamProxy creates and starts a mock upstream on a dynamic port.
-// If responseFunc is nil a default 200 OK with an empty body is used.
 func NewMockUpstreamProxy(t *testing.T, responseFunc func(*http.Request) *http.Response) *MockUpstreamProxy {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -100,8 +81,6 @@ func (m *MockUpstreamProxy) handleConn(conn net.Conn) {
 		return
 	}
 
-	// Drain and capture the request body so the sender is unblocked and
-	// the bytes are available for later assertions.
 	var bodyBytes []byte
 	if req.Body != nil {
 		bodyBytes, _ = io.ReadAll(req.Body)
@@ -117,8 +96,6 @@ func (m *MockUpstreamProxy) handleConn(conn net.Conn) {
 
 	resp := m.responseFunc(req)
 	if resp == nil {
-		// nil signals the test wants the connection closed without a
-		// response, simulating a premature upstream closure.
 		return
 	}
 	if resp.Body != nil {
@@ -127,12 +104,10 @@ func (m *MockUpstreamProxy) handleConn(conn net.Conn) {
 	_ = resp.Write(conn)
 }
 
-// Addr returns the listener address (host:port).
 func (m *MockUpstreamProxy) Addr() string {
 	return m.listener.Addr().String()
 }
 
-// Requests returns a snapshot of all recorded requests.
 func (m *MockUpstreamProxy) Requests() []*RecordedRequest {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -141,35 +116,17 @@ func (m *MockUpstreamProxy) Requests() []*RecordedRequest {
 	return out
 }
 
-// Close shuts down the listener and waits for in-flight connections to drain.
 func (m *MockUpstreamProxy) Close() {
 	close(m.closed)
 	_ = m.listener.Close()
 	m.wg.Wait()
 }
 
-// ---------------------------------------------------------------------------
-// ProxyUnderTest
-// ---------------------------------------------------------------------------
-
-// ProxyUnderTest starts handleClient goroutines on a dynamic-port listener
-// backed by a stubTokenProvider.  It removes the per-test boilerplate of
-// creating listeners, token providers, and pseudonyms.
-//
-// The Provider field may be customised after construction but before the
-// first client connects. ConnectPorts and Forwarding must be set via
-// SetConnectPorts and SetForwardingConfig to avoid data races with the
-// accept loop goroutine.
 type ProxyUnderTest struct {
 	listener net.Listener
 
-	// Provider is the stub token provider shared with cfg.Provider.
-	// Tests may mutate its fields (e.g., Provider.err) but must NOT replace
-	// the pointer — cfg.Provider would still reference the old value.
 	Provider *stubTokenProvider
 
-	// mu protects cfg so mutable fields (ConnectPorts, Forwarding) can
-	// be set after construction without a data race with acceptLoop.
 	mu  sync.RWMutex
 	cfg Config
 
@@ -177,58 +134,42 @@ type ProxyUnderTest struct {
 	closed chan struct{}
 }
 
-// getConfig returns a snapshot of the current ProxyConfig (thread-safe).
 func (p *ProxyUnderTest) getConfig() Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.cfg
 }
 
-// SetConnectPorts sets the allowed CONNECT port list.
-// Thread-safe; may be called at any time after construction.
 func (p *ProxyUnderTest) SetConnectPorts(ports []string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cfg.ConnectPorts = ports
 }
 
-// SetForwardingConfig sets the ForwardingConfig.
-// Thread-safe; may be called at any time after construction.
 func (p *ProxyUnderTest) SetForwardingConfig(fwd ForwardingConfig) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cfg.Forwarding = fwd
 }
 
-// SetIdleTimeout sets the idle timeout for CONNECT tunnels.
-// Thread-safe; may be called at any time after construction.
 func (p *ProxyUnderTest) SetIdleTimeout(d time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cfg.IdleTimeout = d
 }
 
-// SetAllowedIPs sets the IP allowlist for client access control.
-// Thread-safe; may be called at any time after construction.
 func (p *ProxyUnderTest) SetAllowedIPs(ips []*net.IPNet) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cfg.AllowedIPs = ips
 }
 
-// SetNoProxy sets the noproxy matcher.
-// Thread-safe; may be called at any time after construction.
 func (p *ProxyUnderTest) SetNoProxy(m *NoProxyMatcher) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.cfg.NoProxy = m
 }
 
-// SetUpstreamTLS sets the upstream TLS configuration.
-// Thread-safe; may be called at any time after construction.
-// The existing pre-allocated Dialer is preserved unless the caller
-// provides one explicitly. buildTLSConfig is called to populate
-// the cached *tls.Config from CAFile and InsecureSkipVerify.
 func (p *ProxyUnderTest) SetUpstreamTLS(cfg UpstreamTLSConfig) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -241,8 +182,6 @@ func (p *ProxyUnderTest) SetUpstreamTLS(cfg UpstreamTLSConfig) {
 	p.cfg.UpstreamTLS = cfg
 }
 
-// NewProxyUnderTest creates and starts a proxy listening on a dynamic port.
-// upstream is the address of the mock upstream to forward to.
 func NewProxyUnderTest(t *testing.T, upstream string) *ProxyUnderTest {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -288,24 +227,16 @@ func (p *ProxyUnderTest) acceptLoop() {
 	}
 }
 
-// Addr returns the proxy's listener address (host:port).
 func (p *ProxyUnderTest) Addr() string {
 	return p.listener.Addr().String()
 }
 
-// Close stops accepting new connections and waits for in-flight connections
-// to drain.
 func (p *ProxyUnderTest) Close() {
 	close(p.closed)
 	_ = p.listener.Close()
 	p.wg.Wait()
 }
 
-// ---------------------------------------------------------------------------
-// Assertion helpers
-// ---------------------------------------------------------------------------
-
-// assertHeaderPresent fails the test if header[key] != expectedValue.
 func assertHeaderPresent(t *testing.T, header http.Header, key, expectedValue string) {
 	t.Helper()
 	if got := header.Get(key); got != expectedValue {
@@ -313,9 +244,6 @@ func assertHeaderPresent(t *testing.T, header http.Header, key, expectedValue st
 	}
 }
 
-// assertHeaderAbsent fails the test if header[key] is present.  It uses a
-// direct map lookup so that present-but-empty headers are detected correctly
-// (header.Get returns "" for both absent and empty).
 func assertHeaderAbsent(t *testing.T, header http.Header, key string) {
 	t.Helper()
 	if vals, ok := header[http.CanonicalHeaderKey(key)]; ok {
@@ -323,7 +251,6 @@ func assertHeaderAbsent(t *testing.T, header http.Header, key string) {
 	}
 }
 
-// assertStatusCode fails the test if resp.StatusCode != expected.
 func assertStatusCode(t *testing.T, resp *http.Response, expected int) {
 	t.Helper()
 	if resp.StatusCode != expected {
@@ -331,10 +258,6 @@ func assertStatusCode(t *testing.T, resp *http.Response, expected int) {
 	}
 }
 
-// proxyRoundTrip sends a GET request with the given headers through a fresh
-// proxy→upstream chain and returns the upstream's recorded request.  It
-// assumes the default 200 OK mock response. Optional setup funcs can
-// configure the ProxyUnderTest before the first request (e.g., SetForwardingConfig).
 func proxyRoundTrip(t *testing.T, headers http.Header, setup ...func(*ProxyUnderTest)) *RecordedRequest {
 	t.Helper()
 	upstream := NewMockUpstreamProxy(t, nil)
@@ -376,18 +299,11 @@ func proxyRoundTrip(t *testing.T, headers http.Header, setup ...func(*ProxyUnder
 	return reqs[0]
 }
 
-// proxyRawRoundTrip creates a fresh upstream+proxy pair, sends the given raw
-// HTTP request bytes through the proxy, and returns the response and recorded
-// upstream requests. Optional setup funcs can configure the ProxyUnderTest
-// before the first request (e.g., SetConnectPorts).
 func proxyRawRoundTrip(t *testing.T, rawReq string, setup ...func(*ProxyUnderTest)) (*http.Response, []*RecordedRequest) {
 	t.Helper()
 	return proxyRawRoundTripWithUpstream(t, rawReq, nil, setup...)
 }
 
-// proxyRawRoundTripWithUpstream is like proxyRawRoundTrip but accepts a custom
-// upstream response function. If respFunc is nil, the default 200 OK mock is
-// used.
 func proxyRawRoundTripWithUpstream(t *testing.T, rawReq string, respFunc func(*http.Request) *http.Response, setup ...func(*ProxyUnderTest)) (*http.Response, []*RecordedRequest) {
 	t.Helper()
 	upstream := NewMockUpstreamProxy(t, respFunc)
@@ -413,15 +329,7 @@ func proxyRawRoundTripWithUpstream(t *testing.T, rawReq string, respFunc func(*h
 	return resp, upstream.Requests()
 }
 
-// rawCannedUpstreamRoundTrip stands up a raw TCP "upstream" that reads one
-// request and writes cannedResp verbatim (bypassing http.Response.Write so
-// malformed/adversarial bytes survive on the wire), fronts it with a
-// ProxyUnderTest, sends a single absolute-form GET through the proxy, and
-// returns the parsed client response. The caller owns resp.Body.
-//
-// It exists because NewMockUpstreamProxy serialises responses via
-// resp.Write, which sanitises headers and therefore cannot emit the
-// malformed framing these RFC 9112 §6.1/§11.1 conformance tests require.
+// MockUpstreamProxy writes through http.Response.Write, which sanitises the malformed framing.
 func rawCannedUpstreamRoundTrip(t *testing.T, urlPath, cannedResp string) *http.Response {
 	t.Helper()
 
@@ -465,10 +373,6 @@ func rawCannedUpstreamRoundTrip(t *testing.T, urlPath, cannedResp string) *http.
 	return resp
 }
 
-// waitForDone waits for a done channel to be closed, failing the test if it
-// does not close within 5 seconds. This replaces the repeated
-// select { case <-done: case <-time.After(5*time.Second): t.Fatal(...) }
-// pattern used in tests that launch handleClient in a goroutine.
 func waitForDone(t *testing.T, done <-chan struct{}) {
 	t.Helper()
 	select {
@@ -478,9 +382,6 @@ func waitForDone(t *testing.T, done <-chan struct{}) {
 	}
 }
 
-// defaultTestConfig returns a ProxyConfig suitable for most tests. The
-// upstream address and provider are required; all other fields use sensible
-// defaults (testPseudonym, 5 s timeouts, no keep-alive).
 func defaultTestConfig(upstream string, provider TokenProvider) Config {
 	const dialTimeout = 5 * time.Second
 	return Config{
@@ -495,14 +396,6 @@ func defaultTestConfig(upstream string, provider TokenProvider) Config {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Smoke test
-// ---------------------------------------------------------------------------
-
-// TestComplianceHarnessSmokeTest verifies the test harness end-to-end: a GET
-// request flows through ProxyUnderTest to MockUpstreamProxy, the proxy
-// injects Proxy-Authorization and Via headers, and the client receives the
-// mock response with a Via header.
 func TestComplianceHarnessSmokeTest(t *testing.T) {
 	const upstreamBody = "hello from upstream"
 
@@ -522,7 +415,6 @@ func TestComplianceHarnessSmokeTest(t *testing.T) {
 	proxy := NewProxyUnderTest(t, upstream.Addr())
 	defer proxy.Close()
 
-	// Connect to the proxy and send a GET request in absolute-form.
 	conn, err := net.DialTimeout("tcp", proxy.Addr(), 5*time.Second)
 	if err != nil {
 		t.Fatalf("dial proxy: %v", err)
@@ -541,11 +433,9 @@ func TestComplianceHarnessSmokeTest(t *testing.T) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	// -- Assert the client received the expected response --
 	assertStatusCode(t, resp, http.StatusOK)
 	assertHeaderPresent(t, resp.Header, "X-Upstream", "true")
 
-	// Via header must be present on the response per RFC 9110 §7.6.3.
 	if via := resp.Header.Get(headerVia); via == "" {
 		t.Error("expected Via header in response, got empty")
 	} else if !strings.Contains(via, testPseudonym) {
@@ -560,46 +450,32 @@ func TestComplianceHarnessSmokeTest(t *testing.T) {
 		t.Errorf("body: want %q, got %q", upstreamBody, string(body))
 	}
 
-	// -- Assert the upstream received the correctly-modified request --
 	reqs := upstream.Requests()
 	if len(reqs) != 1 {
 		t.Fatalf("upstream received %d requests, want 1", len(reqs))
 	}
 	upstreamReq := reqs[0]
 
-	// Proxy-Authorization must be injected by the proxy.
 	assertHeaderPresent(t, upstreamReq.Header, headerProxyAuthorization, "Negotiate test-token")
 
-	// Custom header must be forwarded transparently.
 	assertHeaderPresent(t, upstreamReq.Header, "X-Custom", "value")
 
-	// Via must be present on the forwarded request.
 	if via := upstreamReq.Header.Get(headerVia); via == "" {
 		t.Error("expected Via header in upstream request, got empty")
 	}
 
-	// Headers that should NOT appear on the forwarded request.
 	assertHeaderAbsent(t, upstreamReq.Header, "X-Nonexistent")
 }
 
-// ---------------------------------------------------------------------------
-// Shared test utilities
-// ---------------------------------------------------------------------------
-
-// testPseudonym is a fixed Via pseudonym used across tests for deterministic
-// assertions on the Via header value.
 const testPseudonym = "spnego-proxy-test"
 
-// stubTokenProvider is a controllable TokenProvider for testing.
 type stubTokenProvider struct {
 	calls  atomic.Int64
-	err    error         // when non-nil, GetToken returns this error
-	token  string        // returned on success
-	delay  time.Duration // artificial latency before returning
+	err    error
+	token  string
+	delay  time.Duration
 	closed atomic.Bool
 
-	// inFlight and maxInFlight record how many GetToken calls the stub ran at
-	// once, so tests can assert that a caller never overlaps another.
 	inFlight    atomic.Int64
 	maxInFlight atomic.Int64
 }
@@ -623,7 +499,6 @@ func (s *stubTokenProvider) GetToken() (string, error) {
 	return s.token, nil
 }
 
-// readyGrant lets an event loop set up the tunnels of most tests.
 func (s *stubTokenProvider) readyGrant() (tokenGrant, bool) {
 	if s.err != nil || s.delay > 0 {
 		return tokenGrant{}, false

@@ -20,9 +20,7 @@ type testSRV struct {
 	target                 string
 }
 
-// The resolver treats net.Pipe as a stream, so the DNS message has a
-// two-byte length prefix. All query decoding and reply encoding belongs
-// to dnsmessage. No packet goes to the machine's configured resolver.
+// net.Pipe is a stream, so DNS messages use two-byte length framing.
 type scriptedDNS struct {
 	t         *testing.T
 	answers   func(dnsmessage.Question) ([]testSRV, bool)
@@ -180,7 +178,6 @@ func TestKDCDiscoveryWithScriptedResolver(t *testing.T) {
 			3: "zero.example.:3910",
 			4: "later.example.:3920",
 		}
-		// The relative order of two records with the same priority is free.
 		if addrs[2] == want[3] {
 			want[2], want[3] = want[3], want[2]
 		}
@@ -243,7 +240,6 @@ func TestKDCDiscoveryWithScriptedResolver(t *testing.T) {
 		if err == nil || n != 0 || len(addrs) != 0 {
 			t.Fatalf("kdcs() = %d, %v, %v; want timeout error", n, addrs, err)
 		}
-		// The pipe's deadline can fire just before the context timer.
 		if deadline, _ := ctx.Deadline(); time.Now().Before(deadline) || !isTimeoutError(err) && !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DNS deadline, got %v after %v", err, elapsed)
 		}

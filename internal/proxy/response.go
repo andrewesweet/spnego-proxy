@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// logTECLConflict logs the Transfer-Encoding / Content-Length conflict
-// resolution warning per RFC 9110 §6.2. direction is "request" or "response".
 func logTECLConflict(direction string, te []string, cl string) {
 	slog.Warn("TE/CL conflict resolved",
 		"direction", direction,
@@ -21,27 +19,9 @@ func logTECLConflict(direction string, te []string, cl string) {
 		"content_length", cl)
 }
 
-// validateResponseHeaderBytes scans every upstream-emitted header field name
-// and value for octets that RFC 9110 §5.5 / RFC 9112 §11.1 forbid: bare CR,
-// bare LF, NUL, and other ASCII control characters (octets 0x00-0x08,
-// 0x0A-0x1F, excluding HTAB 0x09). The presence of any such octet inside a
-// post-parse value indicates either a malformed upstream emitter or a
-// response-splitting attempt; either way the proxy MUST NOT relay it.
-// Returns a non-nil *proxyError to reject the response with 502.
-//
-// Field names are validated against the RFC 9110 §5.1 tchar production so
-// that header lines with control characters in the name are also rejected.
-//
-// These checks duplicate golang.org/x/net/http/httpguts.ValidHeaderField*,
-// but that package transitively imports golang.org/x/net/idna →
-// golang.org/x/text, which is otherwise not a dependency. The ASCII byte
-// scans below are trivial, allocation-free, and keep the dependency
-// surface of this security-sensitive proxy minimal.
-//
-// Note: when an upstream emits a value containing a clean "\r\n" sequence
-// followed by another well-formed "Name: value" pair, Go's textproto parser
-// splits them into two distinct headers — this is indistinguishable from
-// an intentional dual-header response and cannot be detected here.
+// validateResponseHeaderBytes rejects response header names and values with
+// octets forbidden by RFC 9110 §5.5 / RFC 9112 §11.1. The checks duplicate
+// httpguts.ValidHeaderField* to avoid its idna/text dependency.
 func validateResponseHeaderBytes(resp *http.Response) *proxyError {
 	for name, values := range resp.Header {
 		if !isValidFieldName(name) {
@@ -54,9 +34,6 @@ func validateResponseHeaderBytes(resp *http.Response) *proxyError {
 	return nil
 }
 
-// isValidFieldName reports whether name contains only RFC 9110 §5.1 tchar
-// characters. Used to reject upstream response header names containing
-// control characters introduced via a response-splitting attempt.
 func isValidFieldName(name string) bool {
 	if name == "" {
 		return false
@@ -79,11 +56,6 @@ func isValidFieldName(name string) bool {
 	return true
 }
 
-// hasForbiddenFieldValueByte reports whether v contains any octet forbidden
-// in an HTTP field-value per RFC 9110 §5.5: NUL, CR, LF, and other ASCII
-// control characters (0x00-0x08, 0x0A-0x1F). HTAB (0x09) is permitted.
-// obs-text (0x80-0xFF) is also permitted because senders MAY emit it and
-// recipients SHOULD pass it through.
 func hasForbiddenFieldValueByte(v string) bool {
 	for i := 0; i < len(v); i++ {
 		c := v[i]
@@ -97,13 +69,8 @@ func hasForbiddenFieldValueByte(v string) bool {
 	return false
 }
 
-// validateResponseContentLength checks the upstream response for invalid
-// Content-Length values per RFC 9112 §6.1. It returns a non-nil *proxyError
-// when the response must be rejected with 502.
 func validateResponseContentLength(resp *http.Response) *proxyError {
-	// Collect all individual values; headers may be comma-separated per
-	// RFC 9110 §5.6.1. Compare numerically so that semantically equal
-	// values like "042" and "42" are not rejected.
+	// Values may be comma-separated (RFC 9110 §5.6.1) and compare numerically.
 	var first uint64
 	var seen bool
 	for _, v := range resp.Header[headerContentLength] {
@@ -127,29 +94,18 @@ func validateResponseContentLength(resp *http.Response) *proxyError {
 	return nil
 }
 
-// errContentLengthInvalid is a sentinel error returned by readForwardableResponse
-// when the response has an invalid Content-Length header, either
-// detected by Go's ReadResponse or by validateResponseContentLength.
 var errContentLengthInvalid = errors.New("invalid Content-Length in upstream response")
 
-// errMalformedResponse is a sentinel error returned by readForwardableResponse
-// when the response contains a malformed header field name or
-// forbidden control octet in a header value (RFC 9110 §5.5 / RFC 9112 §11.1).
 var errMalformedResponse = errors.New("malformed upstream response header")
 
-// errSwitchedProtocols is a sentinel error returned by readForwardableResponse
-// for a 101. The proxy forwards no Upgrade field, so no server may answer with
-// it (RFC 9110 §7.8), and its connection no longer carries HTTP.
+// errSwitchedProtocols reports a 101, which is forbidden because the proxy
+// forwards no Upgrade field and the connection no longer carries HTTP (RFC 9110 §7.8).
 var errSwitchedProtocols = errors.New("server answered 101 Switching Protocols")
 
-// errUpstreamRejectedAuth is a sentinel error returned by readUpstreamResponse
-// when the upstream proxy answers 407: it refused this proxy's credentials.
 var errUpstreamRejectedAuth = errors.New("upstream proxy answered 407 Proxy Authentication Required")
 
-// readUpstreamResponse reads one response from the upstream proxy with
-// readForwardableResponse. A 407 becomes errUpstreamRejectedAuth: it concerns
-// this proxy's own credentials (RFC 9110 §11.7.2), so the client could not act
-// on it.
+// readUpstreamResponse reads one response from the upstream proxy; a 407 becomes
+// errUpstreamRejectedAuth because it concerns this proxy's own credentials (RFC 9110 §11.7.2).
 func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := readForwardableResponse(upstreamReader, req, pseudonym)
 	if err == nil && resp.StatusCode == http.StatusProxyAuthRequired {
@@ -158,34 +114,16 @@ func readUpstreamResponse(upstreamReader *headReader, req *http.Request, pseudon
 	return resp, err
 }
 
-// readForwardableResponse reads one HTTP response, from the upstream proxy or
-// from a direct target, and makes it fit to forward: it validates the
-// Content-Length and header bytes, resolves a Transfer-Encoding /
-// Content-Length conflict, removes hop-by-hop fields and adds Via and a missing
-// Date.
-//
-// The response it returns may be a 1xx interim response: http.ReadResponse
-// does not read past one (only http.Transport does), so relay loops that must
-// reach the final response go through readThroughInterim.
-//
-// On success it returns the parsed response (caller must close Body).
-// On Content-Length errors it returns errContentLengthInvalid so the caller
-// can send a 502. Other parse failures are returned unchanged for callers to
-// pass to classifyResponseError. The body of a rejected response is not closed,
-// because Close reads it to its end; the caller closes the connection.
+// readForwardableResponse reads one response and makes it fit to forward:
+// validates Content-Length and header bytes, resolves a Transfer-Encoding /
+// Content-Length conflict, removes hop-by-hop fields and adds Via and Date.
+// It may return a 1xx interim response. The body of a rejected response is not
+// closed; the caller closes the connection.
 func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseudonym string) (*http.Response, error) {
 	resp, err := upstreamReader.readResponse(req)
 	if err != nil {
-		// E2 (RFC 9112 §6.1): Go's ReadResponse rejects responses
-		// with invalid Content-Length (e.g. non-numeric values,
-		// conflicting duplicates). Detect this so callers return 502
-		// instead of raw-relaying the malformed response.
-		//
-		// The match on the error string is deliberate: Go's
-		// net/http does not export a typed error for this case.
-		// If the wording changes in a future Go release, the
-		// error is returned unchanged and handled as a generic parse failure.
-		// The response remains rejected by handleUpstreamResponseError.
+		// E2 (RFC 9112 §6.1): Go's ReadResponse has no typed error for an invalid
+		// Content-Length, so match its error string and answer 502.
 		if strings.Contains(err.Error(), "Content-Length") {
 			return nil, errContentLengthInvalid
 		}
@@ -199,58 +137,43 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 		return nil, errSwitchedProtocols
 	}
 
-	// RFC 9112 §6.1: if both Transfer-Encoding and Content-Length
-	// are present in the response, Transfer-Encoding frames the body whatever
-	// Content-Length says, so remove Content-Length before validating it.
+	// RFC 9112 §6.1: Transfer-Encoding frames the body, so remove Content-Length
+	// before validating it.
 	if cl := resp.Header.Get(headerContentLength); len(resp.TransferEncoding) > 0 && cl != "" {
 		logTECLConflict("response", resp.TransferEncoding, cl)
 		resp.Header.Del(headerContentLength)
-		// Reset to -1 so resp.Write uses chunked framing instead
-		// of a fixed-length body derived from the removed header.
 		resp.ContentLength = -1
 	}
 
-	// E2 (RFC 9112 §6.1): reject responses with invalid Content-Length.
-	// Defense-in-depth: Go's ReadResponse currently rejects most
-	// invalid Content-Length values before this point, but our
-	// validator catches edge cases (e.g. comma-separated differing
-	// values) and guards against future Go stdlib changes.
+	// E2 (RFC 9112 §6.1): reject invalid Content-Length as defense-in-depth.
 	if pe := validateResponseContentLength(resp); pe != nil {
 		return nil, errContentLengthInvalid
 	}
 
-	// RFC 9110 §5.5 / RFC 9112 §11.1: reject responses whose header field
-	// names or values contain forbidden control octets (response-splitting
-	// defence-in-depth). Go's textproto parser already rejects most such
-	// content, but a bare CR mid-value or a NUL byte can survive parsing.
+	// Reject forbidden control octets in header names or values (RFC 9110 §5.5,
+	// RFC 9112 §11.1).
 	if pe := validateResponseHeaderBytes(resp); pe != nil {
 		return nil, errMalformedResponse
 	}
 
-	// B1 (RFC 9110 §7.6.1): ReadResponse has already turned Connection: close
-	// into resp.Close, so removing the header does not lose the signal.
+	// B1 (RFC 9110 §7.6.1): ReadResponse already turned Connection: close into resp.Close.
 	removeResponseHops(resp)
 
-	// B3 (RFC 9110 §11.7.2): Proxy-Authenticate is hop-by-hop — it applies
-	// only between the client and the next inbound proxy. Strip it before
-	// relaying the response downstream.
+	// B3 (RFC 9110 §11.7.2): Proxy-Authenticate is hop-by-hop; strip it.
 	resp.Header.Del(headerProxyAuthenticate)
 	resp.Header.Del("Proxy-Authentication-Info")
 
 	// RFC 9110 §7.6.3: a forward proxy MUST add Via to responses.
 	if opensTunnel(req, resp) {
-		// Keep each received line on a successful CONNECT, including Via.
 		resp.Header.Add(headerVia, strings.TrimPrefix(resp.Proto, "HTTP/")+" "+pseudonym)
 	} else {
 		injectVia(resp.Header, resp.Proto, pseudonym)
 	}
 
-	// RFC 9112 §2.3: a proxy sends its own version. ReadResponse has already
-	// used the received one to frame the body and to set resp.Close.
+	// RFC 9112 §2.3: a proxy sends its own version.
 	resp.Proto, resp.ProtoMajor, resp.ProtoMinor = "HTTP/1.1", 1, 1
 
-	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without
-	// Date.
+	// RFC 9110 §6.6.1: a proxy adds the time of receipt to a response without Date.
 	if _, ok := resp.Header[headerDate]; !ok {
 		resp.Header.Set(headerDate, time.Now().UTC().Format(http.TimeFormat))
 	}
@@ -258,53 +181,29 @@ func readForwardableResponse(upstreamReader *headReader, req *http.Request, pseu
 	return resp, nil
 }
 
-// opensTunnel reports whether resp starts a tunnel. Such a response has no body,
-// and its framing fields mean nothing (RFC 9110 §9.3.6).
 func opensTunnel(req *http.Request, resp *http.Response) bool {
 	return req.Method == http.MethodConnect && resp.StatusCode/100 == 2
 }
 
-// isInterimResponse reports whether resp is a 1xx interim response that the
-// proxy must relay or drop before reading the final response.
-// readForwardableResponse has already refused a 101.
 func isInterimResponse(resp *http.Response) bool {
 	return resp.StatusCode >= 100 && resp.StatusCode < 200
 }
 
-// clientCannotParseInterim reports whether the client that sent req cannot
-// parse a 1xx response. RFC 9110 §15.2 forbids sending one to an HTTP/1.0
-// client, while any HTTP/1.1-or-later client MUST be able to accept one it did
-// not ask for.
+// clientCannotParseInterim reports whether req is from an HTTP/1.0 client,
+// which RFC 9110 §15.2 forbids sending a 1xx response.
 func clientCannotParseInterim(req *http.Request) bool {
 	return !req.ProtoAtLeast(1, 1)
 }
 
-// relayInterimResponse relays one interim response to the client, or drops it
-// when the client speaks HTTP/1.0 (RFC 9110 §15.2). resp must already carry
-// the proxy's Via header, which RFC 9110 §7.6.3 requires on every forwarded
-// response. A write error means the client connection is gone.
 func relayInterimResponse(client net.Conn, req *http.Request, resp *http.Response) error {
 	defer func() { _ = resp.Body.Close() }()
 	if clientCannotParseInterim(req) {
 		return nil
 	}
-	resp.Close = false // the final response decides
+	resp.Close = false
 	return writeResponseHead(client, resp, false)
 }
 
-// readThroughInterim reads responses with readOne until the final response
-// arrives. Every 1xx is interim (RFC 9110 §15.2): it is relayed
-// to an HTTP/1.1 client and dropped for an HTTP/1.0 client, and then the read
-// continues, because the final response to the request is still outstanding.
-// Draining this way keeps the upstream reader aligned with the client's
-// request stream, so a following request on a reused connection is answered by
-// its own response.
-//
-// readOne returns one response from readForwardableResponse: its header bytes
-// must be validated, because an interim response is serialized by hand.
-// continued, if not nil, is called before a 100 (Continue) is relayed. The
-// returned clientWriteErr reports a failed write of an interim response to the
-// client; err reports any other failure. Both are nil on success.
 func readThroughInterim(client net.Conn, req *http.Request, readOne func() (*http.Response, error), continued func()) (resp *http.Response, clientWriteErr, err error) {
 	for {
 		resp, readErr := readOne()

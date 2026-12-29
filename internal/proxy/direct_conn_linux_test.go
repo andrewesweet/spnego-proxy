@@ -20,8 +20,6 @@ func newDirectTestPair(t *testing.T) (*directConn, net.Conn) {
 	return direct, peer
 }
 
-// TestDirectConnReadDeadline checks deadlines that stay with the old timer: a
-// later one, none at all, and one that another goroutine sets to stop a read.
 func TestDirectConnReadDeadline(t *testing.T) {
 	conn, peer := newDirectTestPair(t)
 	buf := make([]byte, 8)
@@ -56,7 +54,6 @@ func TestDirectConnReadDeadline(t *testing.T) {
 	time.AfterFunc(short, func() { _ = conn.SetReadDeadline(time.Now()) })
 	expect("stopped", short/2, 10*short)
 
-	// The poller's own users see the current deadline.
 	_ = conn.SetReadDeadline(time.Now().Add(short))
 	_ = conn.SetReadDeadline(time.Time{})
 	tcp := plainConn(conn)
@@ -96,9 +93,6 @@ func TestDirectConnEnds(t *testing.T) {
 	}
 }
 
-// TestDirectConnSendIfSilent checks that a request leaves only on a silent
-// connection, also when it is larger than the socket's buffer, and that the
-// answer is not missed however early it comes.
 func TestDirectConnSendIfSilent(t *testing.T) {
 	conn, peer := newDirectTestPair(t)
 	go func(peer net.Conn) {
@@ -141,7 +135,6 @@ func TestDirectConnSendIfSilent(t *testing.T) {
 		}
 	}
 
-	// The wait ends at the deadline, and the request has been sent.
 	conn, peer = newDirectTestPair(t)
 	_ = conn.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
 	if sent, _, err := conn.sendIfSilent([]byte("ask")); !sent || err != nil {
@@ -155,8 +148,6 @@ func TestDirectConnSendIfSilent(t *testing.T) {
 	}
 }
 
-// TestResponseLimitStartsWithRequest checks that a wait inside sendIfSilent
-// counts towards the limit for the response and does not come on top of it.
 func TestResponseLimitStartsWithRequest(t *testing.T) {
 	direct, _ := newDirectTestPair(t)
 	const limit = 200 * time.Millisecond
@@ -171,12 +162,10 @@ func TestResponseLimitStartsWithRequest(t *testing.T) {
 	}
 }
 
-// TestResponseLimitStartsAfterBlockedWrite checks that the time in which the
-// server takes a request does not count towards the limit for its response.
 func TestResponseLimitStartsAfterBlockedWrite(t *testing.T) {
 	direct, peer := newDirectTestPair(t)
 	const limit = 200 * time.Millisecond
-	request := make([]byte, 16<<20) // more than both sockets hold
+	request := make([]byte, 16<<20)
 	conn := newResponseConn(direct, limit)
 	go func() {
 		time.Sleep(2 * limit)

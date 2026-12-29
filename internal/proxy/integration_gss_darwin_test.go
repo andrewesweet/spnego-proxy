@@ -15,9 +15,6 @@ import (
 	"time"
 )
 
-// TestGSSTokenProviderWithEphemeralKDC verifies that the macOS GSS-API code
-// path can acquire a valid SPNEGO token from an ephemeral MIT KDC. This is
-// the primary integration test for the darwin-only GSSTokenProvider.
 func TestGSSTokenProviderWithEphemeralKDC(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -45,7 +42,6 @@ func TestGSSTokenProviderWithEphemeralKDC(t *testing.T) {
 		t.Fatalf("GetToken: %v", err)
 	}
 
-	// Validate the SPNEGO token structure.
 	decoded, err := base64.StdEncoding.DecodeString(token)
 	if err != nil {
 		t.Fatalf("token is not valid base64: %v", err)
@@ -60,9 +56,6 @@ func TestGSSTokenProviderWithEphemeralKDC(t *testing.T) {
 	t.Logf("acquired valid SPNEGO token: %d bytes base64, %d bytes decoded", len(token), len(decoded))
 }
 
-// TestGSSTokenProviderExplicitSPNWithKDC verifies token acquisition when the
-// SPN is passed explicitly in Kerberos principal format (HTTP/host), which
-// NewGSSTokenProvider normalizes to GSS-API hostbased format (HTTP@host).
 func TestGSSTokenProviderExplicitSPNWithKDC(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -99,9 +92,6 @@ func TestGSSTokenProviderExplicitSPNWithKDC(t *testing.T) {
 	}
 }
 
-// TestGSSTokenProviderHostWithPort verifies that SPN derivation correctly
-// strips the port from proxyHost when acquiring a real token. This exercises
-// the extractHost → "HTTP@localhost" derivation path with a port suffix.
 func TestGSSTokenProviderHostWithPort(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -138,9 +128,6 @@ func TestGSSTokenProviderHostWithPort(t *testing.T) {
 	}
 }
 
-// TestGSSTokenProviderReacquire verifies that GetToken can be called
-// multiple times, producing a valid SPNEGO token each time. This catches
-// stale GSS context state or credential cache file-locking issues.
 func TestGSSTokenProviderReacquire(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -176,9 +163,6 @@ func TestGSSTokenProviderReacquire(t *testing.T) {
 	}
 }
 
-// TestGSSTokenProviderMissingCache verifies that GetToken returns a clear
-// error when the credential cache has been removed (simulating expired or
-// missing Kerberos credentials).
 func TestGSSTokenProviderMissingCache(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -191,7 +175,6 @@ func TestGSSTokenProviderMissingCache(t *testing.T) {
 	defer kdc.Close()
 	kdc.SetEnv(t)
 
-	// Remove the credential cache to simulate expired/missing credentials.
 	if err := os.Remove(kdc.CCachePath); err != nil {
 		t.Fatalf("remove ccache: %v", err)
 	}
@@ -214,8 +197,6 @@ func TestGSSTokenProviderMissingCache(t *testing.T) {
 	t.Logf("got expected error with missing cache: %v", err)
 }
 
-// TestGSSTokenProviderUnregisteredSPN verifies that GetToken returns an
-// error when the target service principal is not registered in the KDC.
 func TestGSSTokenProviderUnregisteredSPN(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -228,7 +209,6 @@ func TestGSSTokenProviderUnregisteredSPN(t *testing.T) {
 	defer kdc.Close()
 	kdc.SetEnv(t)
 
-	// Use an SPN that was never registered as a principal in the KDC.
 	provider, err := NewGSSTokenProvider("unknown.host.example", "")
 	if err != nil {
 		t.Fatalf("NewGSSTokenProvider: %v", err)
@@ -242,10 +222,6 @@ func TestGSSTokenProviderUnregisteredSPN(t *testing.T) {
 	t.Logf("got expected error with unregistered SPN: %v", err)
 }
 
-// TestGSSProxyChainWithEphemeralKDC verifies the full proxy chain: ephemeral
-// KDC → GSSTokenProvider → handleClient → upstream receives a valid SPNEGO
-// token in the Proxy-Authorization header. This is the E2E integration test
-// analogous to TestProxyChainWithRealToken in gokrb5_integration_test.go.
 func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 	if os.Getenv("INTEGRATION") == "" {
 		t.Skip("set INTEGRATION=1 to run GSS-API integration tests")
@@ -264,7 +240,6 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 	}
 	defer func() { _ = provider.Close() }()
 
-	// Start a fake upstream proxy that captures the Proxy-Authorization and Via headers.
 	gotAuth := make(chan string, 1)
 	gotVia := make(chan string, 1)
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
@@ -294,7 +269,6 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 		_, _ = conn.Write([]byte(resp))
 	}()
 
-	// Set up the local proxy listener.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -311,7 +285,6 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 		handleClient(conn, Config{Upstream: upstream.Addr().String(), Provider: provider, Pseudonym: testPseudonym, DialTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second})
 	}()
 
-	// Connect and send a request through the proxy.
 	clientConn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatalf("dial: %v", err)
@@ -336,10 +309,8 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 		t.Errorf("expected body 'OK', got %q", body)
 	}
 
-	// Close client to unblock the forwarding goroutines in handleClient.
 	_ = clientConn.Close()
 
-	// Validate the Proxy-Authorization header received by upstream.
 	select {
 	case auth := <-gotAuth:
 		if !strings.HasPrefix(auth, "Negotiate ") {
@@ -361,7 +332,6 @@ func TestGSSProxyChainWithEphemeralKDC(t *testing.T) {
 		t.Fatal("timed out waiting for upstream to receive request")
 	}
 
-	// Validate the Via header was added to the forwarded request.
 	wantVia := "1.1 " + testPseudonym
 	select {
 	case via := <-gotVia:

@@ -11,8 +11,6 @@ import (
 	"time"
 )
 
-// paddedHead returns a response head of exactly size octets. With rows it
-// spreads them over many fields, so that no line is long.
 func paddedHead(status string, rows bool, size int) string {
 	head := "HTTP/1.1 " + status + "\r\n"
 	if strings.HasPrefix(status, "200 OK") {
@@ -26,7 +24,6 @@ func paddedHead(status string, rows bool, size int) string {
 	return head + strings.Repeat("p", size-len(head)-len(end)) + end
 }
 
-// TestResponseHeadLimit checks the limit of HTTP-17 on each kind of request.
 func TestResponseHeadLimit(t *testing.T) {
 	const over = maxResponseHead + 8<<10 + 1
 	for _, route := range []string{"upstream", "direct", "CONNECT"} {
@@ -38,7 +35,6 @@ func TestResponseHeadLimit(t *testing.T) {
 			name, answer string
 			served       bool
 		}{
-			// Each head has a limit of its own, and what follows counts for none.
 			{"at the limit", paddedHead("103 Early Hints", false, maxResponseHead) + paddedHead(status, false, maxResponseHead) + "OK", true},
 			{"many fields at the limit", paddedHead(status, true, maxResponseHead) + "OK", true},
 			{"long field", paddedHead(status, false, over) + "OK", false},

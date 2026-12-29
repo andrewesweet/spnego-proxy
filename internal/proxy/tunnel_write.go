@@ -16,12 +16,10 @@ type tunnelConn struct {
 	clock        atomic.Pointer[tunnelClock]
 	writeClosed  atomic.Bool
 	tlsTransport bool
-	records      tlsRecords  // read so far; for the reading goroutine only
-	passesOn     atomic.Bool // what TLS writes now holds bytes of the tunnel
-	agreeing     bool        // the 2xx is written now; for the writing goroutine only
+	records      tlsRecords
+	passesOn     atomic.Bool
+	agreeing     bool
 
-	// After keepRecords a write that its deadline stops has the rest here, and
-	// so has every write after it. See keepRecords.
 	keeps  atomic.Bool
 	keepMu sync.Mutex
 	kept   []byte
@@ -39,7 +37,6 @@ func (c *tunnelConn) hasKept() bool {
 	return c.kept != nil
 }
 
-// keep puts p behind the kept bytes. It reports false if p can go out directly.
 func (c *tunnelConn) keep(p []byte, first bool) bool {
 	if !c.keeps.Load() {
 		return false
@@ -53,8 +50,6 @@ func (c *tunnelConn) keep(p []byte, first bool) bool {
 	return true
 }
 
-// sendKept writes the kept bytes. It waits for the server without a limit, until
-// somebody closes the connection.
 func (c *tunnelConn) sendKept() error {
 	for {
 		c.keepMu.Lock()
@@ -64,7 +59,7 @@ func (c *tunnelConn) sendKept() error {
 			c.keepMu.Unlock()
 			return nil
 		}
-		c.kept = []byte{} // what comes meanwhile has to wait behind p
+		c.kept = []byte{}
 		c.keepMu.Unlock()
 		_ = c.SetWriteDeadline(time.Time{})
 		if _, err := c.Conn.Write(p); err != nil {
@@ -94,7 +89,7 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		return c.readTransport(p)
 	}
 	if c.tlsTransport && c.records.whole() {
-		clock.arriving.Store(0) // TLS has used all of them, and asks for the next
+		clock.arriving.Store(0)
 	}
 	for {
 		if clock.stopped.Load() {
@@ -107,7 +102,7 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
 			return 0, err
 		}
-		if clock.stopped.Load() { // see idleCopy
+		if clock.stopped.Load() {
 			return 0, net.ErrClosed
 		}
 		n, err := c.readTransport(p)
@@ -202,11 +197,10 @@ type upstreamTLSConn struct {
 	transport *tunnelConn
 }
 
-// tlsRecords follows the boundaries of the TLS records in a stream.
 type tlsRecords struct {
 	head [5]byte
-	have int // of head
-	left int // of the content
+	have int
+	left int
 }
 
 func (r *tlsRecords) follow(p []byte) {
@@ -224,7 +218,6 @@ func (r *tlsRecords) follow(p []byte) {
 	}
 }
 
-// whole reports whether the last record has arrived in full.
 func (r *tlsRecords) whole() bool { return r.have == 0 && r.left == 0 }
 
 // Read sets the idle clock back for bytes of the tunnel only. An alert, a session
@@ -266,10 +259,6 @@ func (c *upstreamTLSConn) Write(p []byte) (int, error) {
 	}
 }
 
-// CloseWrite half-closes the TLS connection. The close_notify alert is sent
-// first, while the tunnel's write deadline still applies, so a peer that stops
-// reading cannot make the alert write outlive the idle timeout. Only then is
-// the write side marked closed, so later writes skip the deadline bookkeeping.
 func (c *upstreamTLSConn) CloseWrite() error {
 	err := c.Conn.CloseWrite()
 	c.transport.writeClosed.Store(true)

@@ -9,9 +9,6 @@ import (
 	"time"
 )
 
-// TestEmptyLineBeforeRequest checks RFC 9112 §2.2: a server ignores an empty
-// line where it expects a request line, on a new connection and between two
-// requests. Old clients send one after a body.
 func TestEmptyLineBeforeRequest(t *testing.T) {
 	server, _ := startAnsweringServer(t, "")
 	for _, route := range []string{"upstream", "direct"} {
@@ -39,7 +36,6 @@ func TestEmptyLineBeforeRequest(t *testing.T) {
 					t.Fatalf("response %d = %s %q, error %v", i, resp.Status, body, err)
 				}
 			}
-			// An empty line alone is no request, so the timeout stays silent.
 			if _, err := io.WriteString(client, "\r\n"); err != nil {
 				t.Fatalf("write empty line: %v", err)
 			}
@@ -50,7 +46,6 @@ func TestEmptyLineBeforeRequest(t *testing.T) {
 	}
 }
 
-// A leading empty line starts no request, even on a new connection.
 func TestEmptyLineOnlyConnection(t *testing.T) {
 	cfg := defaultTestConfig("127.0.0.1:1", &stubTokenProvider{token: "test-token"})
 	cfg.ReadTimeout = 300 * time.Millisecond

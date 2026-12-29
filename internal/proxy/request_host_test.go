@@ -11,8 +11,7 @@ import (
 	"time"
 )
 
-// TestHostFieldRequired checks RFC 9112 §3.2: the proxy answers a request
-// without exactly one valid Host field with 400 and forwards nothing.
+// RFC 9112 §3.2: exactly one valid Host field is required.
 func TestHostFieldRequired(t *testing.T) {
 	for _, tt := range []struct {
 		name, version, host string
@@ -52,7 +51,7 @@ func TestHostFieldRequired(t *testing.T) {
 						}
 						if tt.forwarded {
 							if method == http.MethodConnect && direct {
-								return // no request reaches the target of a tunnel
+								return
 							}
 							select {
 							case <-heads:
@@ -75,8 +74,6 @@ func TestHostFieldRequired(t *testing.T) {
 	}
 }
 
-// TestOriginFormNeedsHost checks that a request that names no host at all is
-// refused in HTTP/1.0 too.
 func TestOriginFormNeedsHost(t *testing.T) {
 	server, heads := startAnsweringServer(t, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
 	for _, request := range []string{"GET / HTTP/1.0\r\n\r\n", "GET / HTTP/1.1\r\nHost:\r\n\r\n"} {
@@ -108,7 +105,7 @@ func TestIsValidHost(t *testing.T) {
 		"[fe80::1%25eth0]:443":   true,
 		"exa mple.com":           false,
 		"exa\tmple.com":          false,
-		"example.com, other.com": false, // two values
+		"example.com, other.com": false,
 		"example.com/path":       false,
 		"user@example.com":       false,
 		"example.com?x":          false,

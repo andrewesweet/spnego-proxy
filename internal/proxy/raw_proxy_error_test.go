@@ -24,9 +24,7 @@ func readAllUntilClose(t *testing.T, conn net.Conn) []byte {
 	return raw
 }
 
-// readOneRawResponse reads exactly one response, including its Content-Length
-// body, without waiting for the connection to close. A HEAD response is read
-// as its head only, because its Content-Length does not frame a body.
+// A HEAD response has no body despite its Content-Length.
 func readOneRawResponse(t *testing.T, br *bufio.Reader, method string) []byte {
 	t.Helper()
 	head, err := readRawHead(br)

@@ -24,14 +24,11 @@ const (
 	responseTimeoutBody = "spnego-proxy error: connection_read_timeout\n\nThe proxy timed out waiting for a response.\n\nSuggested action: Retry the request. If the server is known to be slow to answer, raise -response-timeout.\n"
 )
 
-// serverProbeEvent reports that a server saw a request or observed closure.
 type serverProbeEvent struct {
 	kind string
 	err  error
 }
 
-// startProbeTCPServer starts a server that reads one request, runs onRequest
-// when non-nil, and then waits for the proxy to close the connection.
 func startProbeTCPServer(t *testing.T, onRequest func(net.Conn) error) (string, <-chan serverProbeEvent) {
 	t.Helper()
 	events := make(chan serverProbeEvent, 4)
@@ -55,8 +52,6 @@ func startProbeTCPServer(t *testing.T, onRequest func(net.Conn) error) (string, 
 	return srv.Addr(), events
 }
 
-// waitForServerClosure asserts that the server saw a request and then saw the
-// proxy close the connection rather than time out its read.
 func waitForServerClosure(t *testing.T, events <-chan serverProbeEvent) {
 	t.Helper()
 	sawRequest := false
@@ -157,8 +152,6 @@ func readResponseHead(t *testing.T, br *bufio.Reader) (int, http.Header) {
 	return code, http.Header(mime)
 }
 
-// TestResponseTimeoutSilentServerGet checks that a GET with no answer from a
-// silent server or upstream gets 504 and keeps the client connection open.
 func TestResponseTimeoutSilentServerGet(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -173,8 +166,6 @@ func TestResponseTimeoutSilentServerGet(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutSilentUpstreamConnect checks that a silent upstream on
-// CONNECT gets 504 and keeps the client connection open.
 func TestResponseTimeoutSilentUpstreamConnect(t *testing.T) {
 	serverAddr, events := startProbeTCPServer(t, nil)
 	proxy := startTimeoutTestProxy(t, serverAddr, responseTimeoutTest, false)
@@ -185,8 +176,6 @@ func TestResponseTimeoutSilentUpstreamConnect(t *testing.T) {
 	waitForServerClosure(t, events)
 }
 
-// TestResponseTimeoutSteadyBody checks that gaps below the timeout keep a
-// response alive for longer than the timeout in total.
 func TestResponseTimeoutSteadyBody(t *testing.T) {
 	const body = "hello world"
 	for _, route := range timeoutRoutes() {
@@ -228,9 +217,6 @@ func TestResponseTimeoutSteadyBody(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutStalledBody checks that a stall after the response head
-// closes both connections, leaving the client with a truncated body and never
-// a second status line, for both Content-Length and chunked framing.
 func TestResponseTimeoutStalledBody(t *testing.T) {
 	framings := []struct {
 		name string
@@ -279,8 +265,6 @@ func TestResponseTimeoutStalledBody(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutInterimResponsesRestartWait checks that 103 interim
-// responses restart the response wait so the final 200 arrives.
 func TestResponseTimeoutInterimResponsesRestartWait(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -331,9 +315,6 @@ func TestResponseTimeoutInterimResponsesRestartWait(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutSlowRequestUpload checks that time spent uploading a
-// request slower than the timeout does not count, with and without Expect:
-// 100-continue.
 func TestResponseTimeoutSlowRequestUpload(t *testing.T) {
 	const body = "abababababab"
 	upload := func(t *testing.T, w io.Writer) {
@@ -422,9 +403,6 @@ func TestResponseTimeoutSlowRequestUpload(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutSlowClientReader checks that a client that reads slowly
-// for longer than the timeout still receives the whole body, even when the
-// body is larger than the socket buffers.
 func TestResponseTimeoutSlowClientReader(t *testing.T) {
 	payload := bytes.Repeat([]byte("0123456789abcdef"), (8<<20)/16)
 	for _, route := range timeoutRoutes() {
@@ -480,8 +458,6 @@ func TestResponseTimeoutSlowClientReader(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutQuietTunnelStaysUsable checks that an established
-// CONNECT tunnel quiet for longer than the response timeout stays usable.
 func TestResponseTimeoutQuietTunnelStaysUsable(t *testing.T) {
 	t.Run("via upstream", func(t *testing.T) {
 		upstream := newMockConnectUpstream(t, func(_ context.Context, conn net.Conn) {
@@ -562,8 +538,6 @@ func TestResponseTimeoutQuietTunnelStaysUsable(t *testing.T) {
 	})
 }
 
-// TestResponseTimeoutZeroDisables checks that a zero response timeout does not
-// time out a delayed response.
 func TestResponseTimeoutZeroDisables(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -596,9 +570,6 @@ func TestResponseTimeoutZeroDisables(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutKeepAliveIdle checks that an idle gap between two
-// requests longer than the response timeout still serves the second request
-// on the same upstream connection.
 func TestResponseTimeoutKeepAliveIdle(t *testing.T) {
 	echo := func(_ int, req *http.Request) string {
 		path := req.URL.Path
@@ -650,8 +621,6 @@ func TestResponseTimeoutKeepAliveIdle(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutPartialStatusLine checks that a partial status line
-// followed by a stall gets 504 and closes the server connection.
 func TestResponseTimeoutPartialStatusLine(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -669,9 +638,7 @@ func TestResponseTimeoutPartialStatusLine(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutStalledCloseDelimitedBody checks that a stall in a body
-// with no length resets the client connection: after an orderly close the client
-// would take the message for complete (RFC 9112 §8).
+// RFC 9112 §8: after an orderly close the client would take a close-delimited body for complete.
 func TestResponseTimeoutStalledCloseDelimitedBody(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -691,8 +658,6 @@ func TestResponseTimeoutStalledCloseDelimitedBody(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutExpectWithoutAnswer checks that a server that never
-// answers Expect: 100-continue is timed out while the client holds its body.
 func TestResponseTimeoutExpectWithoutAnswer(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {
@@ -710,9 +675,6 @@ func TestResponseTimeoutExpectWithoutAnswer(t *testing.T) {
 	}
 }
 
-// TestResponseTimeoutPartialChunkUpload checks that a client that stops in the
-// middle of a chunk, after Expect: 100-continue, is not taken for a slow
-// server.
 func TestResponseTimeoutPartialChunkUpload(t *testing.T) {
 	for _, route := range timeoutRoutes() {
 		t.Run(route.name, func(t *testing.T) {

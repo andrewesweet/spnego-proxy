@@ -14,8 +14,6 @@ import (
 	"time"
 )
 
-// openLoopTunnels opens n tunnels in the event loops. It returns the two outer
-// ends of each and a group that is done when all of them are closed and logged.
 func openLoopTunnels(t *testing.T, n int, timeout time.Duration, force context.Context) (clients, servers []net.Conn, done *sync.WaitGroup) { //nolint:revive // the context belongs to the tunnels
 	t.Helper()
 	done = new(sync.WaitGroup)
@@ -56,11 +54,9 @@ func echoOnce(t *testing.T, from, to net.Conn, text string) {
 	}
 }
 
-// TestLoopTunnelsShareGoroutines holds the reason for the event loop: an open
-// tunnel has no goroutine, before and after it has carried something.
 func TestLoopTunnelsShareGoroutines(t *testing.T) {
 	const tunnels = 60
-	openLoopTunnels(t, 1, time.Minute, nil) // starts the loops
+	openLoopTunnels(t, 1, time.Minute, nil)
 	before := runtime.NumGoroutine()
 	clients, servers, done := openLoopTunnels(t, tunnels, time.Minute, nil)
 	for i := range clients {
@@ -77,8 +73,7 @@ func TestLoopTunnelsShareGoroutines(t *testing.T) {
 	waitForTunnels(t, done)
 }
 
-// TestLoopStuckTunnelsLeaveOthersAlone checks TUNNEL-12 between tunnels: those
-// whose readers take nothing do not hold up another one of the same loop.
+// TUNNEL-12: stuck tunnels do not hold up another one of the same loop.
 func TestLoopStuckTunnelsLeaveOthersAlone(t *testing.T) {
 	stuck := 2 * runtime.GOMAXPROCS(0)
 	clients, servers, done := openLoopTunnels(t, stuck, 0, nil)
@@ -104,8 +99,7 @@ func TestLoopStuckTunnelsLeaveOthersAlone(t *testing.T) {
 	waitForTunnels(t, freeDone)
 }
 
-// TestLoopUrgentData checks a read that ends before the socket is empty. The
-// kernel stops one at the mark of urgent data, so it must be read again.
+// The kernel stops a read at the mark of urgent data, so it must be read again.
 func TestLoopUrgentData(t *testing.T) {
 	clients, servers, done := openLoopTunnels(t, 1, time.Minute, nil)
 	raw, err := clients[0].(*net.TCPConn).SyscallConn()
@@ -140,8 +134,6 @@ func TestLoopUrgentData(t *testing.T) {
 	waitForTunnels(t, done)
 }
 
-// TestLoopForcedShutdown checks that D resets silent and half-closed tunnels of
-// its own server at once, and no others.
 func TestLoopForcedShutdown(t *testing.T) {
 	force, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -157,7 +149,6 @@ func TestLoopForcedShutdown(t *testing.T) {
 	}
 	cancel()
 	waitForTunnels(t, done)
-	// The first servers have read an end that was passed on before the cut.
 	for _, conn := range append(clients, servers[4:]...) {
 		_ = conn.SetReadDeadline(time.Now().Add(rawIOTimeout))
 		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, syscall.ECONNRESET) {
@@ -171,14 +162,12 @@ func TestLoopForcedShutdown(t *testing.T) {
 	waitForTunnels(t, keptDone)
 }
 
-// TestLoopClocksUnderLoad checks the clocks of a loop that always has more events
-// than it takes at once: a silent tunnel ends at its limit, and D ends the others.
 func TestLoopClocksUnderLoad(t *testing.T) {
 	l, err := newTunnelLoop()
 	if err != nil {
 		t.Fatal(err)
 	}
-	go l.run() // until the end of the process, like the others
+	go l.run()
 	force, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var tunnels, limited, traffic sync.WaitGroup
@@ -239,8 +228,6 @@ func TestLoopClocksUnderLoad(t *testing.T) {
 	waitForDone(t, closed)
 }
 
-// TestLoopIdleClocks checks that each tunnel has its own idle clock: one that
-// moves stays open, and the silent ones beside it are cut at the limit.
 func TestLoopIdleClocks(t *testing.T) {
 	const timeout = 400 * time.Millisecond
 	start := time.Now()
@@ -266,10 +253,9 @@ func TestLoopIdleClocks(t *testing.T) {
 			t.Errorf("silent tunnel: %v, want a reset", err)
 		}
 	}
-	waitForTunnels(t, busyDone) // nobody moves them any more
+	waitForTunnels(t, busyDone)
 }
 
-// TestTunnelWithoutLoop runs the path for a system that refuses an epoll set.
 func TestTunnelWithoutLoop(t *testing.T) {
 	client, conn := newTunnelTestTCPPair(t)
 	peer, server := newTunnelTestTCPPair(t)

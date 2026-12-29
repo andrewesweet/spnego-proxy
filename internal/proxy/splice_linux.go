@@ -10,28 +10,18 @@ import (
 )
 
 const (
-	// spliceWorthwhile is the number of waiting bytes from which moving them
-	// inside the kernel is cheaper than copying them through a buffer.
 	spliceWorthwhile = 32 << 10
 
-	// splicePipeSize is the space asked for in a pipe, the most that Linux
-	// gives without privileges. A user with many pipes gets less. A busy tunnel
-	// fills it, and then needs half as many turns as with half the space.
-	splicePipeSize = 1 << 20
+	splicePipeSize = 1 << 20 // the most that Linux gives without privileges
 
-	// spliceBodySize is the most that is taken of a message body at once. More
-	// did not help with bodies of 1 MiB.
 	spliceBodySize = 512 << 10
 
 	fSetPipeSize = 1031      // F_SETPIPE_SZ
 	spliceFlags  = 0x1 | 0x2 // SPLICE_F_MOVE | SPLICE_F_NONBLOCK
 )
 
-// splicePipe is the pipe that splice(2) needs between two sockets.
 type splicePipe struct{ r, w int }
 
-// sparePipes keeps a few empty pipes. The number is small because each holds two
-// file descriptors that connections may need.
 var sparePipes = make(chan splicePipe, 4)
 
 func getSplicePipe() (splicePipe, error) {
@@ -49,7 +39,6 @@ func getSplicePipe() (splicePipe, error) {
 	return p, nil
 }
 
-// grow asks for more space than the 64 KiB of a new pipe.
 func (p splicePipe) grow() {
 	for size := uintptr(splicePipeSize); size > 64<<10; size /= 4 {
 		if _, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(p.r), fSetPipeSize, size); errno == 0 {
@@ -58,7 +47,6 @@ func (p splicePipe) grow() {
 	}
 }
 
-// putSplicePipe takes back an empty pipe.
 func putSplicePipe(p splicePipe) {
 	select {
 	case sparePipes <- p:
@@ -72,20 +60,16 @@ func (p splicePipe) close() {
 	_ = syscall.Close(p.w)
 }
 
-// splicer moves bytes from one TCP socket to another without copying them to
-// this process. It holds a pipe only while bytes are on their way.
 type splicer struct {
 	dst, src syscall.RawConn
 
-	// The callbacks are made once, because each would be an allocation.
 	inOnce, outOnce func(fd uintptr) bool
 
-	pipe  splicePipe
-	limit int // most bytes to take
-	held  int // bytes in the pipe; it is only held while there are some
-	n     int
-	err   error
-	// mayWait lets outOnce wait for the destination.
+	pipe    splicePipe
+	limit   int
+	held    int
+	n       int
+	err     error
 	mayWait bool
 }
 
@@ -95,8 +79,6 @@ func newSplicer(dst, src syscall.RawConn) *splicer {
 	return s
 }
 
-// take waits for bytes and moves up to limit of them into the pipe. It returns
-// 0 at the end of the stream.
 func (s *splicer) take(limit int) (int, error) {
 	s.limit = limit
 	if err := s.src.Read(s.inOnce); err != nil {
@@ -126,8 +108,6 @@ func (s *splicer) in(fd uintptr) bool {
 	return true
 }
 
-// give moves bytes from the pipe to the destination and returns their number.
-// If the destination takes none, it waits, or returns 0 if mayWait is not set.
 func (s *splicer) give() (int, error) {
 	if err := s.dst.Write(s.outOnce); err != nil {
 		return 0, err
@@ -146,7 +126,6 @@ func (s *splicer) give() (int, error) {
 	return s.n, nil
 }
 
-// discard closes a pipe that still holds bytes, after a failure.
 func (s *splicer) discard() {
 	if s.held > 0 {
 		s.pipe.close()
@@ -168,10 +147,6 @@ func splice(from, to, limit int) (int, error) {
 	}
 }
 
-// spliceBody moves up to n bytes of a message body between two sockets. It
-// returns the number of bytes still to be taken, which is not 0 if the
-// connections cannot be spliced. timeout, if positive, limits each wait for the
-// source.
 func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error) {
 	if n < spliceWorthwhile {
 		return n, nil
@@ -188,7 +163,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 	}
 	srcRaw, err := srcTCP.SyscallConn()
 	if err != nil {
-		return n, nil //nolint:nilerr // as above
+		return n, nil //nolint:nilerr // the copy that follows meets the error
 	}
 	s := newSplicer(dstRaw, srcRaw)
 	s.mayWait = true

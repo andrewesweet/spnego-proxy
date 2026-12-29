@@ -129,24 +129,19 @@ func FuzzReadThroughInterim(f *testing.F) {
 
 var spaceBeforeColon = regexp.MustCompile(`(?m)^[^:\n]*[ \t]:`)
 
-// foldedLine matches the start of a folded field line.
 var foldedLine = regexp.MustCompile(`\n[ \t]`)
 
-// assertSameAsStdlib checks that reading the head first does not change what
-// net/http makes of a response: the same bytes are accepted, with the same
-// status, framing and fields. The allowed differences are the fields that the
-// reader puts back (Connection, and Content-Length beside Transfer-Encoding) and
-// the amount of whitespace where a folded line was rejoined. No claim is made
-// when a colon follows whitespace, because the reader removes that whitespace,
-// or about Transfer-Encoding in HTTP/1.0, which the reader refuses.
+// assertSameAsStdlib checks net/http accepts the same bytes with the same status,
+// framing and fields, allowing the fields the reader puts back, whitespace from
+// rejoined folded lines, and skipping whitespace before a colon or HTTP/1.0
+// Transfer-Encoding.
 func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.Response, gotErr error) {
 	t.Helper()
 	if spaceBeforeColon.Match(data) || errors.Is(gotErr, errOldTransferEncoding) {
 		return
 	}
 	want, wantErr := http.ReadResponse(bufio.NewReader(bytes.NewReader(data)), req)
-	// net/http tolerates spaces in field names. The pre-scan now
-	// enforces the same byte checks as the forwarding path.
+	// net/http tolerates spaces in field names; the pre-scan applies the forwarding check.
 	if wantErr == nil && errors.Is(gotErr, errMalformedResponse) && validateResponseHeaderBytes(want) != nil {
 		_ = want.Body.Close()
 		return
@@ -181,12 +176,6 @@ func assertSameAsStdlib(t *testing.T, data []byte, req *http.Request, got *http.
 	}
 }
 
-// FuzzUpstreamResponseFraming exercises the request-smuggling surface: if this
-// proxy's response validators accept an upstream response, then serialising
-// what we would forward and re-parsing it MUST yield identical body framing
-// (Content-Length / Transfer-Encoding / connection-close). A divergence means
-// the proxy and the downstream client would disagree on message length — a
-// response-smuggling desync.
 func FuzzUpstreamResponseFraming(f *testing.F) {
 	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"))
 	f.Add([]byte("HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\nhello"))
@@ -216,19 +205,16 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 			return
 		}
 
-		// readForwardableResponse lets Transfer-Encoding win in the same way.
 		if len(resp1.TransferEncoding) > 0 {
 			resp1.Header.Del(headerContentLength)
 		}
 
-		// Only the responses this proxy would actually forward are subject to
-		// the framing-stability claim.
 		if validateResponseContentLength(resp1) != nil || validateResponseHeaderBytes(resp1) != nil {
 			_ = resp1.Body.Close()
 			return
 		}
 
-		// Capture framing before resp.Write consumes the body.
+		// resp.Write consumes the body, so capture framing first.
 		cl1 := resp1.ContentLength
 		te1 := slices.Clone(resp1.TransferEncoding)
 		close1 := resp1.Close
@@ -237,8 +223,6 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 		werr := resp1.Write(&buf)
 		_ = resp1.Body.Close()
 		if werr != nil {
-			// Could not even serialise an accepted response: not a framing
-			// claim — skip rather than emit a false positive.
 			return
 		}
 
@@ -259,11 +243,7 @@ func FuzzUpstreamResponseFraming(f *testing.F) {
 	})
 }
 
-// FuzzContentLengthValues exercises validateResponseContentLength directly on
-// adversarial multi-value / comma-list Content-Length header sets. It is a
-// crash + tautology guard (the predicate re-derives the function's contract,
-// so it is intentionally not a differential): never panic, and acceptance
-// implies every non-empty comma part is a valid base-10 uint64 and all equal.
+// FuzzContentLengthValues never panics; acceptance implies equal base-10 uint64 parts.
 func FuzzContentLengthValues(f *testing.F) {
 	f.Add("5")
 	f.Add("5, 5")
@@ -310,9 +290,7 @@ func FuzzContentLengthValues(f *testing.F) {
 	})
 }
 
-// isTcharByte is an independent definition of the RFC 9110 §5.6.2 tchar
-// production, written differently from isValidFieldName so it is a genuine
-// oracle rather than a copy.
+// isTcharByte is an independent definition of the RFC 9110 §5.6.2 tchar production.
 func isTcharByte(c byte) bool {
 	if c >= '0' && c <= '9' {
 		return true
@@ -326,12 +304,9 @@ func isTcharByte(c byte) bool {
 	return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
 }
 
-// FuzzHeaderByteValidators is a self-referential property target (no external
-// oracle — httpguts would add golang.org/x/text). It pins the two leaf
-// response-splitting validators to independent byte-class definitions and
-// checks that validateResponseHeaderBytes' boolean verdict is consistent with
-// them. Only the boolean is asserted (validateResponseHeaderBytes ranges a map
-// and the *blamed* header is non-deterministic; the nil/non-nil result is not).
+// FuzzHeaderByteValidators pins the response-splitting validators to independent
+// byte classes (httpguts would add golang.org/x/text). Only the boolean verdict is
+// asserted because validateResponseHeaderBytes ranges a map.
 func FuzzHeaderByteValidators(f *testing.F) {
 	f.Add(headerContentType, "text/html")
 	f.Add("X\x01", "v")
@@ -371,7 +346,6 @@ func FuzzHeaderByteValidators(f *testing.F) {
 			t.Fatalf("hasForbiddenFieldValueByte(%q)=%v, independent oracle=%v", value, gotVal, wantVal)
 		}
 
-		// Boolean consistency of the aggregate validator for a single header.
 		resp := &http.Response{Header: http.Header{name: []string{value}}}
 		gotAgg := validateResponseHeaderBytes(resp) != nil
 		wantAgg := !gotName || gotVal
