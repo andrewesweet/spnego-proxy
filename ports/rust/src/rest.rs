@@ -16,7 +16,7 @@ use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Registry, Token};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::{Notify, OwnedSemaphorePermit};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tokio_util::task::task_tracker::TaskTrackerToken;
@@ -203,23 +203,10 @@ impl Lot {
 
     /// Runs a tunnel until it ends, or for as long as the process may wait for it.
     pub fn run(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken) {
-        self.spawn(tunnel, taken, false);
-    }
-
-    /// `event` says that something happened on the sockets.
-    fn spawn(self: Arc<Self>, tunnel: Box<Tunnel>, taken: Taken, event: bool) {
         let sessions = self.sessions.clone();
         sessions.spawn(async move {
             let mut rest = self.table().map(|_| QUIET);
             let (mut tunnel, mut taken) = (tunnel, taken);
-            if event {
-                tunnel.count_waiting();
-                // The tunnel looks at its clock when no socket has news. So tokio must have seen the
-                // event by then, or a byte that came just before the idle limit would not count. An
-                // event may also be left over from a tunnel that had this place in the table before.
-                let seen = timeout(Duration::from_millis(10), tunnel.has_news());
-                until_cut(&self.force, pin!(seen)).await;
-            }
             while let Some(Some(quiet)) = until_cut(&self.force, pin!(tunnel.run(rest))).await {
                 let Some(table) = self.table() else { return };
                 let Err(back) = table.add(quiet, taken, self.sessions.token()) else {
@@ -313,7 +300,7 @@ impl Lot {
             // to hear of it.
             let news = [Side::Client, Side::Server].map(|side| self.pass(table, key, side));
             if !news.contains(&true) {
-                self.start(table, key, false);
+                self.start(table, key);
             }
         }
     }
@@ -330,8 +317,7 @@ impl Lot {
         let news = entry.tunnel.last() != before;
         if let Some(left) = left {
             table.entries().leave(key);
-            // If nothing came, there is an end or an error, and the other side may have more.
-            self.launch(table, entry, left, !news);
+            self.launch(table, entry, left);
         } else {
             table.entries().settle(key, entry);
         }
@@ -349,7 +335,7 @@ impl Lot {
             // These are for the running tunnel, also if a message is there as well.
             let end = event.is_read_closed() || event.is_write_closed() || event.is_error();
             if end || event.is_priority() {
-                self.start(table, key, true);
+                self.start(table, key);
                 continue;
             }
             self.pass(table, key, side);
@@ -357,20 +343,20 @@ impl Lot {
         events.iter().count() == BATCH
     }
 
-    fn start(self: &Arc<Self>, table: &Table, key: usize, event: bool) {
+    fn start(self: &Arc<Self>, table: &Table, key: usize) {
         // Both sockets of a tunnel may have had an event. The first one took it.
         let entry = table.entries().take(key);
         if let Some(entry) = entry {
-            self.launch(table, entry, Left::default(), event);
+            self.launch(table, entry, Left::default());
         }
     }
 
-    fn launch(self: &Arc<Self>, table: &Table, entry: Entry, left: Left, event: bool) {
+    fn launch(self: &Arc<Self>, table: &Table, entry: Entry, left: Left) {
         for fd in entry.tunnel.sockets() {
             let _ = table.registry.deregister(&mut SourceFd(&fd));
         }
         if let Ok(tunnel) = entry.tunnel.wake(left) {
-            Arc::clone(self).spawn(tunnel, entry.taken, event);
+            Arc::clone(self).run(tunnel, entry.taken);
         }
     }
 }
@@ -379,6 +365,7 @@ impl Lot {
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
+    use tokio::time::timeout;
 
     use super::*;
 
@@ -530,28 +517,25 @@ mod tests {
     /// TUNNEL-12: a read ends at an urgent mark, so a short read does not mean that nothing is left.
     #[tokio::test]
     async fn bytes_behind_an_urgent_mark_do_not_wait() {
-        for (rests, idle) in [(true, None), (false, None), (false, Some(QUIET / 2))] {
-            let mut f = Fixture::new(idle).await;
-            // A running one finds the rest when it goes to its place in the table. If its limit ends
-            // before that, it asks with each read.
+        for rests in [true, false] {
+            let f = Fixture::new(None).await;
             if rests {
                 f.comes_to_rest().await;
-            } else {
-                f.client.write_all(b"-").await.unwrap();
-                assert_eq!(f.server.read_u8().await.unwrap(), b'-');
             }
-            // All of it is there before the proxy looks.
-            let client = socket2::SockRef::from(&f.client);
-            client.send(b"a").unwrap();
-            client.send_out_of_band(b"!").unwrap();
-            client.send(b"b").unwrap();
-            let mut got = [0; 2];
-            let read = timeout(QUIET * 2, f.server.read_exact(&mut got));
-            assert!(
-                read.await.is_ok(),
-                "rests: {rests}, idle: {idle:?}, got {got:?}"
-            );
-            assert_eq!(&got, b"ab");
+            for (from, to) in [(&f.client, &f.server), (&f.server, &f.client)] {
+                // All of it is there before the proxy looks, and nothing comes later.
+                let from = socket2::SockRef::from(from);
+                from.send(b"a").unwrap();
+                from.send_out_of_band(b"!").unwrap();
+                from.send(b"b").unwrap();
+                let mut got = Vec::new();
+                while got.len() < 2 {
+                    let read = timeout(QUIET / 5, to.readable()).await;
+                    assert!(read.is_ok(), "rests: {rests}, got {got:?}");
+                    let _ = to.try_read_buf(&mut got);
+                }
+                assert_eq!(got, b"ab");
+            }
         }
     }
 

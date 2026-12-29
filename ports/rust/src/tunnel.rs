@@ -12,11 +12,12 @@ use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::task::coop::unconstrained;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+use crate::receive::Receive;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const COPY_BUFFER: usize = 64 * 1024;
@@ -80,7 +81,7 @@ impl Activity {
 
     /// The tunnel begins. An ordinary exchange before that needs no times.
     fn start(&self) {
-        if self.last.load(Ordering::Relaxed) == ASLEEP {
+        if !self.started() {
             self.last.store(self.now(), Ordering::Relaxed);
         }
     }
@@ -95,8 +96,12 @@ impl Activity {
         writes.any(|since| since.load(Ordering::Relaxed) != NOT_STUCK)
     }
 
-    pub(crate) fn touch(&self) {
-        if self.last.load(Ordering::Relaxed) != ASLEEP {
+    fn started(&self) -> bool {
+        self.last.load(Ordering::Relaxed) != ASLEEP
+    }
+
+    fn touch(&self) {
+        if self.started() {
             self.last.store(self.now(), Ordering::Relaxed);
         }
     }
@@ -169,6 +174,7 @@ pub struct Tracked<S> {
     side: Side,
     /// Only below TLS, where not every byte belongs to the tunnel.
     records: Option<Records>,
+    receive: Receive,
     activity: Arc<Activity>,
 }
 
@@ -215,6 +221,7 @@ impl<S> Tracked<S> {
             inner,
             side,
             records: None,
+            receive: Receive::default(),
             activity,
         }
     }
@@ -241,14 +248,19 @@ impl<S> Tracked<S> {
     }
 }
 
-impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
+impl<S: AsyncRead + Unpin + Socket> AsyncRead for Tracked<S> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
-        let result = ready!(Pin::new(&mut self.inner).poll_read(cx, buf));
+        let this = &mut *self;
+        // Heads and bodies outside a tunnel are read as usual.
+        let result = ready!(match this.inner.socket() {
+            Some(tcp) if this.activity.started() => this.receive.poll(cx, tcp, buf),
+            _ => Pin::new(&mut this.inner).poll_read(cx, buf),
+        });
         if let Some(records) = &mut self.records {
             let whole = records.follow(&buf.filled()[before..]);
             self.activity.received(whole);
@@ -371,8 +383,6 @@ struct Flow {
     /// Set while a lot arrives at once.
     bulk: bool,
     can_splice: bool,
-    /// Whether each read asks how much is left. See [`poll_receive`].
-    counts: bool,
     splice: Splice,
     /// How much was spliced since the reading side last had nothing.
     burst: usize,
@@ -404,7 +414,6 @@ impl Flow {
             stage: Stage::Open,
             bulk: false,
             can_splice: true,
-            counts: false,
             splice: Splice::default(),
             burst: 0,
         }
@@ -440,10 +449,7 @@ impl Flow {
             self.fault = self.from();
             let read = SCRATCH.with_borrow_mut(|scratch| -> Poll<io::Result<()>> {
                 let mut buf = ReadBuf::new(scratch);
-                match from.socket() {
-                    Some(tcp) if self.counts => ready!(poll_receive(cx, tcp, &mut buf))?,
-                    _ => ready!(Pin::new(&mut *from).poll_read(cx, &mut buf))?,
-                }
+                ready!(Pin::new(&mut *from).poll_read(cx, &mut buf))?;
                 self.fault = self.to;
                 let mut data = buf.filled();
                 if data.is_empty() {
@@ -524,11 +530,12 @@ impl Flow {
                     self.burst += count;
                     activity.touch();
                 }
-                Poll::Pending => {
-                    self.bulk = self.burst >= WORTH_SPLICING;
-                    self.burst = 0;
-                    return Poll::Pending;
+                Poll::Pending if std::mem::take(&mut self.burst) < WORTH_SPLICING => {
+                    // An ordinary read may know of bytes that tokio has not heard of.
+                    self.bulk = false;
+                    return Poll::Ready(Ok(()));
                 }
+                Poll::Pending => return Poll::Pending,
             }
         }
     }
@@ -704,96 +711,11 @@ pub(crate) fn committed(client: &impl Socket, server: &impl Socket, activity: &A
     activity.start();
 }
 
-/// Reads what is there. tokio takes a short read for the last byte, and waits for the next event. But
-/// a read also ends at an urgent mark, and what is behind the mark would wait with it. A tunnel that
-/// comes to rest finds it there. For the others the system tells with each read how much is left.
-fn poll_receive(
-    cx: &mut Context<'_>,
-    tcp: &TcpStream,
-    buf: &mut ReadBuf<'_>,
-) -> Poll<io::Result<()>> {
-    loop {
-        ready!(tcp.poll_read_ready(cx))?;
-        let mut read = None;
-        let result = tcp.try_io(Interest::READABLE, || {
-            let (count, left) = receive(tcp, buf.initialize_unfilled())?;
-            read = Some(count);
-            // With this answer tokio waits for an event that came after the read began.
-            if count > 0 && left == Some(0) {
-                return Err(io::ErrorKind::WouldBlock.into());
-            }
-            Ok(())
-        });
-        if let Some(count) = read {
-            buf.advance(count);
-            return Poll::Ready(Ok(()));
-        }
-        match result {
-            Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
-                return Poll::Ready(Err(error));
-            }
-            _ => {}
-        }
-    }
-}
-
-/// From now on a read says how much is left. Returns whether the system can do that.
-fn count_left(tcp: &TcpStream) -> bool {
-    let on: libc::c_int = 1;
-    let size = libc::socklen_t::try_from(size_of_val(&on)).expect("four");
-    // SAFETY: the option takes one int, which outlives the call.
-    let result = unsafe {
-        let on = (&raw const on).cast();
-        libc::setsockopt(tcp.as_raw_fd(), libc::SOL_TCP, libc::TCP_INQ, on, size)
-    };
-    result == 0
-}
-
-/// Returns how much came, and how much is left if the system says so. An end counts as one byte.
-fn receive(tcp: &TcpStream, data: &mut [u8]) -> io::Result<(usize, Option<i32>)> {
-    const HEAD: usize = size_of::<libc::cmsghdr>();
-    let mut control = [0_u8; HEAD + 8];
-    let mut part = libc::iovec {
-        iov_base: data.as_mut_ptr().cast(),
-        iov_len: data.len(),
-    };
-    // SAFETY: all zeros is a valid value of this C struct.
-    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-    (message.msg_iov, message.msg_iovlen) = (&raw mut part, 1);
-    message.msg_control = control.as_mut_ptr().cast();
-    message.msg_controllen = control.len() as _;
-    let count = retried(|| {
-        // SAFETY: the message points to `data` and `control`, with their lengths, and both outlive
-        // the call.
-        let count = unsafe { libc::recvmsg(tcp.as_raw_fd(), &raw mut message, 0) };
-        usize::try_from(count).map_err(|_| io::Error::last_os_error())
-    })?;
-    // The option of the count is the only one that is on, so there is no other record.
-    let told = message.msg_controllen as usize >= HEAD + 4;
-    let left = control[HEAD..].first_chunk().filter(|_| told);
-    Ok((count, left.map(|left| i32::from_ne_bytes(*left))))
-}
-
 fn acknowledged(tcp: &TcpStream) -> bool {
-    // SAFETY: TIOCOUTQ writes one int.
-    unsafe { queued(tcp, libc::TIOCOUTQ) == Some(0) }
-}
-
-/// Whether bytes have arrived that nobody has read. A look at the bytes themselves would also take an
-/// error from the socket, which reports it only once.
-pub(crate) fn unread(tcp: &TcpStream) -> bool {
-    // SAFETY: FIONREAD writes one int.
-    unsafe { queued(tcp, libc::FIONREAD).is_some_and(|count| count > 0) }
-}
-
-/// # Safety
-///
-/// `queue` must be a request that writes one int.
-unsafe fn queued(tcp: &TcpStream, queue: libc::Ioctl) -> Option<libc::c_int> {
-    let mut count = 0;
-    // SAFETY: the caller vouches for the request, and tcp is borrowed for the call.
-    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), queue, &raw mut count) };
-    (result == 0).then_some(count)
+    let mut pending: libc::c_int = 0;
+    // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
+    let result = unsafe { libc::ioctl(tcp.as_raw_fd(), libc::TIOCOUTQ, &raw mut pending) };
+    result == 0 && pending == 0
 }
 
 /// The side whose TCP reports its connection as dead, and why.
@@ -982,13 +904,6 @@ impl Relay {
             return End::Finished;
         };
         let tls12 = b.tls12();
-        // Such a tunnel never rests, so nothing else finds what a read has left.
-        if rest.is_none_or(|rest| idle.is_some_and(|idle| idle <= rest)) {
-            // Not `socket`, as one of them may still have bytes that were read ahead. Below TLS nothing
-            // looks at the count.
-            up.counts = a.tcp().is_some_and(count_left);
-            down.counts = b.tcp().is_some_and(count_left);
-        }
         let mut down_first = false;
         // A tunnel may just have rested, and tokio has not looked at its sockets yet.
         let rest = rest.map(|rest| (Instant::now(), rest));

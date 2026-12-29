@@ -1060,3 +1060,54 @@ async fn bytes_behind_an_urgent_mark_do_not_wait_over_tls() {
     assert_eq!(&got, b"ab");
     assert!(start.elapsed() < IDLE);
 }
+
+/// Splicing never gets past the mark.
+#[tokio::test]
+async fn bytes_behind_an_urgent_mark_do_not_wait_after_a_lot_of_data() {
+    let ((mut client, near), (mut server, far)) = (pair().await, pair().await);
+    let activity = Arc::new(Activity::new());
+    tokio::spawn(async move {
+        let client = Tracked::new(near, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(far, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, None).await
+    });
+    let data = pattern(3 << 20, 5);
+    let sent = data.clone();
+    tokio::spawn(async move {
+        client.write_all(&sent).await.unwrap();
+        // The proxy has not seen the end of the data yet.
+        let socket = socket2::SockRef::from(&client);
+        socket.send_out_of_band(b"!").unwrap();
+        socket.send(b"behind").unwrap();
+        std::future::pending::<()>().await;
+    });
+    let mut got = vec![0; data.len() + 6];
+    let read = tokio::time::timeout(IDLE * 20, server.read_exact(&mut got));
+    read.await.expect("all of it arrives").unwrap();
+    assert!(got[..data.len()] == data && &got[data.len()..] == b"behind");
+}
+
+/// The mark is behind the head of the CONNECT, so tokio has already seen the only event.
+#[tokio::test]
+async fn bytes_behind_an_early_urgent_mark_do_not_wait() {
+    let ((client, mut near), (mut server, far)) = (pair().await, pair().await);
+    let data = pattern(40_000, 5);
+    let socket = socket2::SockRef::from(&client);
+    socket.send(b"head").unwrap();
+    socket.send_out_of_band(b"!").unwrap();
+    assert_eq!(socket.send(&data).unwrap(), data.len());
+    // tokio sees the event, and this read ends its effect.
+    sleep(IDLE / 10).await;
+    let mut head = [0; 8192];
+    assert_eq!(near.read(&mut head).await.unwrap(), 4);
+    let activity = Arc::new(Activity::new());
+    tokio::spawn(async move {
+        let client = Tracked::new(near, Side::Client, Arc::clone(&activity));
+        let server = Tracked::new(far, Side::Server, Arc::clone(&activity));
+        relay(client, server, &activity, None).await
+    });
+    let mut got = vec![0; data.len()];
+    let read = tokio::time::timeout(IDLE * 20, server.read_exact(&mut got));
+    read.await.expect("all of it arrives").unwrap();
+    assert!(got == data);
+}
