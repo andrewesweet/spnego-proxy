@@ -105,8 +105,7 @@ pub enum Phase {
     Dial
     Exchange
     Tunnel
-    /// `NEVER` until the first round of the end.
-    Cut { check_at: u64 }
+    Cut
     Queue
     Closing
 }
@@ -200,6 +199,7 @@ pub struct Session {
     setup: u64 = NEVER
     target: str = ""
     before_tunnel: u64 = 0
+    check_at: u64 = NEVER
     pub mark: u64
 }
 
@@ -240,7 +240,7 @@ pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> N
             .Exchange => s.on_exchange(cfg, stopping, now),
             .Tunnel => s.on_tunnel(now),
             .Queue => if stopping { .Ask(.Close(false)) } else { .Wait },
-            .Cut { .. } => .Wait,
+            .Cut => .Wait,
             .Closing => s.on_closing(),
         }
         match move turn {
@@ -255,7 +255,7 @@ pub fn Session.reads_client(s: Session) -> bool {
     if s.client.eof || s.client.broken { return false }
     match s.phase {
         .Head => s.client.piped == 0,
-        .Closing | .Cut { .. } => true,
+        .Closing | .Cut => true,
         .Queue => false,
         .Token | .Dial => false,
         .Exchange => !s.work[0].upload.done && !s.server.broken && s.client.rx.is_empty() && s.server.has_room(),
@@ -268,7 +268,7 @@ pub fn Session.reads_server(s: Session) -> bool {
     match s.phase {
         .Head => true,
         .Token | .Dial | .Closing | .Queue => false,
-        .Cut { .. } => s.server.is_open(),
+        .Cut => s.server.is_open(),
         .Exchange => (!s.answered || s.server.rx.is_empty()) && s.client_has_room(),
         .Tunnel => s.server.rx.is_empty() && s.client.has_room(),
     }
@@ -482,7 +482,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
         .Tunnel => cfg.idle_timeout.after(s.quiet_since()),
         .Closing => s.mark + (if s.work.is_empty() || s.connect_head || s.above || s.work[0].upload.stopped || (s.answered && !s.work[0].upload.done) { LINGER } else { SECOND }),
         .Queue => s.mark + 3 * SECOND,
-        .Cut { check_at } => return .Some(std.num.min(s.mark + LINGER, check_at)),
+        .Cut => return .Some(std.num.min(s.mark + LINGER, s.check_at)),
     }
     due = std.num.min(due, s.setup)
     if s.phase is .Exchange && s.client.stuck_since != NEVER { due = std.num.min(due, s.client.stuck_since + LINGER) }
@@ -502,7 +502,7 @@ pub fn Session.expire(mut s: Session, cfg: Config, now: u64) -> Need needs { Log
     }
     match s.phase {
         .Queue => s.refuse(.Full, now),
-        .Cut { .. } => return .Nothing,
+        .Cut => return .Nothing,
         .Head => {
             if s.client.rx.is_empty() { return .Close { reset: false } }
             Log.event(.Error, "failed to read request", [attr("error", "i/o timeout"), attr("client_addr", s.peer)])
@@ -1132,7 +1132,7 @@ fn Session.cut(mut s: Session, why: Ending, now: u64) {
     s.client.finish = false
     s.server.finish = false
     s.ending = why
-    s.phase = .Cut { check_at: NEVER }
+    s.phase = .Cut
     s.mark = now
 }
 
