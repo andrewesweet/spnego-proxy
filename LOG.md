@@ -1058,3 +1058,49 @@ Not worth a change:
 - `tunnelMemory.waiting` is set before all tests: a collection in the middle would disturb those
   that measure.
 - `forwardRequest`: a short helper of a few tests.
+
+## Round six
+
+Go had no gain in round five, so it only answers the ideas of the others and turns conventions into types.
+
+### A bound for slow clients
+
+A client that reads 32 KiB a second made the proxy hold 2 MiB: 1 MiB in the send buffer to the client
+and up to 1 MiB in the receive buffer from the server. Blood bounds the first with `TCP_NOTSENT_LOWAT`.
+Go does it now too, with a rule of its own:
+
+- After the first 256 KiB of an answer Go asks the socket once how much is unsent. Up to 64 KiB, the
+  client keeps up and has no bound. Shorter answers pay nothing.
+- Otherwise the socket takes new bytes only while less than 64 KiB is unsent.
+- A client that then takes 256 KiB within 0.1 s has no bound any more. A part of 512 KiB that takes
+  more than 0.4 s brings the bound back.
+- After the answer the bound goes.
+
+The first form set the bound on every large answer and took it away from quick clients. For the
+downloads of S3, which are 1 MiB long, that made 10.3 calls of `splice` for each one in place of 4.9,
+and 2.8 of `setsockopt` in place of 0.6. The form that asks has 4.8 and 0.8, and one `ioctl` more.
+
+The first answer of a connection takes the general path, and all slow clients of S6 are such ones, so
+the bound is in both paths.
+
+On the development machine the peak memory of S6 fell from 137 to 68 MiB, medians of eight pairs, one
+core. The p99 of the quick clients scattered from 0.7 to 7.8 ms there and says nothing. On the
+loopback interface the send buffer starts large, because its segments are. On a network with segments
+of 1,460 bytes it grows with the speed of the client, so the saving is smaller there.
+Tunnels have no bound yet.
+
+### Answers to the shared ideas
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| A session keeps its last request as a pattern, with gaps for values that change | No gain expected | Parsing and rewriting take 4 % of the CPU of S1max, so the best case is below the rule |
+| The key of the password from the library for TLS | Half of it applies | Go's `crypto/pbkdf2` and the function in gokrb5 both take 1.2 ms for a key, on the same SHA-1. But gokrb5 makes the key twice for each login. A branch of its own keeps the first one |
+| A bound for the unsent bytes of a slow client | Adopted | See above |
+| Field lines like in the last request are not parsed again, the date once a second | Had one half | The `Date` line is kept for a second. The other half is the first row of this table |
+| The same, compared line by line | Not taken | Blood lost time with it |
+| A new connection wakes one loop and not all | Had it | One goroutine accepts and hands each client to the next loop |
+| `io_uring` with one call for each batch | Not taken | Rust's toy showed no gain over epoll |
+| Accepted sockets inherit their options | Had it | Round three |
+| Ask with `poll` before `accept` | Not taken | An `accept` that finds nobody costs 1.9 us here and a `poll` 0.2. That is less than 1 % of a tunnel |
+| One `getrandom` for a token | Had it | One read of 20 bytes gives the confounder and the sequence number |
+| A loop takes waiting clients in step with its other work | Had it in another form | The clients come from a goroutine of their own, and the loop admits them in each turn. The lab saw no late CONNECT |
