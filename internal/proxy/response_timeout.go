@@ -28,6 +28,8 @@ type responseConn struct {
 	bodyBegun    atomic.Bool
 	sentAt       atomic.Pointer[time.Time]
 	reads        readStop
+
+	mayGrow bool // the receive buffer, because the client took a large answer quickly
 }
 
 func newResponseConn(conn net.Conn, timeout time.Duration) *responseConn {

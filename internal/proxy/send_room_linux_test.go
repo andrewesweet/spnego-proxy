@@ -44,10 +44,33 @@ func setUnsentRoom(t *testing.T, conn *net.TCPConn, room int32) {
 	}
 }
 
+func bufferHeld(t *testing.T, conn net.Conn) (held bool, waiting int) {
+	t.Helper()
+	raw, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lock int
+	var errLock, errWaiting error
+	if err := raw.Control(func(fd uintptr) {
+		lock, errLock = unix.GetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_BUF_LOCK)
+		waiting, errWaiting = unix.IoctlGetInt(int(fd), unix.SIOCINQ)
+	}); err != nil || errWaiting != nil {
+		t.Fatal(err, errWaiting)
+	}
+	if errLock != nil {
+		t.Skip("this kernel cannot hold a receive buffer")
+	}
+	return lock&unix.SOCK_RCVBUF_LOCK != 0, waiting
+}
+
 func TestSendRoomFollowsTheClient(t *testing.T) {
 	_, conn := tcpPair(t)
 	defer conn.Close() //nolint:errcheck // nothing was sent
-	r := newSendRoom(conn)
+	_, far := tcpPair(t)
+	defer far.Close() //nolint:errcheck // nothing was sent
+	server := newResponseConn(far, 0)
+	r := newSendRoom(conn, server)
 	const bound, free = leastSendRoom, 300_000
 	setUnsentRoom(t, conn, free)
 	for _, step := range []struct {
@@ -55,24 +78,53 @@ func TestSendRoomFollowsTheClient(t *testing.T) {
 		part int
 		took time.Duration
 		want int
+		held bool
 	}{
-		{"a first part that is sent", quickPart, 0, free},
-		{"a slow part", spliceBodySize, 2 * slowTake, bound},
-		{"a part at a middling speed", quickPart, (quickTake + slowTake) / 2, bound},
-		{"half a part", quickPart / 2, 0, bound},
-		{"a part whose halves were quick and slow", quickPart / 2, 2 * slowTake, bound},
-		{"a quick part", quickPart, quickTake / 2, free},
-		{"a middling part without a bound", spliceBodySize, (quickTake + slowTake) / 2, free},
-		{"a slow part without a bound", spliceBodySize, 2 * slowTake, bound},
+		{"half a first part", quickPart / 2, 0, free, true},
+		{"a first part that is sent", quickPart / 2, 0, free, false},
+		{"a slow part", spliceBodySize, 2 * slowTake, bound, true},
+		{"a part at a middling speed", quickPart, (quickTake + slowTake) / 2, bound, true},
+		{"half a part", quickPart / 2, 0, bound, true},
+		{"a part whose halves were quick and slow", quickPart / 2, 2 * slowTake, bound, true},
+		{"a quick part", quickPart, quickTake / 2, free, false},
+		{"a middling part without a bound", spliceBodySize, (quickTake + slowTake) / 2, free, false},
+		{"a slow part without a bound", spliceBodySize, 2 * slowTake, bound, true},
 	} {
-		r.wrote(step.part, step.took)
+		r.wrote(step.part, time.Now().Add(-step.took))
 		if got, _ := unsentRoom(t, conn); got != step.want {
 			t.Errorf("after %s the limit is %d, want %d", step.name, got, step.want)
 		}
+		if held, _ := bufferHeld(t, far); held != step.held {
+			t.Errorf("after %s the receive buffer is held: %v", step.name, held)
+		}
 	}
-	r.limit(false)
+	r.end()
 	if got, _ := unsentRoom(t, conn); got != free {
 		t.Errorf("after the answer the limit is %d, want %d", got, free)
+	}
+	if held, _ := bufferHeld(t, far); held {
+		t.Error("after the answer the receive buffer is still held")
+	}
+	newSendRoom(conn, server)
+	if held, _ := bufferHeld(t, far); held {
+		t.Error("the next answer to a quick client holds the receive buffer again")
+	}
+}
+
+func TestFarServerMayFillItsWindow(t *testing.T) {
+	_, conn := tcpPair(t)
+	defer conn.Close() //nolint:errcheck // nothing was sent
+	_, far := tcpPair(t)
+	defer far.Close() //nolint:errcheck // nothing was sent
+	r := newSendRoom(conn, newResponseConn(&upstreamTLSConn{transport: &tunnelConn{Conn: far}}, 0))
+	if held, _ := bufferHeld(t, far); !held {
+		t.Error("the receive buffer of a TLS connection is not held")
+	}
+	r.wrote(1, time.Now())
+	r.wroteAt = r.wroteAt.Add(-2 * farServer)
+	r.wrote(1, time.Now())
+	if held, _ := bufferHeld(t, far); held {
+		t.Error("the receive buffer is held, but the proxy waits for the server")
 	}
 }
 
@@ -102,7 +154,7 @@ func TestSlowClientHoldsLittle(t *testing.T) {
 			go func() { _, _ = server.Write(make([]byte, body)) }()
 			done := make(chan bool, 1)
 			go func() { done <- relay(near, far) }()
-			part, most, room := make([]byte, 8<<10), 0, 0
+			part, most, room, mostWaiting, held := make([]byte, 8<<10), 0, 0, 0, false
 			for range 20 {
 				if _, err := io.ReadFull(client, part); err != nil {
 					t.Fatal(err)
@@ -111,6 +163,9 @@ func TestSlowClientHoldsLittle(t *testing.T) {
 				var unsent int
 				room, unsent = unsentRoom(t, near)
 				most = max(most, unsent)
+				var waiting int
+				held, waiting = bufferHeld(t, far)
+				mostWaiting = max(mostWaiting, waiting)
 			}
 			if limit := spliceBodySize + 2*leastSendRoom; most == 0 || most > limit {
 				t.Errorf("up to %d bytes wait in the socket, want at most %d", most, limit)
@@ -118,12 +173,18 @@ func TestSlowClientHoldsLittle(t *testing.T) {
 			if room != leastSendRoom {
 				t.Errorf("the socket takes bytes below %d unsent, want %d", room, leastSendRoom)
 			}
+			if name != "not spliced" && (!held || mostWaiting > quickPart) { // its connection hides the socket
+				t.Errorf("the receive buffer is held: %v, with up to %d bytes", held, mostWaiting)
+			}
 			_ = near.SetWriteDeadline(time.Now())
 			if <-done {
 				t.Error("the answer is complete, but the client did not read it")
 			}
 			if room, _ := unsentRoom(t, near); room != own {
 				t.Errorf("after the answer the limit is %d, want %d", room, own)
+			}
+			if held, _ := bufferHeld(t, far); held {
+				t.Error("after the answer the receive buffer is still held")
 			}
 		})
 	}

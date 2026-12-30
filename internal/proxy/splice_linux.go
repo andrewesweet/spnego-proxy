@@ -197,7 +197,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration, room *sendRoo
 			}
 			n -= int64(given)
 		}
-		room.wrote(taken, time.Since(start))
+		room.wrote(taken, start)
 	}
 	return 0, nil
 }
