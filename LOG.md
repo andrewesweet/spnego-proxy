@@ -1174,7 +1174,8 @@ already, or a count put them below the rule of 3 %.
 What kept S6 at 88 MiB was the socket from the server. It grew to about 1 MiB for each slow client
 while the first part of an answer went out. Go now sets `SO_BUF_LOCK` on that socket before the first
 part and lets go when the client proves quick, and at the end of each answer. It also lets go if the
-proxy waits 5 ms for the server before it has asked the client's socket. That socket then stays free.
+proxy waits 5 ms for the server before it has asked the client's socket. If the client then proves
+slow, the hold comes back.
 
 In the filter race on the laptop, 12 blocks, the peak of S6 fell to 0.373 [0.370, 0.377]. No other
 metric moved with an interval that excludes 1. S2 CPU on two cores was wide, 1.051 [0.984, 1.079]. The
@@ -1301,3 +1302,23 @@ Both were there in Go, and round five passes the same tests.
   behind it looked silent. Go now looks at the next byte, and that look passes over the urgent one.
 
 After either, the rest of the answer has no bound.
+
+### Repairs after the review
+
+Astra found eight faults in this exchange. Each repair of the code has a test that was red before.
+
+- **A crash.** The event loop could send only a part of a request without a body. The rest then went out
+  as an upload that had no record of a body, and the proxy ended with a nil pointer. The repair of the
+  answers after an upload had brought this in.
+- **A lost time limit.** The timer that ends the hold looked up the socket of the server through a
+  function that also sets its read deadline. So it could remove or shorten the limit for a silent server
+  while the proxy waited. The socket is now looked up once, before the answer.
+- **A bound that outlived `-response-timeout`.** With a limit of 5 s the second answer of a client that
+  reads it first came too late. The bound now ends after a third of that limit, if that is below 8 s.
+- **No `TCP_INFO`.** Where the kernel gives none, the bound stood for ever. It now ends after 8 s.
+- **Locks of a dialer.** The hold wiped a lock that a dialer had set on the buffers. It keeps them now.
+- Two tests and two sentences here and in the README were wrong.
+
+One cost stays. A client that takes a little of the first answer again and again, but wants the second
+one first, waits for it until the first has gone through. Without a bound the sockets take up to a few MiB
+of the first at once. A larger answer had this cost before too.
