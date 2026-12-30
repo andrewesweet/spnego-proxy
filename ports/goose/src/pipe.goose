@@ -8,7 +8,9 @@ import tls;
 namespace pipe;
 
 // A pipe of this loop. The process stays below half of what Linux gives a user.
-const SIZE = 262144;
+// Large ones save calls, and a loop that has none free copies.
+const SIZE = 1048576;
+const FEWEST = 8;
 const PAGES = 8192;
 const PAGE = 4096;
 // So many bytes at once make a direction bulky.
@@ -16,6 +18,9 @@ const GLANCE = 16384;
 const SPLICE = 3;       // SPLICE_F_MOVE | SPLICE_F_NONBLOCK
 
 var free: i64[>..<] = [];
+
+// The pipes of each loop.
+fn count_for(loops: i64) -> i64 { clamp(PAGES / (SIZE / PAGE * loops), FEWEST, conn::PIPES) }
 
 // The bytes that each pipe may hold, a power of two.
 fn size_for(pipes: i64) -> i64 {
