@@ -79,7 +79,7 @@ func TestSendRoomFollowsTheClient(t *testing.T) {
 func TestSlowClientHoldsLittle(t *testing.T) {
 	const body = 16 << 20
 	fast := func(client net.Conn, server *responseConn) bool {
-		return (&ClientSession{conn: client, proxyConn: server}).finishFastResponse(nil, body)
+		return (&ClientSession{conn: client, proxyConn: server}).finishFastResponse(nil, body, false)
 	}
 	for name, relay := range map[string]func(client net.Conn, server *net.TCPConn) bool{
 		"spliced": func(client net.Conn, server *net.TCPConn) bool { return fast(client, newResponseConn(server, 0)) },
