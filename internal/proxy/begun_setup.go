@@ -33,8 +33,8 @@ func (c brokenConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
-func (b *begunSetup) expectAnswer(reader *headReader, server *responseConn) {
-	if reader.src.pushed = b.answerStart; len(b.answerStart) == 0 {
+func (b *begunSetup) expectAnswer(server *responseConn) {
+	if server.reader.src.pushed = b.answerStart; len(b.answerStart) == 0 {
 		server.waitBegan = b.sentAt
 	}
 }

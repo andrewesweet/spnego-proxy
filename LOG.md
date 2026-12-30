@@ -1004,43 +1004,48 @@ The clean-up of the comments left places where the code is surprising. They fell
    and noticed 51. The other 50 have a test now, which fails when the rule is broken, but for three
    that are named below.
 2. A poor name or a bare number. These are renamed. The program has the same instructions.
-3. A rule that hangs on the order of statements or on a convention. The plan is below. None of it is
-   built.
+3. A rule that hangs on the order of statements or on a convention. Most of these are types or
+   functions now. The list is below.
 4. Not worth a change. The reasons are at the end.
 
-The plan for the third group. A change marked "hot" is on the path of each request, each set-up or
-each transfer, and has to go through a race of its own.
+The third group, off the hot path:
 
-- A read may not wait past a cut (`idleCopy`, `tunnelConn.Read`, `responseConn.Read`, `cut`,
-  `abortRead`). A small package holds the connection and its flag, and offers only `Arm` and `Cut`.
-  Nobody outside can set a deadline without the second look. Hot in the general path, not in the
-  event loop.
-- The fields of `tunnelLoop` belong either to its goroutine or to its lock. `run` makes a value of
-  its own for the first kind, which `join` never sees. The second kind goes behind the lock type
-  below. Hot.
-- A tunnel in the loop is in a set-up, serves requests or is open. One field with one of three types
-  replaces `setup`, `relay` and `left`. The end takes the slot out of the tunnel, so that a second
-  end has nothing to give. Hot.
-- `beginSetup` returns a value that says who owns the client now, and not a `bool`. Hot.
-- State behind a lock (`tokenMint` and the tickets, `upload`, `setupContext`, `closingLog`): a type
-  `guarded[T]` gives its value only to a function that runs under the lock. Hot for the tickets.
-- `parseSentHeadInPlace` works on a copy. Until then no test can hold the rule that nobody reads the
-  head later. No test failed when the head was wiped, so today nobody does. This costs one
-  allocation for each request whose answer leaves the fast path. Not hot in the benchmarks.
-- One function attaches, flushes, detaches and releases a `responseBuffer`, and `responseConn` has
-  no public field for it. Hot in the general path.
+- `parseSentHead` works on a copy of the head. Until then no test could hold the rule that nobody
+  reads the head later. This costs one allocation for each request whose answer leaves the fast path.
 - `Serve` gets its `WaitGroup` from a channel on which the accept loop sends it as its last step.
-  Not hot.
-- `joinGroup` returns a token, and `newTunnel` asks for it. Hot.
-- `sendIfSilent` returns the time at which the wait began, and the first read takes it as a
-  parameter. The field `waitBegan` goes. Hot.
-- `serveAlone` and `closingLog` end a tunnel with the same function: line, buffers, group, done.
-  Hot.
-- `upload.settle` returns one of four outcomes, and the flags go. Hot.
-- `ClientSession` holds the kept connection and its reader as one value. Hot, no cost expected.
-- `splicer` returns a `filledPipe`, which only `give` and `discard` take. Hot for large transfers.
-- `tunnelConn.kept` is a type with three states, and not a slice that is nil or empty. Not hot.
-- The flags of `ticketAttempt` about the password become one verdict. Not hot.
+- `tunnelConn.kept` is a `keptBytes`, and not a slice that is nil or empty.
+- The four flags of `ticketAttempt` about the password are one `passwordVerdict`.
+
+On the general path, or once for each tunnel:
+
+- `readStop` arms a read and stops it. No read can set its deadline without the second look at the
+  flag. The three reads that did this by hand use it.
+- `responseConn.writeBuffered` attaches, flushes, detaches and releases a response buffer.
+- `tunnel.end` ends a tunnel: line, group, session slot, done. `serveAlone` and `closingLog` use it.
+- `guarded[T]` gives its value only with the lock taken. It holds the outcome of a set-up, the upload
+  beside an answer, the waiting log lines and the shared state of a loop.
+- `filledPipe` holds a pipe and the number of bytes in it. One place decides whether the pipe may be
+  used again. The splicer and the event loop use it.
+
+On the hot path:
+
+- `responseConn` has its own reader. A session cannot keep the reader of another connection.
+- `loopRun` is the state of a loop's goroutine. A `join` from outside sees only `tunnelLoop`.
+- A tunnel in the loop has one phase: a set-up, a relay or an open tunnel. It has none after its end.
+  A second end panics, and does not free the slot of another tunnel.
+
+Left out, because the code would be longer and no mistake would be ruled out:
+
+- `beginSetup` still returns a `bool`. It has one caller, and a name for each of the two values says
+  no more than that caller does.
+- `joinGroup` returns no token for `newTunnel`. A proxy without a group is valid, so the token could
+  be nil, and nobody would notice that it is missing. A tunnel in the loop exists before its group.
+- `upload.settle` still returns an error. The upload may go on after it, beside the answer, so
+  `finishUpload` has to ask for the state again, whatever `settle` says.
+- `Gokrb5TokenProvider` has no `guarded` state. `grant` and `admit` give the lock back in the middle
+  and take it again, so they would hold the value without the lock.
+- `sendIfSilent` still leaves its time in `waitBegan`. The first read comes through a `bufio.Reader`,
+  which passes no parameter on. The time would be a field in any case.
 
 Not worth a change:
 
@@ -1058,3 +1063,102 @@ Not worth a change:
 - `tunnelMemory.waiting` is set before all tests: a collection in the middle would disturb those
   that measure.
 - `forwardRequest`: a short helper of a few tests.
+
+## Round six
+
+Go had no gain in round five, so it answers the ideas of the others and turns conventions into types.
+
+### A bound for slow clients
+
+A client that reads 32 KiB a second made the proxy hold 2 MiB: 1 MiB in the send buffer to the client
+and up to 1 MiB in the receive buffer from the server. Blood bounds the first with `TCP_NOTSENT_LOWAT`.
+Go does it now too, with a rule of its own:
+
+- After the first part of an answer, 256 to about 768 KiB, Go asks the socket once how much is unsent.
+  Up to 64 KiB, the client keeps up and has no bound. Answers below 256 KiB pay nothing.
+- Otherwise the socket takes new bytes only while less than 64 KiB is unsent. What it holds already
+  stays there until the client reads it.
+- A client that then takes 256 KiB within 0.1 s has no bound any more. A part of 512 KiB that takes
+  more than 0.4 s brings the bound back.
+- After the answer the socket gets the limit back that it had before.
+- An answer to a request with a body has no bound. The client may still send that body and read nothing
+  until it is done, and then only a deep socket keeps both sides going.
+
+The first form set the bound on every large answer and took it away from quick clients. For the
+downloads of S3, which are 1 MiB long, that made 10.3 calls of `splice` for each one in place of 4.9,
+and 2.8 of `setsockopt` in place of 0.6. The form that asks has 4.8 and 0.8, and one `ioctl` more.
+
+The first answer of a connection takes the general path, and all slow clients of S6 are such ones, so
+the bound is in both paths.
+
+On the development machine the peak memory of S6 fell from 137 to 68 MiB, medians of eight pairs, one
+core. The p99 of the quick clients scattered from 0.7 to 7.8 ms there and says nothing. On the
+loopback interface the send buffer starts large, because its segments are. On a network with segments
+of 1,460 bytes it grows with the speed of the client, so the saving is smaller there.
+Tunnels have no bound yet.
+
+In the filter race on the laptop, 12 blocks, the peak fell from 139 to 88 MiB: 0.629 [0.627, 0.630].
+S3 was at 1.011 for downloads and 1.014 for uploads, and S1max at 0.997.
+
+What keeps Go at 88 MiB is the other side: the socket from the server still takes about 1 MiB for each
+of the 64 slow clients, 59 of 80 MiB on the development machine. Go does not bound that receive buffer.
+
+### The key of a login
+
+gokrb5 derived the key of the password twice for each login: once for the proof, and once to open the
+reply. PBKDF2 takes 1.2 ms for a key. Go now tries the key of the proof on the reply first, and gives
+it to gokrb5 in a keytab if it fits. Otherwise the password goes to gokrb5 as before, so a KDC that
+changes salt or type between its two answers still works.
+
+`startup_ms` in S8 on the development machine, medians of three runs with 12, 20 and 20 pairs:
+
+| Run | Before | After |
+| --- | --- | --- |
+| 1 | 11.5 | 10.2 |
+| 2 | 10.2 | 8.8 |
+| 3 | 9.9 | 8.0 |
+
+In the filter race on the laptop, 12 blocks, start-up fell from 18.5 to 17.3 ms: 0.934 [0.928, 0.942].
+S1 CPU was at 0.994, S1max at 0.999 and S2 CPU at 1.017 [1.008, 1.033].
+
+### Conventions as types, the race
+
+The changes are listed above. In the same race all of them together were at 1.001 for S1 CPU, 0.998
+for S1max and 1.002 for S2 CPU, so none had to go.
+
+### What `master` should take
+
+| Commit | On `master` |
+| --- | --- |
+| One key for each login, `3a640ad` | Applies as it is |
+| A response buffer attached and released in one function, `ced2c4d` | Applies as it is, simpler |
+| Each test waits for its server, `a247ff2` | Applies as it is |
+| One verdict on the password, `5bdd15a` | Safer. Only a test conflicts |
+| A sent head read from a copy, `e367328` | Safer. Only the part in `fast_relay.go` |
+| The accept loop gives its clients away, `926311b` | Safer. By hand, the loop is a simpler one there |
+| Stop and arm of a read in one type, `6fe37ea` | Safer. By hand in `connect.go` and `tunnel_write.go` |
+| A filled pipe goes back only empty, `7d07455` | Safer. Only the splicer |
+| A server connection with its own reader, `0b8dfbb` | Simpler. By hand, without the parts of the event loop |
+
+The bound for slow clients (`d36fef1` and its fix) could follow. It conflicts in the splicer and needs
+`socketOption` and `tcpPair`, which `master` lacks. It is a change in behaviour, so it needs a decision
+of its own.
+
+Not for `master`: state behind its lock (`a645615`), because only the upload would use the type there,
+and all that concerns the event loop.
+
+### Answers to the shared ideas
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| A session keeps its last request as a pattern, with gaps for values that change | No gain expected | Parsing and rewriting take 4 % of the CPU of S1max, so the best case is below the rule |
+| The key of the password from the library for TLS | Half of it applies | Go's `crypto/pbkdf2` and the function in gokrb5 both take 1.2 ms for a key, on the same SHA-1. But gokrb5 makes the key twice for each login. It keeps the first one now, see above |
+| A bound for the unsent bytes of a slow client | Adopted | See above |
+| Field lines like in the last request are not parsed again, the date once a second | Had one half | The `Date` line is kept for a second. The other half is the first row of this table |
+| The same, compared line by line | Not taken | Blood lost time with it |
+| A new connection wakes one loop and not all | Had it | One goroutine accepts and hands each client to the next loop |
+| `io_uring` with one call for each batch | Not taken | Rust's toy showed no gain over epoll |
+| Accepted sockets inherit their options | Had it | Round three |
+| Ask with `poll` before `accept` | Not taken | An `accept` that finds nobody costs 1.9 us here and a `poll` 0.2. That is less than 1 % of a tunnel |
+| One `getrandom` for a token | Had it | One read of 20 bytes gives the confounder and the sequence number |
+| A loop takes waiting clients in step with its other work | Had it in another form | The clients come from a goroutine of their own, and the loop admits them in each turn. The lab saw no late CONNECT |

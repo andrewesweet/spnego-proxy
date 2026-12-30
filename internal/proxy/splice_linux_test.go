@@ -38,13 +38,13 @@ func TestSplicerClosesDirtyPipe(t *testing.T) {
 	if _, err := s.give(); err == nil {
 		t.Fatal("no error from a closed connection")
 	}
-	pipe := s.pipe
-	s.discard()
+	pipe := s.pipe.splicePipe
+	s.pipe.discard()
 	if open := openPipeEnds(pipe); open != 0 {
 		t.Errorf("%d ends of the pipe are still open", open)
 	}
-	if s.inPipe != 0 {
-		t.Errorf("still holds %d bytes", s.inPipe)
+	if s.pipe.left != 0 {
+		t.Errorf("still holds %d bytes", s.pipe.left)
 	}
 }
 
@@ -59,18 +59,18 @@ func closeSparePipes() {
 	}
 }
 
-func fullPipe(t *testing.T) (p splicePipe, held int) {
+func fullPipe(t *testing.T) filledPipe {
 	t.Helper()
 	closeSparePipes()
 	p, err := getSplicePipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	held, err = syscall.Write(p.w, make([]byte, splicePipeSize))
+	held, err := syscall.Write(p.w, make([]byte, splicePipeSize))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return p, held
+	return filledPipe{p, held}
 }
 
 func TestPipeWithBytesIsNoSparePipe(t *testing.T) {
@@ -89,19 +89,19 @@ func TestPipeWithBytesIsNoSparePipe(t *testing.T) {
 			t.Fatal(err)
 		}
 		s := newSplicer(raw, raw)
-		s.pipe, s.inPipe = fullPipe(t)
-		defer s.discard()
+		s.pipe = fullPipe(t)
+		defer s.pipe.discard()
 		if n, err := s.give(); n == 0 || err != nil {
 			t.Fatalf("gave %d bytes, %v", n, err)
 		}
-		if s.inPipe == 0 || len(sparePipes) > 0 {
-			t.Errorf("%d bytes left, %d spare pipes", s.inPipe, len(sparePipes))
+		if s.pipe.left == 0 || len(sparePipes) > 0 {
+			t.Errorf("%d bytes left, %d spare pipes", s.pipe.left, len(sparePipes))
 		}
 	})
 	t.Run("loop", func(t *testing.T) {
 		h := &loopHalf{transfer: new(transfer)}
-		h.pipe, h.piped = fullPipe(t)
-		pipe := h.pipe
+		h.pipe = fullPipe(t)
+		pipe := h.pipe.splicePipe
 		h.drop()
 		if open := openPipeEnds(pipe); open > 0 || len(sparePipes) > 0 {
 			t.Errorf("%d ends of the pipe are open, %d spare pipes", open, len(sparePipes))

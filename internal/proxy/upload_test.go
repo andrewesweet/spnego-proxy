@@ -255,7 +255,7 @@ func TestUploadRefusedWithoutRoomForAnAlert(t *testing.T) {
 	}
 	tc.transport.keepRecords()
 	_ = peer.SetWriteDeadline(time.Now())
-	if err := <-written; err != errUploadStopped || !tc.transport.hasKept() { //nolint:errorlint // it is not wrapped
+	if err := <-written; err != errUploadStopped || !tc.transport.kept.any() { //nolint:errorlint // it is not wrapped
 		t.Fatalf("the stopped write gave %v", err)
 	}
 	_ = peer.SetWriteDeadline(time.Time{})

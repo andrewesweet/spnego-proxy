@@ -30,7 +30,7 @@ type loopSetup struct {
 func (u *loopSetup) hasRequest() bool { return u.fast.out != nil }
 
 func (u *loopSetup) waitsUnder(ctx context.Context) bool {
-	return u != nil && !u.hasRequest() && u.ctx == ctx
+	return !u.hasRequest() && u.ctx == ctx
 }
 
 func setUpTunnels(cfg *Config) bool {
@@ -53,26 +53,26 @@ func (l *tunnelLoop) joinClient(ctx context.Context, client *loopSocket, cfg *Co
 	}
 	t := &tunnel{force: cfg.force, place: place}
 	t.halves[0].src, t.halves[1].dst = client, client
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	t.loop = loopTunnel{slot: l.takeSlot(t), fds: [2]int32{client.number(), -1}, done: done, setup: u}
+	s := l.shared.lock()
+	defer l.shared.unlock()
+	t.loop = loopTunnel{slot: s.takeSlot(t), fds: [2]int32{client.number(), -1}, done: done, phase: u}
 	if l.control(syscall.EPOLL_CTL_ADD, t, 0, epollIn) != nil {
-		l.freeSlot(t)
+		s.freeSlot(t)
 		return false
 	}
-	l.joined = append(l.joined, t)
-	l.watchForce(t.force)
-	l.watchForce(ctx)
+	s.joined = append(s.joined, t)
+	l.watchForce(t.force, s)
+	l.watchForce(ctx, s)
 	if !u.stepEnds.IsZero() {
-		l.wakeBy(u.stepEnds)
+		l.wakeBy(s, u.stepEnds)
 	}
 	return true
 }
 
-func (l *tunnelLoop) readRequest(t *tunnel) {
-	u, client := t.loop.setup, t.halves[0].src.(*loopSocket)
+func (l *loopRun) readRequest(t *tunnel, u *loopSetup) {
+	client := t.halves[0].src.(*loopSocket)
 	if u.over(time.Now()) {
-		l.handBack(t)
+		l.handBack(t, u)
 		return
 	}
 	got, errno := l.readOnce(client.fd)
@@ -82,33 +82,33 @@ func (l *tunnelLoop) readRequest(t *tunnel) {
 		return
 	case errno != 0:
 		u.readErr = client.opError("read", errno)
-		l.handBack(t)
+		l.handBack(t, u)
 		return
 	case len(got) == 0:
-		l.abandon(t)
+		l.abandon(t, u)
 		return
 	}
 	if u.ctx.Err() != nil {
-		l.abandon(t)
+		l.abandon(t, u)
 		return
 	}
 	t.halves[0].readable = len(got) == len(*l.buf) || t.halves[0].readToEnd
 	head := headEnd(got)
 	if !isConnectHead(got[:head]) || !rewriteRequest(u.cfg, got[:head], &u.fast) {
 		u.fromClient = bytes.Clone(got)
-		l.handBack(t)
+		l.handBack(t, u)
 		return
 	}
 	u.fromClient = bytes.Clone(got[head:])
 	u.start = time.Now()
-	if !l.beginSetup(t) {
+	if !l.beginSetup(t, u) {
 		u.fast.release()
 		u.fromClient = bytes.Clone(got)
-		l.handBack(t)
+		l.handBack(t, u)
 	}
 }
 
-func (l *tunnelLoop) readOnce(fd int) ([]byte, syscall.Errno) {
+func (l *loopRun) readOnce(fd int) ([]byte, syscall.Errno) {
 	if l.buf == nil {
 		l.buf = copyBufPool.Get().(*[]byte)
 	}
@@ -116,8 +116,7 @@ func (l *tunnelLoop) readOnce(fd int) ([]byte, syscall.Errno) {
 	return (*l.buf)[:n], errno
 }
 
-func (l *tunnelLoop) beginSetup(t *tunnel) bool {
-	u := t.loop.setup
+func (l *loopRun) beginSetup(t *tunnel, u *loopSetup) bool {
 	upstream, _ := plainUpstream(u.cfg)
 	grant, ok := readyGrant(u.cfg.Provider)
 	if !ok {
@@ -127,7 +126,7 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 	if limit := u.cfg.TunnelSetupTimeout; limit > 0 {
 		u.setupEnds = u.start.Add(limit)
 		if !time.Now().Before(u.setupEnds) {
-			l.handBack(t)
+			l.handBack(t, u)
 			return true
 		}
 	}
@@ -138,7 +137,7 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 	if group := u.cfg.tunnels; group != nil {
 		if !group.TryRLock() {
 			_ = socket.Close()
-			l.abandon(t)
+			l.abandon(t, u)
 			return true
 		}
 		t.group = group
@@ -153,7 +152,7 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 		t.halves[0].wantsRoom = true
 	}
 	if u.failed() {
-		l.handBack(t)
+		l.handBack(t, u)
 		return true
 	}
 	if l.control(syscall.EPOLL_CTL_ADD, t, 1, events) != nil {
@@ -161,7 +160,7 @@ func (l *tunnelLoop) beginSetup(t *tunnel) bool {
 			_ = socket.Close()
 			u.socket, u.dialing = nil, time.Time{}
 		}
-		l.handBack(t)
+		l.handBack(t, u)
 		return true
 	}
 	l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
@@ -224,18 +223,17 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
-func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
-	u := t.loop.setup
+func (l *loopRun) setUp(t *tunnel, u *loopSetup, side int, events uint32) {
 	if !u.hasRequest() {
-		l.readRequest(t)
-		if t.loop.left {
+		l.readRequest(t, u)
+		if t.loop.left() {
 			return
 		}
 	}
 	if side == 0 {
 		// epoll is edge-triggered here and does not report this again.
 		if events&epollGone != 0 && socketAborted(t.halves[0].src, true) {
-			l.abandon(t)
+			l.abandon(t, u)
 		}
 		return
 	}
@@ -244,12 +242,12 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 			return
 		}
 		if u.over(time.Now()) {
-			l.expireOne(t)
+			l.expireOne(t, u)
 			return
 		}
 		u.send()
 		if u.failed() {
-			l.handBack(t)
+			l.handBack(t, u)
 			return
 		}
 		if u.sent {
@@ -266,7 +264,7 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 		return
 	case errno != 0:
 		u.readErr = u.socket.opError("read", errno)
-		l.handBack(t)
+		l.handBack(t, u)
 		return
 	}
 	head := headEnd(got)
@@ -276,19 +274,18 @@ func (l *tunnelLoop) setUp(t *tunnel, side int, events uint32) {
 		if !late {
 			u.answerStart = bytes.Clone(got)
 		}
-		l.handBack(t)
+		l.handBack(t, u)
 		return
 	}
 	t.halves[1].readable = len(got) == len(*l.buf) || t.halves[1].readToEnd
-	l.openTunnel(t, reply, got[head:])
+	l.openTunnel(t, u, reply, got[head:])
 }
 
 func (u *loopSetup) over(now time.Time) bool { return !u.stepEnds.IsZero() && !now.Before(u.stepEnds) }
 
-func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
-	u := t.loop.setup
+func (l *loopRun) openTunnel(t *tunnel, u *loopSetup, reply, early []byte) {
 	l.setups.remove(t)
-	t.loop.setup = nil
+	t.loop.phase = openPhase{}
 	u.fast.release()
 	tunnelMemory.changed()
 	t.clock = newTunnelClock(u.cfg.IdleTimeout)
@@ -303,8 +300,7 @@ func (l *tunnelLoop) openTunnel(t *tunnel, reply, early []byte) {
 	l.advance(t)
 }
 
-func (l *tunnelLoop) abandon(t *tunnel) {
-	u := t.loop.setup
+func (l *loopRun) abandon(t *tunnel, u *loopSetup) {
 	l.setups.remove(t)
 	u.fast.release()
 	_ = t.halves[0].src.Close()
@@ -317,8 +313,7 @@ func (l *tunnelLoop) abandon(t *tunnel) {
 	t.loop.done()
 }
 
-func (l *tunnelLoop) handBack(t *tunnel) {
-	u := t.loop.setup
+func (l *loopRun) handBack(t *tunnel, u *loopSetup) {
 	l.setups.remove(t)
 	_ = l.control(syscall.EPOLL_CTL_DEL, t, 0, 0)
 	if u.socket != nil {
@@ -387,22 +382,22 @@ func (u *loopSetup) releasePeer() {
 	u.peer = peer
 }
 
-func (l *tunnelLoop) expire(now time.Time) {
+func (l *loopRun) expire(now time.Time) {
 	l.nextSetupEnd = time.Time{}
 	var next *tunnel
 	for t := l.setups.head; t != nil; t = next {
 		next = t.loop.next
-		if u := t.loop.setup; u.over(now) {
-			l.expireOne(t)
+		if u := t.loop.phase.(*loopSetup); u.over(now) {
+			l.expireOne(t, u)
 		} else {
 			l.nextSetupEnd = earlier(l.nextSetupEnd, u.stepEnds)
 		}
 	}
 }
 
-func (l *tunnelLoop) expireOne(t *tunnel) {
-	if u := t.loop.setup; u.hasRequest() && !u.connecting && !u.sent {
+func (l *loopRun) expireOne(t *tunnel, u *loopSetup) {
+	if u.hasRequest() && !u.connecting && !u.sent {
 		u.sent, u.sendErr = true, os.ErrDeadlineExceeded
 	}
-	l.handBack(t)
+	l.handBack(t, u)
 }

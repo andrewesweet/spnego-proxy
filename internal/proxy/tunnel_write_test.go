@@ -215,8 +215,9 @@ func (c *writeDuringWrite) Write(p []byte) (int, error) {
 
 func TestKeptBytesGoOutInTheirOrder(t *testing.T) {
 	below := &writeDuringWrite{}
-	c := &tunnelConn{Conn: below, kept: []byte("first")}
+	c := &tunnelConn{Conn: below}
 	c.keepRecords()
+	c.keep([]byte("first"), true)
 	below.during = func() { _, _ = c.Write([]byte("second")) }
 	if err := c.sendKept(); err != nil {
 		t.Fatal(err)

@@ -364,7 +364,6 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 			return false
 		}
 		s.proxyConn = newResponseConn(newDirectConn(conn), s.cfg.ResponseTimeout)
-		s.upstreamReader = newHeadReader(s.proxyConn)
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 
@@ -372,7 +371,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, s.proxyConn, req, func() error { //nolint:bodyclose // finishReply closes it
 		return writeRequest(s.proxyConn, req, true)
 	}, func() (*http.Response, error) {
-		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
+		return s.observeInterim(readUpstreamResponse(s.proxyConn.reader, req, s.cfg.Pseudonym))
 	})
 	if requestErr != nil {
 		s.rejectUnsent(req, requestErr)
@@ -383,7 +382,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 
 // dropUnlessReusable closes the kept upstream connection unless it is open and silent; the check may consume a byte, so ask once.
 func (s *ClientSession) dropUnlessReusable() {
-	if err := checkReusable(s.proxyConn.Conn, s.upstreamReader); err != nil {
+	if err := checkReusable(s.proxyConn.Conn, s.proxyConn.reader); err != nil {
 		s.dropProxyConn(err)
 	}
 }
@@ -401,7 +400,7 @@ func (s *ClientSession) rejectUnsent(req *http.Request, err error) {
 
 func (s *ClientSession) relayReply(req *http.Request, up *upload) bool {
 	resp, clientErr, err := readThroughInterim(s.conn, req, func() (*http.Response, error) { //nolint:bodyclose // finishReply closes it
-		return s.observeInterim(readUpstreamResponse(s.upstreamReader, req, s.cfg.Pseudonym))
+		return s.observeInterim(readUpstreamResponse(s.proxyConn.reader, req, s.cfg.Pseudonym))
 	}, up.continued)
 	if requestErr := up.settle(resp, err); requestErr != nil {
 		s.rejectUnsent(req, requestErr)

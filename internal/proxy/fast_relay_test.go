@@ -76,7 +76,7 @@ func TestFastPathDropsConnectionWithUnreadBytes(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := newResponseConn(upstream, 0)
-	s := &ClientSession{conn: conn, cfg: Config{Pseudonym: testPseudonym}, fast: true, proxyConn: server, upstreamReader: newHeadReader(server)}
+	s := &ClientSession{conn: conn, cfg: Config{Pseudonym: testPseudonym}, fast: true, proxyConn: server}
 	for deadline := time.Now().Add(rawIOTimeout); ; time.Sleep(time.Millisecond) {
 		s.reqReader = newHeadReader(strings.NewReader("GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\n\r\n"))
 		if _, err := s.reqReader.Peek(1); err != nil {

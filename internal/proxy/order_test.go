@@ -56,7 +56,7 @@ func TestCutIsKnownBeforeItsDeadline(t *testing.T) {
 	near, far := pipeConn(t)
 	tun := newTunnel(nil, nil, nil, nil, time.Minute)
 	known := true
-	hook := func() { known = known && tun.clock.stopped.Load() }
+	hook := func() { known = known && tun.clock.reads.stopped() }
 	tun.halves[0].src, tun.halves[1].src = deadlineHook{near, hook}, deadlineHook{far, hook}
 	tun.cut("idle_timeout")
 	if !known {
@@ -69,7 +69,7 @@ func TestEndOfTLS12IsKnownBeforeItsDeadline(t *testing.T) {
 	tun := newTunnel(conn, peer, nil, nil, time.Minute)
 	tun.force = t.Context()
 	known := false
-	tun.halves[1].dst = deadlineHook{conn, func() { known = tun.clock.stopped.Load() }}
+	tun.halves[1].dst = deadlineHook{conn, func() { known = tun.clock.reads.stopped() }}
 	tun.ended(halfResult{1, nil})
 	if tun.reason != "completed" || !known {
 		t.Errorf("the tunnel ended with %q, and a read notices it: %t", tun.reason, known)
@@ -81,7 +81,7 @@ func TestAbortedReadIsKnownBeforeItsDeadline(t *testing.T) {
 	near, _ := pipeConn(t)
 	known := false
 	c := newResponseConn(nil, time.Minute)
-	c.Conn = deadlineHook{near, func() { known = c.aborted.Load() }}
+	c.Conn = deadlineHook{near, func() { known = c.reads.stopped() }}
 	c.abortRead()
 	if !known {
 		t.Error("a read can replace the deadline of the abort and not notice")
@@ -91,7 +91,7 @@ func TestAbortedReadIsKnownBeforeItsDeadline(t *testing.T) {
 func TestResponseReadNoticesAbortAfterDeadline(t *testing.T) {
 	near, _ := pipeConn(t)
 	c := newResponseConn(nil, time.Minute)
-	c.Conn = deadlineHook{near, func() { c.aborted.Store(true) }}
+	c.Conn = deadlineHook{near, func() { c.reads.flag.Store(true) }}
 	expectInTime(t, "the read", func() error { _, err := c.Read(make([]byte, 1)); return err }, os.ErrDeadlineExceeded)
 }
 

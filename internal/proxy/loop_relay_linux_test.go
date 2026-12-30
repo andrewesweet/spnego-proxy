@@ -28,13 +28,21 @@ const (
 	pause        = ""
 )
 
+func (t *tunnel) serves(client net.Addr) bool {
+	if t == nil {
+		return false
+	}
+	r, ok := t.loop.phase.(*loopRelay)
+	return ok && r.s.clientAddr == client.String()
+}
+
 func inLoop(client net.Addr) bool {
 	for _, l := range tunnelLoops.all {
-		l.mu.Lock()
-		found := slices.ContainsFunc(l.slots, func(t *tunnel) bool {
-			return t != nil && t.loop.relay != nil && t.loop.relay.s.clientAddr == client.String()
+		s := l.shared.lock()
+		found := slices.ContainsFunc(s.slots, func(t *tunnel) bool {
+			return t.serves(client)
 		})
-		l.mu.Unlock()
+		l.shared.unlock()
 		if found {
 			return true
 		}
@@ -459,9 +467,9 @@ func (c *joinedClient) join(t *testing.T) {
 	}
 	waitInLoop(t, c.LocalAddr())
 	for _, l := range tunnelLoops.all {
-		l.mu.Lock()
-		for _, joined := range l.slots {
-			if joined != nil && joined.loop.relay != nil && joined.loop.relay.s.clientAddr == c.LocalAddr().String() {
+		s := l.shared.lock()
+		for _, joined := range s.slots {
+			if joined.serves(c.LocalAddr()) {
 				for _, fd := range joined.loop.fds {
 					if errno := socketOption(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1); errno != 0 {
 						t.Error(errno)
@@ -469,7 +477,7 @@ func (c *joinedClient) join(t *testing.T) {
 				}
 			}
 		}
-		l.mu.Unlock()
+		l.shared.unlock()
 	}
 }
 

@@ -27,9 +27,8 @@ type ClientSession struct {
 
 	reqReader *headReader
 
-	grant          tokenGrant
-	proxyConn      *responseConn
-	upstreamReader *headReader
+	grant     tokenGrant
+	proxyConn *responseConn
 
 	tunnel *tunnel
 }
