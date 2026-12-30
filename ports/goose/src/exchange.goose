@@ -303,7 +303,7 @@ fn feed_down(bytes: const u8[:]) -> i64 {
 fn relay_down() -> i64 {
     let sized = conn::cur.down == http::Framing.Length;
     if !sized && conn::cur.down_to != http::Framing.Close || conn::cur.down == http::Framing.Chunked { return 0; }
-    let n = pipe::relay(conn::cur.flows[1], conn::cur.server, conn::cur.client, if sized { conn::cur.down_left } else { pipe::SIZE });
+    let n = pipe::relay(conn::cur.flows[1], conn::cur.server, conn::cur.client, if sized { conn::cur.down_left } else { pipe::LARGE });
     if n == 0 { return 0; }
     conn::cur.down_since = net::now;
     if sized {

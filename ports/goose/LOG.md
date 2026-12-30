@@ -266,7 +266,7 @@ Counts are from the development machine. Ratios are new over old with the interv
 | The first read takes 16 KiB | Had it, `pipe::GLANCE` |
 | The start of a body leaves with its head, and splicing begins at once | Had it, `request-calls` |
 | An upload splices at once from 16 KiB on | Had it for bodies above 64 KiB. Smaller ones need at most four receives. S3 has bodies of 1 MiB, so no scenario would show it |
-| Pipes of 512 KiB and 1 MiB | Tried as `pipes`, with half as many pipes. One core: S4 0.910 [0.884, 0.948], S3 0.944. Two cores: S4 takes 2.5 times the CPU, because one loop had most tunnels and too few pipes for them. Not kept |
+| Pipes of 512 KiB and 1 MiB | Tried as `pipes`, with half as many pipes. One core: S4 0.910 [0.884, 0.948], S3 0.944. Two cores: S4 takes 2.5 times the CPU, because one loop had most tunnels and too few pipes for them. **Adopted** as `pipes2`, which keeps the number of pipes and makes some larger. See below |
 | A loop at its limit hands tunnels to one that sleeps | Not tried. It cost Blood 1.36 times the CPU. `spread` places connections before they have a state to move |
 | Fewer wake-ups in S4, a pause before a wait, no send until the poller reports room | Not tried. The others gained nothing, and the last one broke TUNNEL-12 |
 | **Slow clients** | |
@@ -310,6 +310,21 @@ often the same one. Sockets of the two loops in six runs or more on two cores, t
 Now each loop counts its connections in the shared memory. The loop that accepts a client hands it to another one that has
 at least two fewer, through a queue in the hub and the eventfd that wakes that loop. A difference of one stays, so most
 clients cost no wake-up. A loop that is adopted keeps its queue. S2 takes as many system calls as before, 32.0 for a tunnel.
+
+### Why `pipes` was slow on two cores, and `pipes2`
+
+`pipes` gave each of two loops 16 pipes of 1 MiB in place of 32 of 256 KiB. With all 16 tunnels of S4 on one loop, both
+directions of each want a pipe, so half of them found none and copied. `pipes2` keeps 32 pipes of the old size for each
+loop, and makes the first ones 1 MiB as far as half of the user's 64 MiB allows: 32 with one loop, 10 with two, 3 with
+three. Calls for a GiB, with the 16 tunnels forced on one of two loops:
+
+| | `recvfrom` | `sendto` | `splice` |
+| --- | --- | --- | --- |
+| `pipes` | 5,629 | 5,678 | 2,939 |
+| `pipes2` | 93 | 71 | 7,383 |
+
+With the tunnels spread, S4 takes 5,431 calls of `splice` on two cores in place of 9,816. On one core S4 takes 4,331 in place
+of 9,301, and S3 4,543 in place of 8,558.
 
 ## Proof tools
 

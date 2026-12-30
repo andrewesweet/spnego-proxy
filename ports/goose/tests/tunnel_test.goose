@@ -244,7 +244,7 @@ fn main() {
     config::v.idle = T;
     open_listener();
     net::make_room();
-    conn::memory = conn::new_memory(4, 0, pipe::SIZE);
+    conn::memory = conn::new_memory(4, 0, pipe::SIZE, 4);
     conn::get_header(conn::header, conn::memory, conn::header_size as u64);
     conn::header.epoll = sys::epoll_create1(0);
     var runs = 0;

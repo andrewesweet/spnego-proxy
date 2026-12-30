@@ -35,7 +35,7 @@ the tree, which then says `(devel)`.
 | --- | --- |
 | `-max-conns` | 512 client connections served at once. 0 or less is no limit. Every client connection counts from its accept to its close, a tunnel with one closed side too |
 | Clients above it | A further client gets a place within 3 s, or a 503. Up to 64 clients wait like this and hold a descriptor each. A client may wait longer than 3 s if more than 64 wait at once |
-| Bytes held for one direction | 256 KiB, or one message head of at most 1 MiB and 8 KiB. For a client the kernel takes no more while 128 KiB wait there unsent, so one write can go beyond that. This limit ends for a client that sends on while it does not read, and for one that has taken nothing for 6 to 8 s, because each may wait for something else before it reads. For a tunnel with much data it holds as much as Linux allows. The buffer for what a server sends stays as Linux made it, 128 KiB by default, until the client has taken 1 MiB of answers within a second, until the server has made the proxy wait twice for 5 ms, or until the limit for the client ends |
+| Bytes held for one direction | 1 MiB, or one message head of at most 1 MiB and 8 KiB. For a client the kernel takes no more while 128 KiB wait there unsent, so one write can go beyond that. This limit ends for a client that sends on while it does not read, and for one that has taken nothing for 6 to 8 s, because each may wait for something else before it reads. For a tunnel with much data it holds as much as Linux allows. The buffer for what a server sends stays as Linux made it, 128 KiB by default, until the client has taken 1 MiB of answers within a second, until the server has made the proxy wait twice for 5 ms, or until the limit for the client ends |
 | `-dial-timeout` | 30 s for the name lookup, TCP and TLS together |
 | `-tunnel-setup-timeout` | 10 minutes from a CONNECT to its answer. With 0 a CONNECT has no such limit |
 | `-drain-timeout` | 30 s. **0 ends the process at the signal**, while 0 switches the other limits off |
@@ -44,10 +44,12 @@ the tree, which then says `(devel)`.
 | Password from a pipe | The writer has 500 ms to finish |
 
 **Descriptors.** The proxy raises its soft limit of open files to the hard one. It runs fewer loops if the
-limit is below 32 for each. A loop opens up to 32 pipes, when much data comes for a tunnel or for the content of
-a message, both without TLS. Without a pipe it copies. Linux gives a user 64 MiB of pipes
-(`fs.pipe-user-pages-soft`), and the proxy uses at most half of it: a pipe holds 256 KiB with up to 4 loops, and
-64 KiB with 9 or more. If the user has no more left, a new pipe holds 8 KiB, and needs many more system calls.
+limit is below 32 for each. A loop opens up to 32 pipes, when much data comes for a tunnel or for the
+content of a message, both without TLS. Without a pipe it copies. Linux gives a user 64 MiB of pipes
+(`fs.pipe-user-pages-soft`), and the proxy uses at most half of it. A pipe holds 256 KiB with up to 4 loops,
+and 64 KiB with 9 or more. What that leaves over makes the first pipes of each loop larger, 1 MiB: all 32
+with one loop, 10 with two and 3 with three. If the user has no more left, a new pipe holds 8 KiB, and needs
+many more system calls.
 
 **Kerberos.** The proxy asks the KDCs that `krb5.conf` lists for the realm. If there are none it looks for
 them in DNS. `dns_lookup_kdc = false` forbids that, and without the setting it is on. Messages go over TCP

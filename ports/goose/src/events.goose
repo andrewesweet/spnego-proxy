@@ -484,7 +484,7 @@ fn adopt() -> i64 {
         conn::store(k);
     }
     for d in conn::desk_top { if position(taken, d + 1) < 0 { conn::desks.push(d + 1); } }
-    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::free.push(p); } }
+    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::put_back(p); } }
     return lost;
 }
 

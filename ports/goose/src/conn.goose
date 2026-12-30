@@ -141,15 +141,16 @@ fn fresh() -> Conn {
 // ---- the memory of a loop. It outlives the worker that runs the loop.
 
 struct Header {
-    epoll:      i32,
-    running:    i32,            // the slot of the running step, -1 between steps
-    top:        i32,            // slots that were ever used
-    slots:      i32,
-    told:       bool,           // the loop knows of the stop
-    hot:        i32[2 + TRIES], // the descriptors of the running connection
-    pipes_room: i32,            // how many it may open
-    pipe_size:  i32,
-    pipes:      Pipe[PIPES],
+    epoll:       i32,
+    running:     i32,           // the slot of the running step, -1 between steps
+    top:         i32,           // slots that were ever used
+    slots:       i32,
+    told:        bool,           // the loop knows of the stop
+    hot:         i32[2 + TRIES], // the descriptors of the running connection
+    pipes_room:  i32,            // how many it may open
+    pipe_size:   i32,
+    pipes_large: i32,           // the first ones, of pipe::LARGE
+    pipes:       Pipe[PIPES],
 }
 struct Pipe { r: i32, w: i32 }
 
@@ -191,11 +192,11 @@ var desk_top: i64       = 0;
 
 fn stride() -> i64 { (NUMBER + slot_part + NOOK + 15) / 16 * 16 }
 fn desk_stride() -> i64 { (conn_size - slot_part + ROOM + 15) / 16 * 16 }
-fn new_memory(slots: i64, pipes: i64, pipe_size: i64) -> u64 {
+fn new_memory(slots: i64, pipes: i64, pipe_size: i64, large: i64) -> u64 {
     assert(header_size <= HEADER);
     let p = sys::shared_memory(HEADER + slots * (stride() + desk_stride()));
     let h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
-                       pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
+                       pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes_large: large as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
     put_header(p, h, header_size as u64);
     return p;
 }
