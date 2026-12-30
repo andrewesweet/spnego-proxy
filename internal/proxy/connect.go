@@ -456,7 +456,7 @@ func (t *tunnel) cut(reason string) {
 		if reason == abortReason(1-i) {
 			until = until.Add(lingerTimeout)
 		}
-		_ = transportOf(t.halves[i].src).SetWriteDeadline(until)
+		cutWrites(t.halves[i].src, until)
 	}
 }
 
@@ -476,9 +476,16 @@ func (t *tunnel) drain() {
 
 func (h *tunnelHalf) copy(clock *tunnelClock) error {
 	if h.agreement != nil {
+		client, _ := h.dst.(*tunnelConn)
+		if client != nil {
+			client.answering = true
+		}
 		clock.watchWrite()
 		err := h.agreement(h.dst)
 		clock.writeDone()
+		if client != nil {
+			client.answering = false
+		}
 		h.agreement = nil
 		if err != nil {
 			h.destinationFailed = true
