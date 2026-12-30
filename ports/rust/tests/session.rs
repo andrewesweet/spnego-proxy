@@ -19,7 +19,7 @@ use spnego_proxy::rest::Lot;
 use spnego_proxy::server;
 use spnego_proxy::session::{Tunnel, serve};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
@@ -1926,9 +1926,9 @@ async fn a_clean_drain_leaves_no_poll_instance_alone() {
     timeout(Duration::from_secs(5), gone).await.expect("closed");
 }
 
-/// The option of the proxy's own socket that is connected to `peer`.
+/// Looks at the proxy's own socket that is connected to `peer`. A quick reader leaves a size that is no bound.
 #[cfg(target_os = "linux")]
-fn unsent_bound(peer: std::net::SocketAddr) -> u32 {
+fn bounded(peer: std::net::SocketAddr) -> Option<bool> {
     use std::os::fd::BorrowedFd;
     let found = (3..4096).find_map(|fd| {
         // SAFETY: a number that is no open socket only makes the calls below fail.
@@ -1937,7 +1937,19 @@ fn unsent_bound(peer: std::net::SocketAddr) -> u32 {
         let other = socket.peer_addr().ok()?.as_socket()?;
         (other == peer).then(|| socket.tcp_notsent_lowat().unwrap())
     });
-    found.expect("a connection of the proxy")
+    found.map(|size| (1..1 << 30).contains(&size))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_the_bound(peer: std::net::SocketAddr) {
+    let seen = async {
+        while bounded(peer) != Some(true) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), seen)
+        .await
+        .expect("a bound");
 }
 
 /// A bound wakes the writer less often, so a slow server would seem to have stopped reading.
@@ -1952,15 +1964,15 @@ async fn only_a_download_has_a_bound() {
     let here = client.local_addr().unwrap();
     let mut client = Wire::new(client);
 
-    let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 200000\r\n\r\n";
+    let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 600000\r\n\r\n";
     client.write_all(head.as_bytes()).await.unwrap();
     client.write_all(&vec![b'x'; 100_000]).await.unwrap();
     let mut server = Wire::new(listener.accept().await.unwrap().0);
     server.read_head_bytes().await.unwrap();
     server.read_exact(100_000).await.unwrap();
-    assert_eq!(unsent_bound(address), 0, "an upload");
-    client.write_all(&vec![b'x'; 100_000]).await.unwrap();
-    server.read_exact(100_000).await.unwrap();
+    assert_eq!(bounded(address), Some(false), "an upload");
+    client.write_all(&vec![b'x'; 500_000]).await.unwrap();
+    server.read_exact(500_000).await.unwrap();
     server.write_all(&empty_ok()).await.unwrap();
     assert_eq!(read_response(&mut client).await.status(), 200);
 
@@ -1971,9 +1983,8 @@ async fn only_a_download_has_a_bound() {
     let answer = [head.as_bytes(), &vec![b'x'; SIZE]].concat();
     let sending = tokio::spawn(async move { server.write_all(&answer).await.map(|()| server) });
     client.read_head_bytes().await.unwrap();
-    client.read_exact(SIZE / 2).await.unwrap();
-    assert_ne!(unsent_bound(here), 0, "a download");
-    client.read_exact(SIZE / 2).await.unwrap();
+    wait_for_the_bound(here).await;
+    client.read_exact(SIZE).await.unwrap();
     let _server = sending.await.unwrap().unwrap();
 
     let head = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n";
@@ -1984,7 +1995,203 @@ async fn only_a_download_has_a_bound() {
     server.write_all(agreement).await.unwrap();
     client.read_head_bytes().await.unwrap();
     client.read_exact(5).await.unwrap();
-    assert_eq!(unsent_bound(here), 0, "a tunnel");
+    assert_eq!(bounded(here), Some(false), "a tunnel");
+}
+
+/// The server answers before it reads, and the client reads nothing until it has sent its body.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_answer_that_comes_during_the_upload_has_no_bound() {
+    const LARGE: usize = 6 << 20;
+    let upstream = scripted(|_, mut wire| async move {
+        wire.read_head_bytes().await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LARGE}\r\n\r\n");
+        wire.write_all(head.as_bytes()).await.unwrap();
+        wire.write_all(&vec![b'y'; LARGE]).await.unwrap();
+        wire.read_exact(4 * LARGE).await.unwrap();
+    })
+    .await;
+    let proxy = RunningProxy::start(config(upstream, ok_tokens("tok").0)).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n";
+    let head = format!("{head}Content-Length: {}\r\n\r\n", 4 * LARGE);
+    client.write_all(head.as_bytes()).await.unwrap();
+    let sent = client.write_all(&vec![b'x'; 4 * LARGE]).await;
+    sent.expect("the upload goes on");
+    assert_eq!(bounded(here), Some(false));
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(LARGE).await.unwrap();
+}
+
+/// The upload is complete before most of the answer comes, and none of it waits in the socket.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_answer_that_began_during_the_upload_never_gets_a_bound() {
+    const SIZE: usize = 1 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = RunningProxy::start(config(address, ok_tokens("tok").0)).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let head = b"POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 2\r\n\r\na";
+    client.write_all(head).await.unwrap();
+    let mut server = Wire::new(listener.accept().await.unwrap().0);
+    server.read_head_bytes().await.unwrap();
+    server.read_exact(1).await.unwrap();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+    server.write_all(head.as_bytes()).await.unwrap();
+    client.read_head_bytes().await.unwrap();
+    server.write_all(b"y").await.unwrap();
+    client.read_exact(1).await.unwrap();
+    client.write_all(b"b").await.unwrap();
+    server.read_exact(1).await.unwrap();
+    server.write_all(&vec![b'y'; SIZE - 1]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bounded(here), Some(false));
+    client.read_exact(SIZE - 1).await.unwrap();
+}
+
+/// The first look comes before the bound, so nothing has to wait for the timer.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_whose_next_request_waits_gets_no_bound() {
+    const SIZE: usize = 1 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = RunningProxy::start(config(address, ok_tokens("tok").0)).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    client.write_all(get).await.unwrap();
+    let mut server = Wire::new(listener.accept().await.unwrap().0);
+    server.read_head_bytes().await.unwrap();
+    let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 100000\r\n\r\n";
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&vec![b'x'; 100_000]).await.unwrap();
+
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+    let answer = [head.as_bytes(), &vec![b'y'; SIZE]].concat();
+    let sending = tokio::spawn(async move { server.write_all(&answer).await.map(|()| server) });
+    client.read_head_bytes().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(bounded(here), Some(false));
+    client.read_exact(SIZE).await.unwrap();
+    sending.await.unwrap().unwrap();
+}
+
+/// The server finishes one answer before it begins the other, and the client reads them the other way round.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_waits_for_another_connection_does_not_wait_for_ever() {
+    const SIZE: usize = 2 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config(listener.local_addr().unwrap(), ok_tokens("tok").0);
+    config.response_timeout = None;
+    let proxy = RunningProxy::start(config).await;
+    let mut ends = Vec::new();
+    for _ in 0..2 {
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        client.write_all(get).await.unwrap();
+        let mut server = Wire::new(listener.accept().await.unwrap().0);
+        server.read_head_bytes().await.unwrap();
+        ends.push((client, server.into_inner()));
+    }
+    let [(mut client, mut server), (mut other, mut last)] = ends.try_into().ok().unwrap();
+    let here = client.local_addr().unwrap();
+    socket2::SockRef::from(&server)
+        .set_send_buffer_size(64 << 10)
+        .unwrap();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+    let answer = [head.as_bytes(), &vec![b'y'; SIZE]].concat();
+    let sending = tokio::spawn(async move {
+        server.write_all(&answer).await.unwrap();
+        last.write_all(&empty_ok()).await.unwrap();
+        (server, last)
+    });
+    let first = timeout(Duration::from_secs(60), other.read_u8()).await;
+    assert!(first.is_ok(), "bounded: {:?}", bounded(here));
+    let mut answer = vec![0; head.len() + SIZE];
+    client.read_exact(&mut answer).await.unwrap();
+    sending.await.unwrap();
+}
+
+/// The client reads the first answer only when its second request is on the way. A later request finds the bound in force.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_sends_all_before_it_reads_does_not_wait_for_ever() {
+    const UPLOAD: usize = 16 << 20;
+    let cases = [512, 1024, 2048].into_iter();
+    let cases = cases.flat_map(|size| [(size, "at once"), (size, "later"), (size, "urgent")]);
+    let cases = cases.map(|(size, when)| async move {
+        let size = size << 10;
+        let upstream = scripted(move |_, mut wire| async move {
+            wire.read_head_bytes().await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            wire.write_all(head.as_bytes()).await.unwrap();
+            wire.write_all(&vec![b'y'; size]).await.unwrap();
+            wire.read_head_bytes().await.unwrap();
+            wire.read_exact(UPLOAD).await.unwrap();
+            wire.write_all(&empty_ok()).await.unwrap();
+        });
+        let proxy = RunningProxy::start(config(upstream.await, ok_tokens("tok").0)).await;
+        let client = TcpStream::connect(proxy.addr).await.unwrap();
+        let here = client.local_addr().unwrap();
+        let mut client = Wire::new(client);
+        let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        client.write_all(get).await.unwrap();
+        if when != "at once" {
+            wait_for_the_bound(here).await;
+        }
+        if when == "urgent" {
+            client.mark();
+        }
+        let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n";
+        let head = format!("{head}Content-Length: {UPLOAD}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        let upload = vec![b'x'; UPLOAD];
+        let sent = client.write_all(&upload);
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert!(matches!(sent, Ok(Ok(()))), "{size} bytes, {when}");
+        client.read_head_bytes().await.unwrap();
+        client.read_exact(size).await.unwrap();
+        assert_eq!(read_response(&mut client).await.status(), 200);
+    });
+    cases.collect::<tokio::task::JoinSet<_>>().join_all().await;
+}
+
+/// What is left of the bound could stop an answer that never looks for it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_bound_ends_with_the_answer() {
+    const SIZE: usize = 300_000;
+    let upstream = scripted(|_, mut wire| async move {
+        wire.read_head_bytes().await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+        wire.write_all(head.as_bytes()).await.unwrap();
+        wire.write_all(&vec![b'y'; SIZE]).await.unwrap();
+        wire.read_head_bytes().await.unwrap();
+        wire.write_all(&empty_ok()).await.unwrap();
+    });
+    let proxy = RunningProxy::start(config(upstream.await, ok_tokens("tok").0)).await;
+    let client = TcpSocket::new_v4().unwrap();
+    // Otherwise the whole answer may go in before the first look at the bound.
+    client.set_recv_buffer_size(16 << 10).unwrap();
+    let client = client.connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    client.write_all(get).await.unwrap();
+    wait_for_the_bound(here).await;
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(SIZE).await.unwrap();
+    client.write_all(get).await.unwrap();
+    assert_eq!(read_response(&mut client).await.status(), 200);
+    assert_eq!(bounded(here), Some(false));
 }
 
 /// TUNNEL-20. A program that ends right after the server has to have written every record.

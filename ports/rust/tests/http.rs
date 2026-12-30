@@ -596,6 +596,7 @@ async fn a_client_that_reads_nothing_leaves_most_of_a_body_with_the_server() {
         let mut buf = BytesMut::new();
         let mut out = Gather::new(far);
         let patience = Patience::new(None);
+        patience.set(Progress::Sent(Instant::now()));
         let mut alarm = Alarm::default();
         let mut source = Source::with_patience(&mut near, &mut buf, &patience, &mut alarm);
         let framing = Framing::Length(SIZE as u64);

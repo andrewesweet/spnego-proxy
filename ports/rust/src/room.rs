@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use socket2::SockRef;
 use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep};
+
+use crate::receive::at_mark;
 
 const LEAST: u32 = 128 * 1024;
 const MOST: u32 = 256 * 1024;
@@ -12,8 +15,11 @@ const OPEN: u32 = 1 << 30;
 const QUICK: Duration = Duration::from_millis(100);
 const SLOW: Duration = Duration::from_millis(400);
 const AWAY: Duration = Duration::from_millis(5);
+const LOOK: Duration = Duration::from_millis(500);
+/// A client that reads 32 KiB/s takes nothing for 4 s at a time.
+const STUCK: Duration = Duration::from_secs(10);
 
-/// The socket of the reader remembers its size, so a quick one starts its next body without a bound.
+/// It ends with the body, so nothing else is bounded. Only a quick reader's socket remembers that it needs none.
 #[derive(Debug)]
 pub(crate) struct Room<'a> {
     reader: &'a TcpStream,
@@ -28,19 +34,18 @@ impl<'a> Room<'a> {
     pub(crate) const WORTH: u64 = 2 * LEAST as u64;
 
     pub(crate) fn new(reader: &'a TcpStream, writer: &'a TcpStream) -> Self {
-        let known = SockRef::from(reader).tcp_notsent_lowat().unwrap_or(0);
         let mut room = Self {
             reader,
             writer,
-            size: known,
+            size: OPEN,
             held: false,
             passed: 0,
             waited: Duration::ZERO,
         };
-        if known == 0 {
+        if SockRef::from(reader).tcp_notsent_lowat().ok() != Some(OPEN) {
             room.resize(LEAST);
+            room.hold(true);
         }
-        room.hold(room.size == LEAST);
         room
     }
 
@@ -48,9 +53,26 @@ impl<'a> Room<'a> {
         self.size == OPEN
     }
 
-    /// A tunnel has no bound, whatever the requests before it left behind.
-    pub(crate) fn forget(reader: &TcpStream) {
-        let _ = SockRef::from(reader).set_tcp_notsent_lowat(0);
+    /// A reader whose own bytes wait may be one that reads nothing until it has sent them all. A bound could then
+    /// stop both sides for good.
+    pub(crate) fn may_block(reader: &TcpStream) -> bool {
+        let mut waiting: libc::c_int = 0;
+        // SAFETY: the call writes one int, which outlives it.
+        let result = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut waiting) };
+        // At an urgent mark the count is zero, whatever comes behind it.
+        result == 0 && waiting > 0 || at_mark(reader)
+    }
+
+    /// Ends when the bound may be what holds up the reader. It may wait for something that this proxy cannot see, such
+    /// as an answer on another connection.
+    pub(crate) async fn blocks(&self) {
+        let start = Instant::now();
+        loop {
+            sleep(LOOK).await;
+            if !self.is_open() && (Self::may_block(self.reader) || start.elapsed() >= STUCK) {
+                return;
+            }
+        }
     }
 
     /// As much as may be read for it at once.
@@ -102,6 +124,9 @@ impl<'a> Room<'a> {
 impl Drop for Room<'_> {
     fn drop(&mut self) {
         self.hold(false);
+        if !self.is_open() {
+            self.resize(0);
+        }
     }
 }
 
@@ -175,16 +200,14 @@ mod tests {
         assert_eq!(next.size(), 256 * K);
         drop(next);
 
-        let mut last = Room::new(&reader, &writer);
-        assert_eq!(last.size(), 256 * K);
-        last.passed(K, SLOW);
+        assert_eq!(SockRef::from(&reader).tcp_notsent_lowat().unwrap(), 0);
+
+        let last = Room::new(&reader, &writer);
+        assert_eq!(last.size(), LEAST as usize);
         assert!(is_held(&writer));
         drop(last);
         assert!(!is_held(&writer));
-        let known = Room::new(&reader, &writer);
-        assert_eq!(known.size(), LEAST as usize);
-        assert!(is_held(&writer));
-        drop(known);
+        assert_eq!(SockRef::from(&reader).tcp_notsent_lowat().unwrap(), 0);
 
         let mut far = Room::new(&reader, &writer);
         far.fetched(AWAY / 2);
