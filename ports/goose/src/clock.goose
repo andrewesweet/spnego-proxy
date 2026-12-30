@@ -64,4 +64,24 @@ fn imf(seconds: i64) -> u8[..32] {
     return out;
 }
 
-fn date() -> u8[..32] { imf(time_ns() / 1000000000) }
+// 19941115081231Z
+fn kerberos(out: u8[>..]&, seconds: i64) {
+    let t = civil(seconds);
+    format_int(out, t.year, 10, 4, '0');
+    two(out, t.month);
+    two(out, t.day);
+    two(out, t.hour);
+    two(out, t.minute);
+    two(out, t.second);
+    out.push('Z');
+}
+
+var second:  i64      = -1;
+var written: u8[..32] = "";
+
+// The date is written once for each second.
+fn date() -> u8[..32] {
+    let now = time_ns() / 1000000000;
+    if now != second { written = imf(now); second = now; }
+    return written;
+}

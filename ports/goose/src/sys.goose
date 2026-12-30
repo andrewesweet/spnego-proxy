@@ -39,6 +39,7 @@ const IPV6_V6ONLY = 26;
 const TCP_NODELAY = 1;
 const TCP_KEEPIDLE = 4;
 const TCP_KEEPINTVL = 5;
+const TCP_NOTSENT_LOWAT = 25;
 const SHUT_WR = 1;
 const SHUT_RDWR = 2;
 const MSG_PEEK = 2;
@@ -62,6 +63,8 @@ const SPLICE_F_NONBLOCK = 2;
 const SIOCOUTQ = 0x5411;
 const FIONREAD = 0x541B;
 const SYS_IOCTL = 16;
+const SYS_FCNTL = 72;
+const F_SETPIPE_SZ = 1031;
 const SIGINT = 2;
 const SIGPIPE = 13;
 const SIGTERM = 15;
@@ -135,6 +138,7 @@ extern "libc.so.6" {
 
     // glibc writes syscall() in assembly: it reads no variable argument list.
     fn syscall3(n: i64, a: i64, b: i64, c: i32&) -> i64 = "syscall";
+    fn syscall_number(n: i64, a: i64, b: i64, c: i64) -> i64 = "syscall";
 
     // Foreign memory is read and written by copy, one declaration for each shape.
     fn copy_in(to: u8&, from: u64, n: u64) -> u64 = "memcpy";
@@ -206,6 +210,9 @@ fn waiting(fd: i32) -> i64 {
     if syscall3(SYS_IOCTL, fd, FIONREAD, n) < 0 { return 0; }
     return n;
 }
+
+// A refusal leaves the pipe as it was.
+fn set_pipe_size(fd: i32, n: i64) { syscall_number(SYS_FCNTL, fd, F_SETPIPE_SZ, n); }
 
 fn close_with_reset(fd: i32) {
     let hard = Linger { 1, 0 };

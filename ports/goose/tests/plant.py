@@ -22,16 +22,19 @@ PLANTS = {
     # ---- failed checks
     # In the step of a connection, when a tunnel to burst.test has got 5000 bytes.
     "loop": [("tunnel.goose", "    let moved = part ||",
-              "    if conn::cur.host == \"burst.test\" { assert(conn::cur.client.got < 5000); }\n    let moved = part ||"),
+              "    if conn::host() == \"burst.test\" { assert(conn::cur.client.got < 5000); }\n    let moved = part ||"),
              # In the start of the next worker, when it takes over a connection to adopt.test.
              ("events.goose", "fn watch_again(k: i64) {\n    run_marker(k);\n",
-                  "fn watch_again(k: i64) {\n    run_marker(k);\n    assert(conn::cur.host != \"adopt.test\");\n")],
+                  "fn watch_again(k: i64) {\n    run_marker(k);\n    assert(conn::host() != \"adopt.test\");\n")],
     # In the login thread, between the login and the ticket request.
     "login": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
                TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    assert(!planted());\n")],
     # The same while the thread holds the mutex of the shared state.
     "login-locked": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
                       TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    if planted() { shared::with(h) { h.state.count = 77; assert(false); }; }\n")],
+
+    # ---- each event of a server waits before it is handled
+    "pause": [("events.goose", "    step(k);\n}\n\nfn visit", "    if tag == conn::cur.tags[conn::SERVER] { sleep_ms(60); }\n    step(k);\n}\n\nfn visit")],
 
     # ---- a grant that makes no token
     "grant": [("attempt.goose", "fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {\n",
@@ -68,14 +71,19 @@ PLANTS = {
     "no-write-clock": [("tunnel.goose", "    if first || second { finish(", "    if false { finish("),
                        ("tunnel.goose", "    return first || second;\n", "    return false;\n")],
     "no-idle-clock": [("tunnel.goose", "let idle = max(conn::cur.idle, conn::cur.server.part) +", "let idle = net::now +")],
-    "small-pieces": [("tunnel.goose", "0, conn::PIPE_SIZE, SPLICE)", "0, 4096, SPLICE)")],
+    "generous": [("main.goose", "        sys::set_option(fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, net::UNSENT);\n", "")],
+    "stingy": [("tunnel.goose", "        if f.bulk { net::spare_no_more(to); }\n", "")],
+    "stingy-kept": [("tunnel.goose", "        if f.bulk { net::spare_no_more(to); }\n", ""),
+                    ("tunnel.goose", "{ f.bulk = true; }", "{ f.bulk = true; net::spare_no_more(to); }")],
+    "short-pipe": [("pipe.goose", "if n > 0 { f.held = n; from.got += n;", "if n > 0 { f.held = n - 1; from.got += n;")],
+    "small-pieces": [("pipe.goose", "0, room as u64, SPLICE)", "0, 4096, SPLICE)")],
     "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
     "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
     "any-interim": [("exchange.goose", "!conn::cur.up_begun && !conn::cur.told;", "!conn::cur.up_begun && !conn::cur.started;")],
     "sixteen": [("lookup.goose", "    while p != 0 {", "    while p != 0 && out.len < 16 {")],
     "side-of-all": [("http.goose", "            c.side = 0;\n", "")],
-    "dropped-date": [("http.goose", "{ !it.dropped && same(", "{ same(")],
+    "dropped-date": [("http.goose", "it.kind == name && !it.dropped", "it.kind == name")],
     "short-hops": [("request.goose", "let number = http::is_digits(digits);", "let number = http::is_digits(digits) && digits.len < 19;")],
     "short-time": [("config.goose", "const HALF: u64 = 9223372036854775808;", "const HALF: u64 = 9000000000000000000;")],
     "early-refresh": [("breaker.goose", "6 * (wall - s.tgt.start) >= 5 * (s.tgt.ends - s.tgt.start)", "wall >= s.tgt.start + (s.tgt.ends - s.tgt.start) * 5 / 6")],
@@ -86,7 +94,13 @@ PLANTS = {
     "open-refusal": [("client.goose", "    if own || !conn::cur.up_done || ", "    if own || ")],
     "busy-clock": [("events.goose", "/ 1000000, 0, 1000000) as! i32;", "/ 1000000, 0, 30) as! i32;")],
     "left-password": [("password.goose", "    defer sys::wipe(buffer[0], LIMIT + 1);\n", "")],
-    "case-host": [("request.goose", "conn::cur.host.push(http::lower(c));", "conn::cur.host.push(c);")],
+    "left-key": [("attempt.goose", "    defer krb::krb5_kt_close(ctx, keys);\n", "")],
+    "late-token": [("krb.goose", "    if seconds > maker.ends { return TICKET_EXPIRED; }\n", "")],
+    "old-name": [("attempt.goose", "if known && !moved {", "if known {"),
+                 ("attempt.goose", "                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }\n", "")],
+    "trust-short": [("exchange.goose", "    net::doubt(conn::cur.server);\n", "")],
+    "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { run(); return; }", "if conn::cur.mode != conn::Mode.Refusal { run(); return; }")],
+    "case-host": [("request.goose", "name.push(http::lower(c));", "name.push(c);")],
 }
 
 

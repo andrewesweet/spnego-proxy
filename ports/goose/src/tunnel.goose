@@ -5,6 +5,7 @@ import net;
 import blob;
 import http;
 import conn;
+import pipe;
 import answer;
 import request;
 import response;
@@ -18,82 +19,27 @@ import log;
 namespace tunnel;
 
 const ROUNDS = 16;
-const SPLICE = 3;       // SPLICE_F_MOVE | SPLICE_F_NONBLOCK
 const FIRST_POLL = 1000000;
 const LAST_POLL = 50 * 1000000;
-
-// ---- pipes. A connection has one only while bytes wait in it.
-
-var free: i64[>..<] = [];
-
-fn take_pipe(f: conn::Flow&) -> bool {
-    if f.pipe >= 0 { return true; }
-    if free.len == 0 { return false; }
-    f.pipe = free.pop();
-    return true;
-}
-
-fn give_pipe(f: conn::Flow&) {
-    if f.pipe < 0 { return; }
-    if f.held > 0 { renew(f.pipe); }
-    free.push(f.pipe);
-    f.pipe = -1;
-    f.held = 0;
-}
-
-// Empties a pipe for the next tunnel.
-fn renew(p: i64) {
-    var left = sys::waiting(conn::header.pipes[p].r);
-    while left > 0 {
-        let n = sys::read(conn::header.pipes[p].r, net::wire[0], min(left, net::WIRE) as u64);
-        if n <= 0 { break; }
-        left -= n;
-    }
-}
 
 // ---- one direction
 
 fn holds(f: const conn::Flow&, to: const net::Sock&) -> bool { f.held > 0 || net::held(to) > 0 }
 
-// Passes on what waits. True when nothing is left.
-fn drain(f: conn::Flow&, to: net::Sock&) -> bool {
-    net::flush(to);
-    if net::held(to) > 0 { return false; }
-    while f.held > 0 && to.writable && !to.gone {
-        let n = sys::splice(conn::header.pipes[f.pipe].r, 0, to.fd, 0, f.held as u64, SPLICE);
-        if n > 0 { f.held -= n; to.passed += n; continue; }
-        let e = sys::errno();
-        if e == sys::EINTR { continue; }
-        to.writable = false;
-        if e != sys::EAGAIN { net::fail(to, tls::Fault.Lost); }
-    }
-    if f.held == 0 { give_pipe(f); }
-    return f.held == 0;
-}
-
-// Fills a pipe from the socket. False when there is nothing now, or when only a
-// receive can say more: at an end, and at an urgent mark, where splice stops.
-fn fill(f: conn::Flow&, from: net::Sock&) -> bool {
-    let n = sys::splice(from.fd, 0, conn::header.pipes[f.pipe].w, 0, conn::PIPE_SIZE, SPLICE);
-    if n > 0 { f.held = n; from.got += n; return true; }
-    let e = if n < 0 { sys::errno() } else { 0 };
-    give_pipe(f);
-    if e == sys::EAGAIN { from.readable = false; }
-    // The error is reported once: a receive after it would see an ordinary end.
-    if e != 0 && e != sys::EAGAIN && e != sys::EINTR { net::fail(from, tls::Fault.Lost); }
-    return false;
-}
-
 fn pump(f: conn::Flow&, from: net::Sock&, to: net::Sock&) {
+    let plain = from.ssl == 0 && to.ssl == 0;
+    let before = from.got;
     for round in ROUNDS {
-        if !drain(f, to) || to.gone || f.ended { return; }
+        if !pipe::drain(f, to) || to.gone || f.ended { return; }
         if from.ended { f.ended = true; return; }
         if from.gone || !from.readable { return; }
-        if from.ssl == 0 && to.ssl == 0 && !from.urgent && take_pipe(f) {
-            if fill(f, from) { continue; }
-            if !from.readable { return; }
+        if f.bulk { net::spare_no_more(to); }
+        if plain && f.bulk && !from.urgent && pipe::take(f) {
+            if pipe::fill(f, from, pipe::SIZE) { continue; }
+            if !from.readable { f.bulk = from.got - before >= pipe::GLANCE; return; }
         }
-        let n = net::receive(from, net::WIRE);
+        let n = net::receive(from, if plain && !f.bulk { pipe::GLANCE } else { net::WIRE });
+        if n >= pipe::GLANCE { f.bulk = true; }
         if n > 0 { net::give(to, net::wire[..n]); }
         else if !from.ended { return; }
     }
@@ -183,14 +129,19 @@ fn step() -> bool {
     if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
     if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
     if conn::cur.server.old_tls && conn::cur.server.ended { answer_old_end(); }
-    if conn::cur.flows[1].ended && !holds(conn::cur.flows[1], conn::cur.client) { net::end(conn::cur.client); }
+    if conn::cur.flows[1].ended && !holds(conn::cur.flows[1], conn::cur.client) { end_side(conn::cur.client, conn::cur.server); }
     if conn::cur.flows[0].ended && !holds(conn::cur.flows[0], conn::cur.server) && !conn::cur.server.old_tls {
-        net::end(conn::cur.server);
+        end_side(conn::cur.server, conn::cur.client);
     }
     if conn::cur.client.shut && net::said_end(conn::cur.server) { finish("completed"); return true; }
     if late(moved) { return true; }
     if moved && (conn::cur.client.aborted || conn::cur.server.aborted) { conn::cur.again = true; }
     return false;
+}
+
+// The last of the four ends needs no call: the close that follows sends it.
+fn end_side(s: net::Sock&, other: const net::Sock&) {
+    if s.ssl == 0 && s.ended && other.shut && net::said_end(other) { s.shut = true; } else { net::end(s); }
 }
 
 // TLS 1.2 ends both directions at once: the proxy replies, and what waits for the
@@ -202,14 +153,14 @@ fn answer_old_end() {
     conn::cur.server.ended = true;
     conn::cur.flows[1].ended = true;
     conn::cur.flows[0].ended = true;
-    give_pipe(conn::cur.flows[0]);
+    pipe::give(conn::cur.flows[0]);
 }
 
 // ---- the end of a tunnel that was cut
 
 fn cut_side(f: conn::Flow&, to: net::Sock&, side: i64, over: bool) {
     if to.fd < 0 { return; }
-    let empty = drain(f, to);
+    let empty = pipe::drain(f, to);
     for k in 4 { if net::receive(to, net::WIRE) <= 0 { break; } }
     count_bytes();
     if over || to.gone || to.aborted || (empty && net::acknowledged(to)) {
@@ -220,10 +171,10 @@ fn cut_side(f: conn::Flow&, to: net::Sock&, side: i64, over: bool) {
 
 // After T nothing that found no room is passed on.
 fn discard_held() {
-    drain(conn::cur.flows[0], conn::cur.server);
-    drain(conn::cur.flows[1], conn::cur.client);
-    give_pipe(conn::cur.flows[0]);
-    give_pipe(conn::cur.flows[1]);
+    pipe::drain(conn::cur.flows[0], conn::cur.server);
+    pipe::drain(conn::cur.flows[1], conn::cur.client);
+    pipe::give(conn::cur.flows[0]);
+    pipe::give(conn::cur.flows[1]);
     blob::drop(conn::cur.server.out);
     blob::drop(conn::cur.client.out);
 }
@@ -248,7 +199,7 @@ fn log_end() {
     if conn::cur.reason.len == 0 { return; }
     log::begin("INFO", "tunnel closed");
     log::text("client_addr", conn::address());
-    log::text("target", str(conn::cur.host, ":", conn::cur.port));
+    log::text("target", str(conn::host(), ":", conn::cur.port));
     if !conn::cur.direct { log::text("upstream_addr", config::v.proxy); }
     log::text("reason", conn::cur.reason);
     log::number("bytes_up", conn::cur.up_total);
@@ -261,7 +212,7 @@ fn log_idle() {
     if conn::cur.reason != "idle_timeout" || !log::verbose { return; }
     log::begin("DEBUG", "tunnel closed after idle timeout");
     log::text("from", conn::address());
-    log::text("to", str(conn::cur.host, ":", conn::cur.port));
+    log::text("to", str(conn::host(), ":", conn::cur.port));
     log::end();
 }
 
@@ -389,10 +340,13 @@ coro fn connect() {
         client::linger(conn::DRAIN);
         return;
     }
-    if conn::cur.mode != conn::Mode.Refusal { run(); return; }
-    conn::cur.marks[1] = conn::cur.client.passed;
-    conn::cur.flows[1].since = net::now;
-    exchange::relay();
+    if conn::cur.mode == conn::Mode.Plain { run(); return; }
+    // The body that came with the head may have broken the refusal already.
+    if conn::cur.mode == conn::Mode.Refusal {
+        conn::cur.marks[1] = conn::cur.client.passed;
+        conn::cur.flows[1].since = net::now;
+        exchange::relay();
+    }
     conn::close_server();
     if conn::cur.mode == conn::Mode.Cut { cut(); } else { client::linger(conn::DRAIN); }
 }

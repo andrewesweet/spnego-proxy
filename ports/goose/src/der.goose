@@ -2,22 +2,38 @@
 import std;
 namespace der;
 
-// Writes the tag and the length, then the content.
-fn wrap(out: u8[>..]&, tag: u8, content: const u8[:]) {
+// Writes the tag and the length of an element whose n bytes follow.
+fn begin<B>(out: B&, tag: u8, n: i64) {
     out.push(tag);
-    if content.len < 128 { out.push(content.len as! u8); }
-    else if content.len < 256 { out.push(0x81); out.push(content.len as! u8); }
-    else if content.len < 65536 {
+    if n < 128 { out.push(n as! u8); }
+    else if n < 256 { out.push(0x81); out.push(n as! u8); }
+    else if n < 65536 {
         out.push(0x82);
-        out.push((content.len >> 8) as! u8);
-        out.push((content.len & 0xff) as! u8);
+        out.push((n >> 8) as! u8);
+        out.push((n & 0xff) as! u8);
     } else {
         out.push(0x83);
-        out.push((content.len >> 16) as! u8);
-        out.push(((content.len >> 8) & 0xff) as! u8);
-        out.push((content.len & 0xff) as! u8);
+        out.push((n >> 16) as! u8);
+        out.push(((n >> 8) & 0xff) as! u8);
+        out.push((n & 0xff) as! u8);
     }
+}
+
+fn wrap<B>(out: B&, tag: u8, content: const u8[:]) {
+    begin(out, tag, content.len);
     out.append(content);
+}
+
+// The length of an element with n bytes of content.
+fn size(n: i64) -> i64 { n + (if n < 128 { 2 } else if n < 256 { 3 } else if n < 65536 { 4 } else { 5 }) }
+
+// Writes the field [tag] with an INTEGER.
+fn number<B>(out: B&, tag: u8, v: i64) {
+    var n = 1;
+    while v < -(1 << (8 * n - 1)) || v >= 1 << (8 * n - 1) { n += 1; }
+    begin(out, tag, n + 2);
+    begin(out, 0x02, n);
+    for k in n { out.push(((v >> (8 * (n - 1 - k))) & 0xff) as! u8); }
 }
 
 // The content of the first element of s and what follows it. False if s is cut or
@@ -37,54 +53,66 @@ fn open(s: const u8[:], tag: u8) -> const u8[:], const u8[:], bool {
     return s[at..at + n], s[at + n..], true;
 }
 
-// The error code of a KRB-ERROR (RFC 4120 5.9.1), -1 if the reply is none.
-fn krb_error(reply: const u8[:]) -> i64 {
-    let outer, a, is_error = open(reply, 0x7e);
-    if !is_error { return -1; }
-    let fields, b, ok = open(outer, 0x30);
-    if !ok { return -1; }
+// The content of the first element with that tag among those in s.
+fn field(s: const u8[:], tag: u8) -> const u8[:], bool {
     var at = 0;
-    while at < fields.len {
-        let tag = fields[at];
-        let content, rest, whole = open(fields[at..], tag);
-        if !whole { return -1; }
-        if tag == 0xa6 {
-            let digits, c, number = open(content, 0x02);
-            if !number || digits.len == 0 || digits.len > 4 { return -1; }
-            var code = 0;
-            for d in digits { code = code * 256 + d; }
-            return code;
-        }
-        at = fields.len - rest.len;
+    while at < s.len {
+        let content, rest, whole = open(s[at..], s[at]);
+        if !whole { return s, false; }
+        if s[at] == tag { return content, true; }
+        at = s.len - rest.len;
     }
-    return -1;
+    return s, false;
 }
 
-let SPNEGO = "\x2b\x06\x01\x05\x05\x02";
-let KRB5 = "\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
+// The number in the field [tag] of the sequence fields, -1 for none of 0 to 2^31 - 1.
+fn number_in(fields: const u8[:], tag: u8) -> i64 {
+    let content, found = field(fields, tag);
+    if !found { return -1; }
+    let digits, rest, whole = open(content, 0x02);
+    if !whole || digits.len == 0 || digits.len > 4 || digits[0] >= 0x80 { return -1; }
+    var n = 0;
+    for d in digits { n = n * 256 + d; }
+    return n;
+}
 
-// The first token of a SPNEGO negotiation (RFC 4178) that offers Kerberos alone,
-// with an AP-REQ in the frame of RFC 4121.
-fn negotiate(ap_req: const u8[:], out: u8[>..]&) {
-    var oid: u8[>..] = [];
-    wrap(oid, 0x06, KRB5);
-    var inner: u8[>..] = [];
-    inner.append(oid);
-    inner.append("\x01\x00");
-    inner.append(ap_req);
-    var mech_token: u8[>..] = [];
-    wrap(mech_token, 0x60, inner);
-    var octets: u8[>..] = [];
-    wrap(octets, 0x04, mech_token);
-    var list: u8[>..] = [];
-    wrap(list, 0x30, oid);
-    var body: u8[>..] = [];
-    wrap(body, 0xa0, list);
-    wrap(body, 0xa2, octets);
-    var sequence: u8[>..] = [];
-    wrap(sequence, 0x30, body);
-    var token: u8[>..] = [];
-    wrap(token, 0x06, SPNEGO);
-    wrap(token, 0xa0, sequence);
-    wrap(out, 0x60, token);
+// The fields of a Kerberos message (RFC 4120 5.10), and whether it has that tag.
+fn message(s: const u8[:], tag: u8) -> const u8[:], bool {
+    let outer, a, found = open(s, tag);
+    if !found { return s, false; }
+    let fields, b, whole = open(outer, 0x30);
+    return fields, whole;
+}
+
+const AS_REQ = 0x6a;
+const AS_REP = 0x6b;
+const KRB_ERROR = 0x7e;
+
+// The error code of a KRB-ERROR (RFC 4120 5.9.1), -1 if the reply is none.
+fn krb_error(reply: const u8[:]) -> i64 {
+    let fields, is_error = message(reply, KRB_ERROR);
+    return if is_error { number_in(fields, 0xa6) } else { -1 };
+}
+
+let SPNEGO = "\x06\x06\x2b\x06\x01\x05\x05\x02";
+let KRB5 = "\x06\x09\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
+
+// Writes what precedes an AP-REQ of n bytes in the first token of a SPNEGO
+// negotiation (RFC 4178) that offers Kerberos alone, in the frame of RFC 4121.
+fn negotiate(out: u8[>..]&, n: i64) {
+    let mech_token = KRB5.len + 2 + n;
+    let octets = size(mech_token);
+    let list = size(KRB5.len);
+    let sequence = size(list) + size(size(octets));
+    begin(out, 0x60, SPNEGO.len + size(size(sequence)));
+    out.append(SPNEGO);
+    begin(out, 0xa0, size(sequence));
+    begin(out, 0x30, sequence);
+    begin(out, 0xa0, list);
+    wrap(out, 0x30, KRB5);
+    begin(out, 0xa2, size(octets));
+    begin(out, 0x04, octets);
+    begin(out, 0x60, mech_token);
+    out.append(KRB5);
+    out.append("\x01\x00");
 }

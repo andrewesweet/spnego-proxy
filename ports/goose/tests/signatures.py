@@ -9,13 +9,11 @@ for a pointer to a number of that size, to a pointer or to a struct.
 import re
 import sys
 
-HEADERS = """arpa/inet.h fcntl.h krb5.h netdb.h netinet/in.h openssl/err.h openssl/ssl.h openssl/x509v3.h poll.h profile.h
+HEADERS = """arpa/inet.h fcntl.h krb5.h netdb.h netinet/in.h openssl/aes.h openssl/err.h openssl/sha.h openssl/ssl.h openssl/x509v3.h poll.h profile.h
 pthread.h resolv.h signal.h stdlib.h string.h sys/epoll.h sys/eventfd.h sys/mman.h sys/resource.h sys/socket.h sys/stat.h
 sys/uio.h termios.h unistd.h""".split()
 SIZES = {"u8": 1, "i32": 4, "u32": 4, "i64": 8, "u64": 8}
 CHECK = """
-// MIT exports this one, but no header has it (lib/krb5/os/toffset.c).
-extern "C" krb5_error_code krb5_set_debugging_time(krb5_context, krb5_timestamp, krb5_int32);
 template <class T> struct Is { static constexpr bool pointer = false; static constexpr int to = 0; };
 template <class T> constexpr int size_to() {
     if constexpr (__is_void(T) || __is_function(T) || __is_class(T) || __is_union(T) || __is_array(T)) return -1;
@@ -51,6 +49,9 @@ static_assert(!match(&SSL_read, 4, 4, 0, 4) && !match(&ERR_get_error, 4) && !mat
 static_assert(!match(&getsockopt, 4, 4, 4, 4, 0, -8) && match(&getsockopt, 4, 4, 4, 4, 0, -4));
 """
 
+# string.h of C++ has two of some functions, for const and not. The library has one.
+OVERLOADED = {"memchr": "static_cast<const void *(*)(const void *, int, size_t) noexcept>(&memchr)"}
+
 
 def size(kind):
     kind = kind.replace("const ", "").strip()
@@ -61,7 +62,7 @@ def size(kind):
 
 
 def main():
-    print("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif")
+    print("#ifndef _GNU_SOURCE\n#define _GNU_SOURCE\n#endif\n#define OPENSSL_SUPPRESS_DEPRECATED")
     for h in HEADERS:
         print(f"#include <{h}>")
     print(CHECK)
@@ -73,8 +74,7 @@ def main():
             for name, args, result, symbol in re.findall(r'\bfn (\w+)\((.*?)\)(?: -> (\w+))?(?: = "(\w+)")?;', line) if inside else ():
                 sizes = [size(a.split(":", 1)[1]) for a in args.split(",") if a.strip()]
                 c = symbol or name
-                # string.h of C++ has two of some functions, for const and not. The library has one.
-                print(f'static_assert(match(&{c}, {", ".join(map(str, [size(result) if result else 100, *sizes]))}), "{path}: {name}");')
+                print(f'static_assert(match({OVERLOADED.get(c, "&" + c)}, {", ".join(map(str, [size(result) if result else 100, *sizes]))}), "{path}: {name}");')
                 n += 1
             if inside and line.rstrip().endswith("}"):
                 inside = False

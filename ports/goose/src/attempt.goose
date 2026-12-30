@@ -11,6 +11,7 @@ import shared;
 import krb;
 import kdc;
 import der;
+import derive;
 import password;
 namespace attempt;
 
@@ -18,6 +19,9 @@ const PREAUTH_FAILED = 24;
 const PREAUTH_REQUIRED = 25;
 const WRONG_REALM = 68;
 const MORE_PREAUTH = 91;
+const ETYPE_INFO2 = 19;
+// The library decides about more rounds. It refuses less than 4,096.
+const MOST_ROUNDS = 1000000;
 // The first code of the Kerberos table of com_err.
 const KDC_ERRORS = -1765328384;
 
@@ -115,16 +119,8 @@ fn judge(reply: const u8[:]) -> i64 {
 // The ticket is as old as the difference of the clocks, and it ends by the clock
 // of this host.
 fn untimely(c: const krb::Creds&) -> bool {
-    var tolerance: i32     = 300;
-    var text:      u8[>..] = [];
-    if krb::setting(ctx, ["libdefaults", "clockskew"], text) > 0 {
-        let one, rest, more = split_once(text, '\n');
-        let z = krb::z(one);
-        var given: i32 = 0;
-        if krb::krb5_string_to_deltat(z[0], given) == 0 { tolerance = given; }
-    }
     let start = if c.starttime != 0 { c.starttime } else { c.authtime };
-    if abs(wall() - start) > tolerance {
+    if abs(wall() - start) > krb::tolerance(ctx) {
         because("clock skew too great between this host and the KDC");
         return true;
     }
@@ -165,14 +161,92 @@ fn login(h: shared::Hub&) -> Got {
     krb::krb5_get_init_creds_opt_set_renew_life(opt, 0);
     krb::krb5_get_init_creds_opt_set_forwardable(opt, 0);
     krb::krb5_get_init_creds_opt_set_proxiable(opt, 0);
+    // It lives as long as this login, and is wiped when it is closed.
+    var keys: u64 = 0;
+    let name = krb::z(str("MEMORY:", id));
+    code = krb::krb5_kt_resolve(ctx, name[0], keys);
+    if code != 0 { local(code); return Got.Refused; }
+    defer krb::krb5_kt_close(ctx, keys);
     var icc: u64 = 0;
     code = krb::krb5_init_creds_init(ctx, client, 0, 0, 0, opt, icc);
     if code != 0 { local(code); return Got.Refused; }
     defer krb::krb5_init_creds_free(ctx, icc);
-    return converse(h, icc);
+    return converse(h, icc, client, keys);
 }
 
-fn converse(h: shared::Hub&, icc: u64) -> Got {
+// What a KDC says about the key that it wants (RFC 4120 5.2.7.5).
+struct Wanted { enctype: i64, salt: u8[..256], rounds: i64 }
+
+// The first type in ETYPE-INFO2 if derive knows it and it is the first in the request.
+// With any other key the library would change the order of its types, which is that of
+// krb5.conf: it moves the types of a keytab to the front.
+fn wanted(reply: const u8[:], request: const u8[:]) -> Wanted, bool {
+    var w = Wanted { .. };
+    let fields, is_error = der::message(reply, der::KRB_ERROR);
+    let data, has_data = der::field(fields, 0xac);
+    let octets, a, plain = der::open(data, 0x04);
+    let methods, b, listed = der::open(octets, 0x30);
+    if !is_error || !has_data || !plain || !listed { return w, false; }
+    var left = methods;
+    while left.len > 0 {
+        let method, rest, whole = der::open(left, 0x30);
+        if !whole { return w, false; }
+        left = rest;
+        if der::number_in(method, 0xa1) != ETYPE_INFO2 { continue; }
+        let value, has_value = der::field(method, 0xa2);
+        let text, c, quoted = der::open(value, 0x04);
+        let entries, d, some = der::open(text, 0x30);
+        let entry, e, first = der::open(entries, 0x30);
+        if !has_value || !quoted || !some || !first { return w, false; }
+        w.enctype = der::number_in(entry, 0xa0);
+        let salted, has_salt = der::field(entry, 0xa1);
+        let salt, f, is_text = der::open(salted, 0x1b);
+        if !has_salt || !is_text || salt.len > 256 { return w, false; }
+        w.salt = salt;
+        w.rounds = derive::ROUNDS;
+        let params, has_params = der::field(entry, 0xa2);
+        if has_params {
+            let count, g, is_count = der::open(params, 0x04);
+            if !is_count || count.len != 4 { return w, false; }
+            w.rounds = 0;
+            for b in count { w.rounds = w.rounds * 256 + b; }
+        }
+        let known = w.enctype == derive::AES128 || w.enctype == derive::AES256;
+        return w, known && w.rounds >= derive::ROUNDS && w.rounds <= MOST_ROUNDS && preferred(request, w.enctype);
+    }
+    return w, false;
+}
+
+fn preferred(request: const u8[:], enctype: i64) -> bool {
+    let fields, is_request = der::message(request, der::AS_REQ);
+    let content, has_body = der::field(fields, 0xa4);
+    let body, a, whole = der::open(content, 0x30);
+    let list, has_list = der::field(body, 0xa8);
+    let types, b, listed = der::open(list, 0x30);
+    let one: u8[..3] = [2, 1, enctype as! u8];
+    return is_request && has_body && whole && has_list && listed && find(types, one) == 0;
+}
+
+// The type of the key that opens an AS-REP, -1 for another reply.
+fn sealed_with(reply: const u8[:]) -> i64 {
+    let fields, is_reply = der::message(reply, der::AS_REP);
+    let content, has_part = der::field(fields, 0xa6);
+    let part, a, whole = der::open(content, 0x30);
+    return if is_reply && has_part && whole { der::number_in(part, 0xa0) } else { -1 };
+}
+
+// Gives the library the finished key. False when it has to derive the key itself.
+fn hand_key(icc: u64, client: u64, keys: u64, w: const Wanted&) -> bool {
+    var key: u8[..32] = [];
+    key.resize(if w.enctype == derive::AES256 { 32 } else { 16 }, 0);
+    derive::key(secret, w.salt, w.rounds, key);
+    var entry = krb::Entry { client: client, key: krb::Key { enctype: w.enctype as! i32, length: key.len as! u32, contents: sys::address_of(key[0]), .. }, .. };
+    let added = krb::krb5_kt_add_entry(ctx, keys, entry) == 0;
+    sys::wipe(key[0], key.len as u64);
+    return added && krb::krb5_init_creds_set_keytab(ctx, icc, keys) == 0;
+}
+
+fn converse(h: shared::Hub&, icc: u64, client: u64, keys: u64) -> Got {
     // The library wants a zero at the end.
     var typed: u8[..4097] = [];
     defer sys::wipe(typed[0], 4097);
@@ -183,6 +257,8 @@ fn converse(h: shared::Hub&, icc: u64) -> Got {
     var reply: u8[>..] = [];
     var proving = false;        // the next message is the first one of the proof
     var proved = false;
+    var handed: i64 = -1;       // the type of the key that the library got
+    var moved = false;          // another realm knows the user, and the key would have the wrong name
     loop {
         var request = krb::Data { .. };
         var realm = krb::Data { .. };
@@ -198,6 +274,12 @@ fn converse(h: shared::Hub&, icc: u64) -> Got {
         proved = proved || proving;
         proving = false;
         let answer = judge(reply);
+        moved = moved || answer == WRONG_REALM;
+        if handed >= 0 && (answer == WRONG_REALM || sealed_with(reply) != handed && answer < 0) {
+            handed = -1;
+            code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]);
+            if code != 0 { local(code); return Got.Refused; }
+        }
         if answer == PREAUTH_REQUIRED && !proved {
             read_password(h);
             if value != breaker::Value.Fit { return Got.Barred; }
@@ -206,6 +288,12 @@ fn converse(h: shared::Hub&, icc: u64) -> Got {
             typed.push(0);
             code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]);
             if code != 0 { local(code); return Got.Refused; }
+            let w, known = wanted(reply, ffi::bytes(request.data, request.length));
+            if known && !moved {
+                if hand_key(icc, client, keys, w) { handed = w.enctype; }
+                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }
+                if code != 0 { local(code); return Got.Refused; }
+            }
             proving = true;
         } else if answer == PREAUTH_FAILED && proved {
             reject(h);
@@ -317,7 +405,10 @@ fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {
     if code != 0 { local(code); return Got.Refused; }
     // A ticket whose key makes no token must not replace one that works.
     var trial: u8[>..] = [];
-    code = krb::token(ctx, fresh, wall(), 0, trial);
+    var maker = krb::Maker { .. };
+    code = krb::prepare(ctx, fresh, maker);
+    if code == 0 { code = krb::token(ctx, maker, wall(), 0, trial); }
+    krb::forget(ctx, maker);
     if code != 0 { local(code); krb::krb5_free_creds(ctx, fresh); return Got.Refused; }
     var old: u64 = fresh;
     shared::with(h) {

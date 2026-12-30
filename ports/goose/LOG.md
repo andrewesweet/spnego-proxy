@@ -12,9 +12,13 @@ What was decided and why, what the compiler does wrong, what is not proved, and 
   worker adopts the rest. A guardian thread that touches no connection waits for the worker.
 - **Kerberos messages are built by libkrb5 and carried by Goose.** The step functions of libkrb5 do no input or
   output. The proxy asks the breaker before each packet, and knows what it has sent.
+- **The key of a password is made in Goose** for the AES types with SHA-1, from the block functions of
+  libcrypto (`src/derive.goose`). libkrb5 gets it in a keytab in memory. It still makes the key itself for every
+  other type, for a reply without a salt and for an unusual count of rounds. It refuses less than 4,096.
+  The key must have the first type of the request, because libkrb5 moves the types of a keytab to the front.
 - **A login blocks a thread of its own.** So does reading the password file, because it may be a pipe.
-- **Plain tunnels use `splice`.** A pipe belongs to a connection only while bytes wait in it. The number of
-  pipes is fixed at the start, so that a tunnel works without a free descriptor. Without a pipe it copies.
+- **Plain sockets use `splice`** for much data in a tunnel, and for content whose framing stays as it is. A pipe
+  belongs to a connection only while bytes wait in it. Without a pipe, or a free descriptor for one, it copies.
 - `--stack-reserve 16M`: the default reserves 2 GB of address space for each data stack, and a process with
   many threads can meet a limit there.
 
@@ -23,11 +27,10 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 151 functions in five libraries: libc 76, libkrb5 42, libssl 24, libcrypto 8, libresolv 1.
-They call them at 249 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+The sources declare 164 functions in six libraries: libc 84, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
+They call them at 284 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
-result and the parameters of each function with the headers, by size and as a number or a pointer. One function,
-`krb5_set_debugging_time`, is exported by MIT but in no header. Only the test of the authenticators speaks for it.
+result and the parameters of each function with the headers, by size and as a number or a pointer.
 
 ## The compiler at commit 939062aa
 
@@ -77,6 +80,9 @@ with that. The test expected that loopback delivers at once. It passed some 3,00
 The proxy was right: it had received nothing. The test now waits for the kernel, and passes with delays from 50 us
 to 1 ms. That the first failure had this cause is very likely, but its state was not logged.
 
+It still failed in 11 of 12 runs on a laptop with WSL, whose loopback delivers late, and in none of 72 runs in a private
+network. So `test.sh unit` and `test.sh faults` make a network namespace for each test.
+
 ## Checks of the whole proxy
 
 `tests/live.py` runs the real program in a namespace of its own, with a real KDC behind a relay that counts, holds and
@@ -93,7 +99,7 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 38 faults, one at a time. First every check has to pass without a fault. Then
+**Planted faults.** `test.sh faults` plants 47 faults, one at a time. First every check has to pass without a fault. Then
 the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
@@ -131,6 +137,69 @@ The review did not look for secrets, races or errors at the foreign functions in
 - The shared state, the locks and the frees were read once more. One thing was changed: a login that ends after the stop
   does not store its rejected password.
 
+## Round one of the optimisation
+
+The profile of the baseline came first: instructions with callgrind, and system calls with strace, for each request, tunnel
+and GiB. All eight ideas are kept. `token` needs one more library, libk5crypto, which comes with libkrb5. `key` needs
+functions of libcrypto 3 that OpenSSL calls deprecated. `pipes` and `lowat` need options of Linux.
+
+The ratios are from one laptop, with 12 paired blocks and 95 % intervals. The counts are from another machine. A ratio
+below 1 is a gain, except for S1max. `tunnel-calls` is compared with `request-calls`, `pipes` with `tunnel-calls`, `lowat`
+and `names` with the six others, and the rest with the baseline.
+
+| Idea | Technique | Before and after, counted | Ratio on its target | Lines of `src` |
+| --- | --- | --- | --- | --- |
+| `request-calls` | The head goes with its content, a short receive ends the reading | S1: 8.90 to 6.05 system calls for a request | S1max 1.281 [1.279, 1.292] | +32 -13 |
+| `tunnel-calls` | Options come from the listener, nothing known is asked again | S2: 46.8 to 33.0 system calls for a tunnel | S2 CPU 0.962 [0.940, 0.972] | +45 -27 |
+| `pipes` | `splice` for bodies too, 32 pipes of up to 256 KiB for each loop | S3: 40,600 to 14,000 calls for a GiB. S4: 34,000 to 9,300 | S3 0.319 [0.315, 0.326], S4 0.408 [0.405, 0.414] | +195 -108 |
+| `slot` | Smaller slots, fewer globals that each thread copies | S5: 10.02 to 8.72 MiB with 1,000 tunnels | S5 0.864 [0.863, 0.866] | +50 -27 |
+| `token` | The ticket is prepared once, its derived keys are kept | S2: 106,625 to 55,700 instructions for a tunnel | S2 CPU 0.926 [0.917, 0.938] | +196 -72 |
+| `key` | The key of the password comes from the SHA-1 of libcrypto | S8: 74.4 to 21.7 million instructions | S8 0.860 [0.847, 0.876] | +255 -21 |
+| `names` | One pass over a field line, field names are numbers | S1: 20,088 to 14,649 instructions for a request | S1max 1.035 [1.028, 1.042] | +159 -61 |
+| `lowat` | `TCP_NOTSENT_LOWAT` for clients, but not for much data in a tunnel | S6: 135 to between 67 and 71 MiB | S6 peak 0.596 [0.592, 0.599] | +14 |
+
+The time for each idea was not recorded. The calls into libraries went from 151 functions at 249 places to 164 at 284.
+
+**The first six together** against the baseline: S1max 1.286 [1.278, 1.292], and 1.281 [1.272, 1.288] with a changing field.
+S1 CPU 1.013 [0.999, 1.024] on one core and 0.915 [0.893, 0.938] with the delay of a LAN. S2 CPU 0.888 [0.846, 0.895], on two
+cores 0.859 [0.849, 0.876]. S3 0.323 for a download and 0.322 for an upload. S4 0.421 [0.411, 0.428]. S5 0.857
+[0.856, 0.858]. S8 0.852 [0.845, 0.855].
+
+- **`names` was raced twice.** Alone it gained 1.022 [1.016, 1.030] with equal heads, below the 3 % that an idea needs, and
+  1.032 with a changing field. The table has its second race, on the six others.
+- **`lowat` had to be changed.** Its first form made S4 4.4 % worse. With the limit the kernel refuses more writes of a bulk
+  transfer: 1.32 times as many [1.24, 1.43], and 0.995 [0.95, 1.04] since much data in a tunnel ends the limit. That this is
+  the whole loss was not shown. Larger limits did not help. A slow client of such a tunnel costs as much as before.
+- **`lowat` and the p99 of the quick clients in S6:** 1.065 [1.004, 1.187]. No count explains it. With `lowat` 2.4 % of the turns
+  of a loop do work for slow readers, without it 5 to 7 %, and the median of that work is 512 KiB in both.
+- **`key` failed FEAT-RULE-54 in its first form.** libkrb5 moves the types of a keytab to the front of its next request, against
+  the order of `krb5.conf`. Now it gets a key only for the first type of the request.
+- Tried and given up before a race: `malloc_trim` after a login (no gain), `TCP_WINDOW_CLAMP` and a smaller receive buffer on the
+  side of the server (little gain, or slow with a far server).
+
+### The review of round one
+
+Astra reviewed commit 3dbb0eba against the baseline once. The first three were wrong answers that the baseline did not give.
+Each has a live case that the baseline passes and that commit fails.
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| A refused CONNECT whose body broke in the same receive as its head went on as a tunnel, and its head was sent twice | Only a 2xx starts a tunnel | `live broken-refusal` |
+| A server that closed right behind its answer got the next pipelined request, which ended as a 502. The short receive had ended the reading before the end was seen | A connection is read once more before it is used again, if epoll was not asked since a short receive | `live quick-close` |
+| A login failed after a KDC had named another realm. The keytab still had the first realm in the name | After a referral the library derives the key | `live referral` |
+| The proxy built a token from a ticket that had ended while it waited for the connection. libkrb5 had refused that beyond the clock skew | The same check, with the same codes as the library at each boundary | `kerberos_test` |
+| The model of the tunnel no longer sent bytes through pipes: the first empty turn switched `splice` off | It is switched on before each step. A pipe that loses a byte is found | `tunnel_test` |
+| Some working copies of the password key were not wiped | They are. No test fails without it: the search of `live secrets` found no part of the key after a login, even without any wipe, because the stack of the thread is gone. The search does find a keytab that was not closed | `live secrets` |
+| README said that at most 128 KiB wait unsent for a client. One write can go beyond that | The text | - |
+
+One finding is older than this round and not repaired. It is the first of the known weaknesses.
+
+Medians of the baseline on that laptop, 16 blocks, one core:
+
+| S1max | S1 CPU, p99 | S2 CPU, p99 | S3 down, up | S4 | S5, 1,600 tunnels | S6 p99, peak | S7 | S8 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 117,600/s | 38.2 ms for 1,000, 0.313 ms | 0.168 ms, 0.608 ms | 269.5, 273.6 ms for a GiB | 195.5 ms for a GiB | 9.6 MiB | 0.270 ms, 134 MiB | 79,700/s | 19.1 ms |
+
 ## Proof tools
 
 What there is: bounds, overflow and tag checks at run time (`--debug` adds the last two), `goose check --claims`, which
@@ -157,20 +226,21 @@ What Goose lacks, compared with other languages:
 - That a long run loses no memory in the C heap.
 - The logins against another KDC than that of MIT Kerberos.
 
-## Ideas, not used in the baseline
+## Ideas, not used so far
 
 - A head is copied three times on its way: to the scan, to the parser and to the output.
-- Every receive goes on until `EAGAIN`. A short receive says the same with one call less.
 - The hub is copied in and out as a whole under its mutex. Most requests need three fields of it.
 - `SSL_MODE_RELEASE_BUFFERS` for idle tunnels over TLS.
-- Each step copies the connection and its frame, about 1.6 KB, in and out.
+- Each step copies the connection and its frame, about 1.2 KB, in and out.
 - `-march` and profile-guided builds through the C compiler.
 
 ## Known weaknesses
 
+- Two tokens can have the same time and microseconds, against BREAKER-11. It takes a clock that was set back into the very second
+  of a token that was made 1,000,000 tokens, or a multiple of it, earlier. The microseconds count the tokens of the process.
 - A worker that is lost leaves the TLS session and the buffers of the lost connection in the C heap.
-- The pipes count against a limit of the user, whether they are used or not. Beyond it Linux makes them small, and
-  tunnels get slower. Many proxies of one user reach it, or one with more than 64 loops. FEAT-TUNNEL-3 failed for this
+- The pipes count against a limit of the user as long as they are open. Beyond it Linux makes them small, and
+  tunnels get slower. Several busy proxies of one user can reach it. FEAT-TUNNEL-3 failed for this
   reason once, beside a run of `conform`: 513 calls instead of 65. 1,100 open pipes of another process show the same.
 - A login thread that is lost does not free its libkrb5 objects, and does not wipe its copy of the password.
 - The place of a name lookup is lost if its thread breaks a check. There are 64 places.

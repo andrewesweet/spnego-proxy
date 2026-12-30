@@ -7,6 +7,7 @@ import net;
 import blob;
 import conn;
 import client;
+import pipe;
 import tunnel;
 import dial;
 import serve;
@@ -130,14 +131,16 @@ fn follow_up(k: i64) {
 fn bury(k: i64) {
     dial::forget();
     conn::drop_tries();
-    tunnel::give_pipe(conn::cur.flows[0]);
-    tunnel::give_pipe(conn::cur.flows[1]);
+    pipe::give(conn::cur.flows[0]);
+    pipe::give(conn::cur.flows[1]);
     conn::close_server();
     conn::close_client();
     blob::drop(conn::cur.inbox);
     blob::drop(conn::cur.back);
     blob::drop(conn::cur.head);
     blob::drop(conn::cur.route);
+    blob::drop(conn::cur.host);
+    blob::drop(conn::cur.peer);
     release(conn::cur.place);
     conn::cur.place = conn::Place.None;
     free.push(k);
@@ -154,26 +157,18 @@ fn release(place: conn::Place) {
     if waiting { shared::wake_all(hub); }
 }
 
-fn mark(s: net::Sock&, events: u32) {
-    let bad = (events & sys::EPOLLERR) != 0 || ((events & sys::EPOLLHUP) != 0 && !s.shut);
-    if bad { s.aborted = true; }
-    if bad || (events & (sys::EPOLLIN | sys::EPOLLRDHUP | sys::EPOLLPRI | sys::EPOLLHUP)) != 0 { s.readable = true; }
-    if bad || (events & sys::EPOLLOUT) != 0 { s.writable = true; }
-    if (events & sys::EPOLLPRI) != 0 { s.urgent = true; }
-}
-
 // An event names a slot and one registration in it. An old one finds nobody.
 fn dispatch(tag: u64, events: u32) {
     let k = (tag >> 32) as i64;
     if k >= conn::header.top { return; }
     load(k);
     if conn::cur.place == conn::Place.None { return; }
-    if tag == conn::cur.tags[conn::CLIENT] { mark(conn::cur.client, events); }
-    else if tag == conn::cur.tags[conn::SERVER] { mark(conn::cur.server, events); }
+    if tag == conn::cur.tags[conn::CLIENT] { net::mark(conn::cur.client, events); }
+    else if tag == conn::cur.tags[conn::SERVER] { net::mark(conn::cur.server, events); }
     else {
         let t = find_index(conn::cur.tries) { it.tag == tag && it.fd >= 0 };
         if t < 0 { return; }
-        conn::cur.tries[t].ready = true;
+        conn::cur.tries[t].events = events;
     }
     step(k);
 }
@@ -248,13 +243,13 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     conn::cur = conn::fresh();
     conn::cur.seq = seq;
     conn::cur.client = net::over(fd);
+    conn::cur.client.sparing = true;
     conn::cur.from = from;
     conn::cur.place = place;
     conn::cur.since = net::now;
     live += 1;
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
     run_marker(k);
-    net::tune(fd);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, fd, sys::EPOLL_CTL_ADD);
     let start = serve::session {};
     put_frame(conn::frame_at(k), start, frame_size as u64);
@@ -405,13 +400,14 @@ fn adopt() -> i64 {
         ready.push(k);
         store(k);
     }
-    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { tunnel::renew(p); tunnel::free.push(p); } }
+    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::free.push(p); } }
     return lost;
 }
 
 fn begin(from: i32, memory: u64, wake: i32) {
     listener = from;
     conn::memory = memory;
+    net::make_room();
     conn::wake_fd = wake;
     assert(frame_size <= conn::ROOM);
     conn::get_header(conn::header, memory, conn::header_size as u64);
@@ -433,6 +429,7 @@ thread_fn worker(from: i32, memory: u64, wake: i32) {
     var evs: sys::EpollEvent[EVENTS] = [sys::EpollEvent { 0, 0 }; EVENTS];
     loop {
         let n = sys::epoll_wait(conn::header.epoll, evs[0], EVENTS, patience());
+        net::turn = (net::turn + 1) & 0x3fffffff;
         net::now = clock_ns();
         for i in n {
             let tag = evs[i].data;

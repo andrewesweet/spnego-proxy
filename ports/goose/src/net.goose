@@ -9,13 +9,20 @@ import tls;
 namespace net;
 
 const WIRE = 65536;
+// The bytes that wait in the kernel for a slow client, beside those under way to it.
+const UNSENT = 131072;
 // The bytes of the last receive. They are used or kept before the next one.
-var wire: u8[WIRE] = [0; WIRE];
+// Each new thread gets a copy of every global, so only a loop makes room for them.
+var wire: u8[>..<] = [];
+fn make_room() { wire.resize(WIRE, 0); }
+// Counts the times that this loop has asked epoll.
+var turn: i32 = 1;
 // Monotonic nanoseconds at the start of the running step.
 var now: i64 = 0;
 
 struct Sock {
     fd:       i32,
+    turn:     i32,          // of the loop, when a short receive was believed
     ssl:      u64,
     readable: bool,         // as far as epoll has told
     writable: bool,
@@ -25,7 +32,9 @@ struct Sock {
     shut:     bool,         // this side has ended its sending
     owing:    bool,         // the transport had no room yet for the close_notify
     urgent:   bool,         // the peer has sent an urgent mark
+    leaving:  bool,         // epoll has told of an end or an error, which a receive has to fetch
     old_tls:  bool,         // TLS 1.2, which cannot end one direction alone
+    sparing:  bool,         // the kernel takes at most UNSENT bytes for later
     fault:    tls::Fault,
     out:      blob::Blob,   // received, and not yet passed on to this peer
     passed:   i64,          // bytes passed on so far
@@ -37,6 +46,23 @@ struct Sock {
 fn none() -> Sock { Sock { fd: -1, .. } }
 fn over(fd: i32) -> Sock { Sock { fd: fd, readable: true, writable: true, .. } }
 
+// A bulk transfer needs what the kernel can hold.
+fn spare_no_more(s: net::Sock&) {
+    if !s.sparing { return; }
+    s.sparing = false;
+    sys::set_option(s.fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, 0);
+}
+
+// Notes what epoll has told.
+fn mark(s: net::Sock&, events: u32) {
+    let bad = (events & sys::EPOLLERR) != 0 || ((events & sys::EPOLLHUP) != 0 && !s.shut);
+    if bad { s.aborted = true; }
+    if bad || (events & (sys::EPOLLIN | sys::EPOLLRDHUP | sys::EPOLLPRI | sys::EPOLLHUP)) != 0 { s.readable = true; }
+    if bad || (events & sys::EPOLLOUT) != 0 { s.writable = true; }
+    if (events & sys::EPOLLPRI) != 0 { s.urgent = true; }
+    if bad || (events & (sys::EPOLLRDHUP | sys::EPOLLHUP)) != 0 { s.leaving = true; }
+}
+
 fn held(s: const Sock&) -> i64 { blob::len(s.out) }
 
 fn fail(s: Sock&, fault: tls::Fault) {
@@ -44,6 +70,10 @@ fn fail(s: Sock&, fault: tls::Fault) {
     if s.fault == tls::Fault.None { s.fault = fault; }
     blob::drop(s.out);
 }
+
+// The next receive looks again if epoll has not been asked since a short one. What came
+// between that event and that receive has not been told yet.
+fn doubt(s: Sock&) { if s.turn == turn { s.readable = true; } }
 
 // Receives into wire. Gives the number of bytes, 0 if none is there yet, and -1
 // if none will come any more.
@@ -54,7 +84,13 @@ fn receive(s: Sock&, room: i64) -> i64 {
     if s.ssl != 0 { return receive_tls(s, n); }
     loop {
         let got = sys::recv(s.fd, wire[0], n as u64, 0);
-        if got > 0 { s.got += got; return got; }
+        // A receive also ends short at an urgent mark. What comes later is a new event.
+        if got > 0 {
+            s.got += got;
+            s.readable = got == n || s.leaving || s.urgent;
+            if !s.readable { s.turn = turn; }
+            return got;
+        }
         if got == 0 { s.ended = true; return -1; }
         let e = sys::errno();
         if e == sys::EINTR { continue; }

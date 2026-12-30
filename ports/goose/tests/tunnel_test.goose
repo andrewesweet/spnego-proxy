@@ -9,6 +9,7 @@ import kdc;
 import conn;
 import config;
 import events;
+import pipe;
 import tunnel;
 import log;
 
@@ -64,8 +65,8 @@ fn wake_up() {
     var evs: sys::EpollEvent[8] = [sys::EpollEvent { 0, 0 }; 8];
     let n = sys::epoll_wait(conn::header.epoll, evs[0], 8, 0);
     for i in n {
-        if evs[i].data == conn::cur.tags[conn::CLIENT] { events::mark(conn::cur.client, evs[i].events); }
-        if evs[i].data == conn::cur.tags[conn::SERVER] { events::mark(conn::cur.server, evs[i].events); }
+        if evs[i].data == conn::cur.tags[conn::CLIENT] { net::mark(conn::cur.client, evs[i].events); }
+        if evs[i].data == conn::cur.tags[conn::SERVER] { net::mark(conn::cur.server, evs[i].events); }
     }
 }
 
@@ -97,7 +98,7 @@ fn start() {
     conn::cur.server = net::over(server);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, client, sys::EPOLL_CTL_ADD);
     conn::cur.tags[conn::SERVER] = conn::watch(conn::SERVER, server, sys::EPOLL_CTL_ADD);
-    conn::cur.host = "a.test";
+    blob::refill(conn::cur.host, "a.test");
     over = false;
     reason = "";
     shift = 0;
@@ -198,7 +199,7 @@ fn judge() {
     look(0);
     look(1);
     for f in conn::cur.flows { assert(f.pipe < 0); }
-    assert(tunnel::free.len == pipes);
+    assert(pipe::free.len == count(conn::header.pipes) { it.r >= 0 });
 }
 
 // A client that takes nothing, while it goes on to talk.
@@ -216,7 +217,7 @@ fn test_blocked() {
     }
     assert(alive && (conn::cur.flows[1].held > 0 || net::held(conn::cur.client) > 0));
     let held = conn::cur.flows[1].held + net::held(conn::cur.client);
-    assert(held <= 2 * net::WIRE);
+    assert(held <= pipe::SIZE + net::WIRE);
     for k in 3 {
         shift += T / 4;
         talk(0);
@@ -242,7 +243,8 @@ fn test_blocked() {
 fn main() {
     config::v.idle = T;
     open_listener();
-    conn::memory = conn::new_memory(4, conn::PIPES);
+    net::make_room();
+    conn::memory = conn::new_memory(4, 0, pipe::SIZE);
     conn::get_header(conn::header, conn::memory, conn::header_size as u64);
     conn::header.epoll = sys::epoll_create1(0);
     var runs = 0;
@@ -250,12 +252,14 @@ fn main() {
     for k in LENGTH { total *= ALL.len; }
     // Once with splice, and once without a pipe, where the tunnel copies.
     for round in 2 * total {
-        if round == total { pipes = conn::PIPES; for p in pipes { tunnel::free.push(p); } }
+        if round == total { pipes = conn::PIPES; conn::header.pipes_room = conn::PIPES; }
         let code = round % total;
         start();
         var c = code;
         for k in LENGTH {
             happen(ALL[c % ALL.len]);
+            // Little is copied, and only much is spliced. The rounds with pipes splice all.
+            for k in 2 { conn::cur.flows[k].bulk = pipes > 0; }
             run();
             c /= ALL.len;
         }

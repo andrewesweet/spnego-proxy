@@ -8,6 +8,7 @@ test.sh live builds the binaries, with the plants that a case needs.
 import contextlib
 import ctypes
 import fcntl
+import hashlib
 import os
 import pty
 import re
@@ -26,6 +27,61 @@ from lab import Kdc, Proxy, Upstream, answer, echo, ending, threaded, until
 LOST = "event loop lost and started again"
 
 
+# ---- what the kernel holds for a slow client
+
+def held(c):
+    """The bytes of the proxy that the kernel has not sent to the client c yet."""
+    own, port = c.getsockname()[1], c.getpeername()[1]
+    facts = subprocess.run(["ss", "-tinHO", f"sport = :{port} and dport = :{own}"], capture_output=True, text=True, check=True).stdout
+    assert facts, "ss does not know the connection"
+    return int(re.search(r"notsent:(\d+)|$", facts)[1] or 0)
+
+
+def slow_client(work, use):
+    kdc = Kdc(work)
+    size = 8 << 20
+    big = os.urandom(size)
+
+    def get(c, head):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + big)
+
+    def most(c, enough=None):
+        """The most that waited while the client read nothing."""
+        seen = 0
+        end = time.monotonic() + 1
+        while time.monotonic() < end and not (enough and seen > enough):
+            seen = max(seen, held(c))
+            time.sleep(0.02)
+        return seen
+
+    def whole(c):
+        got = b""
+        while len(got) < size or not got.endswith(big[-1000:]):
+            got += c.recv(1 << 20)
+        return got.endswith(big)
+
+    def tunnel(c, rest):
+        c.sendall(big)
+        c.close()
+
+    p = Proxy(use["plain"], kdc, Upstream(get=get, tunnel=tunnel))
+    c = p.client()
+    c.sendall(b"GET http://far.test/ HTTP/1.1\r\nHost: x\r\n\r\n")
+    response = most(c)
+    # One piece of the last write may stand above the limit.
+    assert 0 < response <= 131072 + 65536, f"for a response: {response}"
+    assert whole(c)
+    # A tunnel on a fresh connection, and one after a large response.
+    c.sendall(b"CONNECT far.test:443 HTTP/1.1\r\nHost: far.test:443\r\n\r\n")
+    for name, t in [("fresh", p.connect()), ("kept", c)]:
+        waiting = most(t, 400000)
+        assert waiting > 400000, f"for a tunnel on a {name} connection: {waiting}"
+        assert whole(t)
+        t.close()
+    p.stop()
+    print(f"  waiting in the kernel: {response} bytes for a response, more than 400000 for a tunnel")
+
+
 # ---- STD-N1
 
 def early_data(work, use):
@@ -34,6 +90,22 @@ def early_data(work, use):
     assert p.get()[0] == 200 and p.get(extra="Early-Data: 1\r\n")[0] == 200
     assert "early-data" not in up.heads[0].lower()
     assert re.findall(r"(?i)early-data: *(\S+)", up.heads[1]) == ["1"]
+    p.stop()
+
+
+# ---- another realm knows the user
+
+def referral(work, use):
+    kdc, up = Kdc(work), Upstream()
+    other = Kdc(work, realm="OTHER.LOCAL", real=8801)
+    kdc.rule = lambda kind: (68, "elsewhere", b"OTHER.LOCAL")
+    conf = kdc.dir / "referral.conf"
+    conf.write_text("[libdefaults]\n default_realm = TEST.LOCAL\n canonicalize = true\n[realms]\n"
+                    f" TEST.LOCAL = {{\n  kdc = 127.0.0.1:{kdc.port}\n }}\n OTHER.LOCAL = {{\n  kdc = 127.0.0.1:{other.port}\n }}\n"
+                    "[domain_realm]\n localhost = OTHER.LOCAL\n")
+    p = Proxy(use["plain"], kdc, up, conf=conf)
+    status = p.get()[0]
+    assert (status, other.seen) == (200, ["as", "proof", "tgs"]), (status, kdc.seen, other.seen, p.lines)
     p.stop()
 
 
@@ -365,6 +437,61 @@ def idle(work, use):
     until("the log", lambda: p.said("tunnel closed", reason="idle_timeout"))
     p.stop()
     assert not failed, failed
+
+
+# ---- a refusal with a broken body, all in one piece
+
+def broken_refusal(work, use):
+    kdc = Kdc(work)
+
+    class Refuses(Upstream):
+        def serve(self, c):
+            lab.head_of(c)
+            c.sendall(b"HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\n" + self.body)
+            ending(c)
+            c.close()
+
+    up = Refuses()
+    p = Proxy(use["plain"], kdc, up)
+    for body, want in [(b"4\r\nnope\r\n0\r\n\r\n", b"4\r\nnope\r\n0\r\n\r\n"), (b"zz\r\nnope", b""), (b"4\r\nnope\r\nzz\r\n", b"4\r\nnope\r\n")]:
+        up.body = body
+        c = p.ask("CONNECT far.test:443 HTTP/1.1\nHost: far.test:443\n\n")
+        c.settimeout(8)
+        try:
+            got, how = ending(c)
+        except TimeoutError:
+            raise AssertionError(f"the refusal does not end: {body}") from None
+        head, rest = got.split(b"\r\n\r\n", 1)
+        assert head.startswith(b"HTTP/1.1 403 ") and rest == want, (body, got, how)
+        c.close()
+    assert not p.said("tunnel closed"), p.lines
+    p.stop()
+
+
+# ---- the server closes right behind an answer
+
+def quick_close(work, use):
+    """The pause plant lets the close arrive between the event of the answer and its receive."""
+    kdc = Kdc(work)
+
+    def get(c, head):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        time.sleep(0.02)
+        c.close()
+
+    up = Upstream(get=get)
+    p = Proxy(use["pause"], kdc, up)
+    assert p.get()[0] == 200
+    for k in range(5):
+        c = p.client()
+        c.sendall(b"GET http://far.test/ HTTP/1.1\r\nHost: x\r\n\r\n"
+                  b"POST http://far.test/ HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\nhi")
+        got = b""
+        while len(codes := re.findall(rb"HTTP/1.1 (\d+)", got)) < 2:
+            got += c.recv(65536)
+        assert codes == [b"200", b"200"], f"round {k}: {codes} after a close behind the answer"
+        c.close()
+    p.stop()
 
 
 # ---- FEAT-TUNNEL-2 and FEAT-TLS-3
@@ -871,6 +998,19 @@ def memory_of(pid):
     return pages
 
 
+def derived(password):
+    """The key of alice, and what comes before it, in the forms that memory may have."""
+    base = hashlib.pbkdf2_hmac("sha1", password.encode(), b"TEST.LOCALalice", 4096, 32)
+    block = bytes.fromhex("6b65726265726f737b9b5b2b93132b93")       # "kerberos", folded (RFC 3961 5.1)
+    key = b""
+    for _ in range(2):
+        block = subprocess.run(["openssl", "enc", "-aes-256-ecb", "-nopad", "-K", base.hex()], input=block, capture_output=True, check=True).stdout
+        key += block
+    parts = {"PBKDF2": base[:16], "PBKDF2, second block": base[20:32], "key": key[:16], "end of the key": key[16:]}
+    words = {name + ", in words": struct.pack(f"<{len(p) // 4}I", *struct.unpack(f">{len(p) // 4}I", p)) for name, p in parts.items()}
+    return parts | words
+
+
 def secrets(work, use):
     """The password is in memory only while a login needs it, and no log line has it or a token."""
     kdc, up = Kdc(work), Upstream()
@@ -882,6 +1022,8 @@ def secrets(work, use):
     # That the search works: it finds something that the proxy does hold.
     assert b"TEST.LOCAL" in pages
     assert pages.count(lab.PASSWORD.encode()) == 0, f"the password is in memory {pages.count(lab.PASSWORD.encode())} times"
+    left = [name for name, value in derived(lab.PASSWORD).items() if value in pages]
+    assert not left, f"parts of the derived key are in memory: {left}"
     # A rejected one is kept, so that it is not tried again, and once only.
     q = Proxy(use["plain"], kdc, up)
     kdc.set_password(word)
@@ -982,7 +1124,7 @@ def adopt(work, use, kdc, tls):
     for b in bads:
         b.sendall(bytes(4500))
         until("the echo", lambda: b.recv(65536))
-    files = p.files()
+    files, _ = p.files()
     flood = Flood(tunnel)
     until("bytes in flight", lambda: flood.got > 10)
     for b in bads:
@@ -999,7 +1141,10 @@ def adopt(work, use, kdc, tls):
     assert p.get("http://keep.test/", keep)[0] == 200
     # Two for each lost connection: the client and the server.
     # Two more for the tunnel that has ended.
-    until(f"the descriptors, {p.files()} of {files}", lambda: p.files() == files - 10, 2)
+    until(f"the descriptors, {p.files()} of {files}", lambda: p.files()[0] == files - 10, 2)
+    # A new worker takes the free pipes over: one for each direction, beside the two outputs.
+    pipes = p.files()[1]
+    assert pipes <= 6, f"{pipes} descriptors of pipes"
     # The places are free again: 7 at once, of which one is held.
     slow.close()
     more = [p.client() for _ in range(6)]
@@ -1095,6 +1240,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
+    "slow-client": slow_client, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
     "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "last-word": last_word, "calls": calls,
     "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,

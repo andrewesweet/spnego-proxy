@@ -1,9 +1,11 @@
 // MIT Kerberos, declared in Goose from krb5.h and profile.h. The library builds
 // and reads the messages. It never uses the network here: kdc.goose does.
 import std;
+import os;
 import ffi;
 import sys;
 import der;
+import clock;
 namespace krb;
 
 struct Data { magic: i32, length: u32, data: u64 }
@@ -25,10 +27,19 @@ struct Creds {
     second_ticket: Data,
     authdata:      u64,
 }
+struct Principal { magic: i32, pad 4, realm: Data, parts: u64, count: i32, kind: i32 }
+struct Sealed { magic: i32, enctype: i32, kvno: u32, pad 4, text: Data }
+struct Entry { magic: i32, pad 4, client: u64, time: i32, vno: u32, key: Key }
 const CREDS = 120;
+const PRINCIPAL = 40;
+const DATA = 16;
 const STEP_CONTINUE = 1;
-const USE_SEQUENCE = 4;
 const GSS_CHECKSUM = 0x8003;
+const AP_REQ = 14;
+// KRB_AP_ERR_TKT_EXPIRED and KRB_AP_ERR_TKT_NYV in the table of com_err.
+const TICKET_EXPIRED = -1765328352;
+const NOT_YET_VALID = -1765328351;
+const KEY_USE = 11;         // RFC 4120 7.5.1: the authenticator of an AP-REQ
 
 extern "libkrb5.so.3" {
     fn krb5_init_context(ctx: u64&) -> i32;
@@ -50,6 +61,10 @@ extern "libkrb5.so.3" {
     fn krb5_get_init_creds_opt_set_proxiable(opt: u64, on: i32);
     fn krb5_init_creds_init(ctx: u64, client: u64, prompter: u64, data: u64, start: i32, opt: u64, out: u64&) -> i32;
     fn krb5_init_creds_set_password(ctx: u64, icc: u64, password: const u8&) -> i32;
+    fn krb5_init_creds_set_keytab(ctx: u64, icc: u64, keytab: u64) -> i32;
+    fn krb5_kt_resolve(ctx: u64, name: const u8&, keytab: u64&) -> i32;
+    fn krb5_kt_add_entry(ctx: u64, keytab: u64, entry: Entry&) -> i32;
+    fn krb5_kt_close(ctx: u64, keytab: u64) -> i32;
     fn krb5_init_creds_step(ctx: u64, icc: u64, reply: const Data&, request: Data&, realm: Data&, flags: u32&) -> i32;
     fn krb5_init_creds_get_creds(ctx: u64, icc: u64, creds: Creds&) -> i32;
     fn krb5_init_creds_free(ctx: u64, icc: u64);
@@ -71,16 +86,21 @@ extern "libkrb5.so.3" {
     fn krb5_get_host_realm(ctx: u64, host: const u8&, realms: u64&) -> i32;
     fn krb5_free_host_realm(ctx: u64, realms: u64) -> i32;
 
-    fn krb5_auth_con_init(ctx: u64, ac: u64&) -> i32;
-    fn krb5_auth_con_free(ctx: u64, ac: u64) -> i32;
-    fn krb5_auth_con_setflags(ctx: u64, ac: u64, flags: i32) -> i32;
-    fn krb5_auth_con_set_req_cksumtype(ctx: u64, ac: u64, kind: i32) -> i32;
-    fn krb5_mk_req_extended(ctx: u64, ac: u64&, options: i32, data: const Data&, creds: u64, out: Data&) -> i32;
     fn krb5_string_to_deltat(text: const u8&, seconds: i32&) -> i32;
-    fn krb5_set_debugging_time(ctx: u64, seconds: i32, micros: i32) -> i32;
 }
 
-extern "libc.so.6" { fn read_creds(to: Creds&, from: u64, n: u64) -> u64 = "memcpy"; }
+extern "libk5crypto.so.3" {
+    fn krb5_k_create_key(ctx: u64, from: const Key&, key: u64&) -> i32;
+    fn krb5_k_free_key(ctx: u64, key: u64);
+    fn krb5_c_encrypt_length(ctx: u64, enctype: i32, n: u64, sealed: u64&) -> i32;
+    fn krb5_k_encrypt(ctx: u64, key: u64, use: i32, state: u64, from: const Data&, to: Sealed&) -> i32;
+}
+
+extern "libc.so.6" {
+    fn read_creds(to: Creds&, from: u64, n: u64) -> u64 = "memcpy";
+    fn read_principal(to: Principal&, from: u64, n: u64) -> u64 = "memcpy";
+    fn read_data(to: Data&, from: u64, n: u64) -> u64 = "memcpy";
+}
 
 fn message(ctx: u64, code: i32) -> u8[>..] {
     let p = krb5_get_error_message(ctx, code);
@@ -150,26 +170,134 @@ fn realm_of(ctx: u64, host: const u8[:]) -> u8[>..] {
     return out;
 }
 
+// The difference between two clocks that krb5.conf allows, in seconds.
+fn tolerance(ctx: u64) -> i64 {
+    var text: u8[>..] = [];
+    if setting(ctx, ["libdefaults", "clockskew"], text) > 0 {
+        let one, rest, more = split_once(text, '\n');
+        let given = z(one);
+        var seconds: i32 = 0;
+        if krb5_string_to_deltat(given[0], seconds) == 0 { return seconds; }
+    }
+    return 300;
+}
+
 // The checksum of RFC 4121 4.1.1 without channel bindings and without flags.
 let NO_BINDINGS = "\x10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
-// Appends a SPNEGO token made from a service ticket. The authenticator has the
-// time that is given, because the proxy guarantees that no pair repeats.
-fn token(ctx: u64, creds: u64, seconds: i64, micros: i64, out: u8[>..]&) -> i32 {
-    var code = krb5_set_debugging_time(ctx, seconds as! i32, micros as! i32);
-    if code != 0 { return code; }
-    var ac: u64 = 0;
-    code = krb5_auth_con_init(ctx, ac);
-    if code != 0 { return code; }
-    krb5_auth_con_setflags(ctx, ac, USE_SEQUENCE);
-    krb5_auth_con_set_req_cksumtype(ctx, ac, GSS_CHECKSUM);
-    let sum = Data { magic: 0, length: 24, data: sys::address_of(NO_BINDINGS[0]) };
-    var request = Data { .. };
-    code = krb5_mk_req_extended(ctx, ac, 0, sum, creds, request);
-    if code == 0 {
-        der::negotiate(ffi::bytes(request.data, request.length), out);
-        krb5_free_data_contents(ctx, request);
+// What makes the tokens of one service ticket: its key, which keeps the keys derived
+// from it, and the fields that are the same in every token.
+struct Maker {
+    key:     u64,
+    enctype: i32,
+    start:   i64,       // the time of the ticket, with the tolerance
+    ends:    i64,
+    split:   i64,
+    fixed:   u8[>..<],  // up to split the fields [0] to [3] of the Authenticator, then those of the AP-REQ
+}
+
+fn prepare(ctx: u64, creds: u64, maker: Maker&) -> i32 {
+    forget(ctx, maker);
+    var held = Creds { .. };
+    read_creds(held, creds, CREDS);
+    let code = krb5_k_create_key(ctx, held.key, maker.key);
+    if code != 0 { maker.key = 0; return code; }
+    maker.enctype = held.key.enctype;
+    let skew = tolerance(ctx);
+    maker.start = (if held.starttime != 0 { held.starttime } else { held.authtime }) - skew;
+    maker.ends = held.endtime + skew;
+
+    var client = Principal { .. };
+    read_principal(client, held.client, PRINCIPAL);
+    var parts: u8[>..] = [];
+    for k in client.count {
+        var part = Data { .. };
+        read_data(part, client.parts + (k * DATA) as u64, DATA);
+        der::wrap(parts, 0x1b, ffi::bytes(part.data, part.length));
     }
-    krb5_auth_con_free(ctx, ac);
-    return code;
+    var name: u8[>..] = [];
+    der::number(name, 0xa0, client.kind);
+    der::begin(name, 0xa1, der::size(parts.len));
+    der::wrap(name, 0x30, parts);
+    var sum: u8[>..] = [];
+    der::number(sum, 0xa0, GSS_CHECKSUM);
+    der::begin(sum, 0xa1, der::size(NO_BINDINGS.len));
+    der::wrap(sum, 0x04, NO_BINDINGS);
+
+    der::number(maker.fixed, 0xa0, 5);
+    der::begin(maker.fixed, 0xa1, der::size(client.realm.length));
+    der::wrap(maker.fixed, 0x1b, ffi::bytes(client.realm.data, client.realm.length));
+    der::begin(maker.fixed, 0xa2, der::size(name.len));
+    der::wrap(maker.fixed, 0x30, name);
+    der::begin(maker.fixed, 0xa3, der::size(sum.len));
+    der::wrap(maker.fixed, 0x30, sum);
+
+    maker.split = maker.fixed.len;
+    der::number(maker.fixed, 0xa0, 5);
+    der::number(maker.fixed, 0xa1, AP_REQ);
+    maker.fixed.append("\xa2\x07\x03\x05\0\0\0\0\0");
+    der::wrap(maker.fixed, 0xa3, ffi::bytes(held.ticket.data, held.ticket.length));
+    return 0;
+}
+
+fn forget(ctx: u64, maker: Maker&) {
+    if maker.key != 0 { krb5_k_free_key(ctx, maker.key); }
+    maker.key = 0;
+    maker.fixed.clear();
+}
+
+// Random bytes for the sequence numbers. One call to the system fills them.
+var random: u8[256] = [0; 256];
+var unused: i64     = 0;
+
+// The first sequence number: random, and as in MIT Kerberos below 2^30 and not 0.
+fn first_number() -> i64 {
+    if unused == 0 {
+        random_bytes(random);
+        unused = random.len;
+    }
+    unused -= 4;
+    var n = 0;
+    for b in random[unused..unused + 4] { n = n << 8 | b; }
+    return max(n & 0x3fffffff, 1);
+}
+
+// Appends a SPNEGO token. The authenticator has the time that is given, because the
+// proxy guarantees that no pair repeats. The ticket may have ended since the request got it.
+fn token(ctx: u64, maker: Maker&, seconds: i64, micros: i64, out: u8[>..]&) -> i32 {
+    if seconds < maker.start { return NOT_YET_VALID; }
+    if seconds > maker.ends { return TICKET_EXPIRED; }
+    var fields: u8[>..] = [];
+    fields.append(maker.fixed[..maker.split]);
+    der::number(fields, 0xa4, micros);
+    fields.append("\xa5\x11\x18\x0f");
+    clock::kerberos(fields, seconds);
+    der::number(fields, 0xa7, first_number());
+    var plain: u8[>..] = [];
+    der::begin(plain, 0x62, der::size(fields.len));
+    der::wrap(plain, 0x30, fields);
+
+    var n: u64 = 0;
+    let code = krb5_c_encrypt_length(ctx, maker.enctype, plain.len as u64, n);
+    if code != 0 { return code; }
+    let sealed = n as i64;
+    let ticket = maker.fixed[maker.split..];
+    var kind: u8[..16] = [];
+    der::number(kind, 0xa0, maker.enctype);
+    let cipher = kind.len + der::size(der::size(sealed));
+    let request = ticket.len + der::size(der::size(cipher));
+    der::negotiate(out, der::size(der::size(request)));
+    der::begin(out, 0x6e, der::size(request));
+    der::begin(out, 0x30, request);
+    out.append(ticket);
+    der::begin(out, 0xa4, der::size(cipher));
+    der::begin(out, 0x30, cipher);
+    out.append(kind);
+    der::begin(out, 0xa2, der::size(sealed));
+    der::begin(out, 0x04, sealed);
+    let at = out.len;
+    out.resize(at + sealed, 0);
+    let from = Data { magic: 0, length: plain.len as! u32, data: sys::address_of(plain[0]) };
+    var to = Sealed { text: Data { magic: 0, length: n as! u32, data: sys::address_of(out[at]) }, .. };
+    return krb5_k_encrypt(ctx, maker.key, KEY_USE, 0, from, to);
 }

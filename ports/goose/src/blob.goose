@@ -58,6 +58,21 @@ fn skip(b: Blob&, n: i64) {
     if b.at == b.end { drop(b); }
 }
 
+// A copy of all bytes.
+fn text(b: const Blob&) -> u8[>..] {
+    var out: u8[>..] = [];
+    ffi::bytes(b.p + b.at as u64, len(b), out);
+    return out;
+}
+
+// Replaces the bytes, and keeps the memory if they fit.
+fn refill(b: Blob&, bytes: const u8[:]) {
+    if bytes.len > b.cap || bytes.len == 0 { set(b, bytes); return; }
+    b.at = 0;
+    b.end = 0;
+    append(b, bytes);
+}
+
 fn set(b: Blob&, bytes: const u8[:]) {
     drop(b);
     append(b, bytes);

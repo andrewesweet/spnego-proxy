@@ -4,6 +4,7 @@ import net;
 import blob;
 import http;
 import conn;
+import pipe;
 import answer;
 import request;
 import response;
@@ -17,12 +18,16 @@ import log;
 namespace exchange;
 
 const ROUNDS = 16;
+// Content up to this size is copied behind its head, so that both go out with one call.
+const GATHERED = 16384;
 const VERSION = "HTTP/1.";
 
 // Scratch space for one piece of a body.
 var piece:  u8[>..<] = [];
 var plain:  u8[>..<] = [];
 var framed: u8[>..<] = [];
+// While it is set, what goes to the client is added to request::out.
+var gathers: bool = false;
 // The cause that ends the exchange, set in the step that finds it.
 var trouble: answer::Cause = answer::Cause.None;
 
@@ -56,7 +61,7 @@ fn listen() -> Heard {
                 return Heard.Head;
             }
         }
-        let n = net::receive(conn::cur.server, net::WIRE);
+        let n = net::receive(conn::cur.server, pipe::GLANCE);
         if n == 0 { return Heard.Nothing; }
         if n < 0 { return Heard.End; }
         blob::append(conn::cur.back, net::wire[..n]);
@@ -155,7 +160,15 @@ fn upload() -> bool {
         blob::skip(conn::cur.inbox, feed_up(piece));
         return true;
     }
+    let moved = if conn::cur.up == http::Framing.Length { pipe::relay(conn::cur.flows[0], conn::cur.client, conn::cur.server, conn::cur.up_left) } else { 0 };
+    if moved > 0 {
+        conn::cur.up_begun = true;
+        conn::cur.up_left -= moved;
+        conn::cur.up_done = conn::cur.up_left == 0;
+        return true;
+    }
     let n = net::receive(conn::cur.client, net::WIRE);
+    if n >= pipe::GLANCE { conn::cur.flows[0].bulk = true; }
     if n > 0 {
         let used = feed_up(net::wire[..n]);
         blob::append(conn::cur.inbox, net::wire[used..n]);
@@ -194,6 +207,7 @@ fn on_head() {
 fn begin(r: const http::Response&, connect: bool) {
     conn::cur.down = r.body;
     conn::cur.down_left = max(r.length, 0);
+    conn::cur.flows[1] = conn::Flow { pipe: -1, bulk: r.length > net::WIRE, .. };
     conn::cur.down_parts = http::Chunks { .. };
     conn::cur.server_close = r.close;
     let to = if r.body == http::Framing.Chunked && conn::cur.minor == 0 { http::Framing.Close }
@@ -202,21 +216,40 @@ fn begin(r: const http::Response&, connect: bool) {
     conn::cur.down_to = to;
     if to == http::Framing.Close || r.close || client::stop_at > 0 { conn::cur.close = true; }
     response::write(r, to, conn::cur.close, connect);
-    net::give(conn::cur.client, request::out);
     conn::cur.started = true;
     conn::cur.stage = if r.body == http::Framing.None { conn::Stage.Done } else { conn::Stage.Body };
+    let waiting = blob::len(conn::cur.back);
+    if conn::cur.stage == conn::Stage.Body && waiting > 0 && waiting <= GATHERED {
+        gathers = true;
+        feed_waiting(waiting);
+        gathers = false;
+    }
+    net::give(conn::cur.client, request::out);
+}
+
+fn say(bytes: const u8[:]) {
+    if gathers { request::out.append(bytes); } else { net::give(conn::cur.client, bytes); }
+}
+
+// Uses the next n bytes that came with a head.
+fn feed_waiting(n: i64) {
+    piece.clear();
+    blob::read(conn::cur.back, 0, n, piece);
+    let used = feed_down(piece);
+    // Dropped with the connection, if feeding it has ended the exchange.
+    blob::skip(conn::cur.back, used);
 }
 
 fn end_content() {
-    if conn::cur.down_to == http::Framing.Chunked { net::give(conn::cur.client, "0\r\n\r\n"); }
+    if conn::cur.down_to == http::Framing.Chunked { say("0\r\n\r\n"); }
     conn::cur.stage = conn::Stage.Done;
 }
 
 fn pass(content: const u8[:]) {
-    if conn::cur.down_to != http::Framing.Chunked { net::give(conn::cur.client, content); return; }
+    if conn::cur.down_to != http::Framing.Chunked { say(content); return; }
     framed.clear();
     http::encode(content, framed);
-    net::give(conn::cur.client, framed);
+    say(framed);
 }
 
 fn feed_down(bytes: const u8[:]) -> i64 {
@@ -236,6 +269,20 @@ fn feed_down(bytes: const u8[:]) -> i64 {
     return used;
 }
 
+// Moves content that goes on as it came.
+fn relay_down() -> i64 {
+    let sized = conn::cur.down == http::Framing.Length;
+    if !sized && conn::cur.down_to != http::Framing.Close || conn::cur.down == http::Framing.Chunked { return 0; }
+    let n = pipe::relay(conn::cur.flows[1], conn::cur.server, conn::cur.client, if sized { conn::cur.down_left } else { pipe::SIZE });
+    if n == 0 { return 0; }
+    conn::cur.down_since = net::now;
+    if sized {
+        conn::cur.down_left -= n;
+        if conn::cur.down_left == 0 { end_content(); }
+    }
+    return n;
+}
+
 fn download() -> bool {
     if conn::cur.stage == conn::Stage.Head {
         match listen() {
@@ -249,15 +296,11 @@ fn download() -> bool {
     if conn::cur.stage == conn::Stage.Done { return after_answer(); }
     if net::held(conn::cur.client) > 0 { return false; }
     let waiting = blob::len(conn::cur.back);
-    if waiting > 0 {
-        piece.clear();
-        blob::read(conn::cur.back, 0, min(waiting, net::WIRE), piece);
-        let used = feed_down(piece);
-        // Dropped with the connection, if feeding it has ended the exchange.
-        blob::skip(conn::cur.back, used);
-        return true;
-    }
+    if waiting > 0 { feed_waiting(min(waiting, net::WIRE)); return true; }
+    let moved = relay_down();
+    if moved > 0 { return true; }
     let n = net::receive(conn::cur.server, net::WIRE);
+    if n >= pipe::GLANCE { conn::cur.flows[1].bulk = true; }
     if n == 0 { return false; }
     if n < 0 {
         if conn::cur.down == http::Framing.Close && !conn::cur.server.gone { end_content(); } else { broken(); }
@@ -352,18 +395,16 @@ coro fn relay() -> answer::Cause {
 // ---- plain requests
 
 fn set_peer() {
-    conn::cur.peer.clear();
-    if conn::cur.direct { format(conn::cur.peer, conn::cur.host, ":", conn::cur.port); }
+    if conn::cur.direct { blob::refill(conn::cur.peer, str(conn::host(), ":", conn::cur.port)); } else { blob::drop(conn::cur.peer); }
 }
 
 // The kept connection leads to the right host, and nothing has come on it.
 fn fits() -> bool {
+    net::doubt(conn::cur.server);
     client::watch_server();
     if conn::cur.server.fd < 0 || conn::cur.server.gone || conn::cur.server.aborted { return false; }
     if blob::len(conn::cur.back) > 0 || conn::cur.known == conn::cur.direct { return false; }
-    var wanted: u8[..264] = [];
-    if conn::cur.direct { format(wanted, conn::cur.host, ":", conn::cur.port); }
-    return wanted == conn::cur.peer;
+    return !conn::cur.direct || str(conn::host(), ":", conn::cur.port) == blob::text(conn::cur.peer);
 }
 
 // Sends the head, and a token when the upstream proxy needs one.
@@ -389,7 +430,7 @@ fn log_dial(c: answer::Cause) {
     log::text("error_type", answer::text(c).error);
     log::text("client_addr", conn::address());
     if conn::cur.direct {
-        log::text("target", str(conn::cur.host, ":", conn::cur.port));
+        log::text("target", str(conn::host(), ":", conn::cur.port));
         log::text("path", if conn::cur.method == http::Method.Connect { "CONNECT" } else { "HTTP" });
     } else {
         log::text("upstream_addr", config::v.proxy);
@@ -404,7 +445,7 @@ fn log_token(c: answer::Cause) {
     log::text("client_addr", conn::address());
     log::text("upstream_addr", config::v.proxy);
     log::text("method", conn::cur.name);
-    log::text("host", conn::cur.host);
+    log::text("host", conn::host());
     log::end();
 }
 
@@ -413,7 +454,7 @@ fn log_forward(c: answer::Cause) {
     log::text("error", answer::text(c).message);
     log::text("error_type", answer::text(c).error);
     log::text("from", conn::address());
-    if conn::cur.direct { log::text("to", str(conn::cur.host, ":", conn::cur.port)); }
+    if conn::cur.direct { log::text("to", str(conn::host(), ":", conn::cur.port)); }
     else { log::text("to", config::v.proxy); }
     log::end();
 }

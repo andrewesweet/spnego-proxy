@@ -30,10 +30,12 @@ enum Stage { Head, Body, Done }
 
 enum Mode { Plain, Refusal, Tunnel, Cut, Ended }
 
-struct Try { fd: i32, tag: u64, ready: bool }
+struct Try { fd: i32, tag: u64, events: u32 }
 
-// One direction of a tunnel. pipe is an index, -1 while no byte waits in one.
-struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool }
+// One direction of a tunnel, or the content of a message. pipe is an index, -1 while no
+// byte waits in one. bulk is true while so much comes that a splice costs less than a
+// copy. For content, small is true after a small piece, and slow once there was no room.
+struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool, bulk: bool, small: bool, slow: bool }
 
 struct Conn {
     client: net::Sock,
@@ -64,7 +66,7 @@ struct Conn {
     expects: bool,
     told:    bool,              // by a 100 that it may send the content
     direct:  bool,
-    host:    u8[..256],         // the target, in small letters and without brackets
+    host:    blob::Blob,        // the target, in small letters and without brackets
     port:    i64,
     head:    blob::Blob,        // what goes to the server, without a token
     started: bool,              // a byte of an answer has gone to the client
@@ -89,7 +91,7 @@ struct Conn {
     server_close: bool,
 
     // The connection to the server.
-    peer:    u8[..264],         // the host that it leads to, empty for the upstream proxy
+    peer:    blob::Blob,        // the host that it leads to, empty for the upstream proxy
     known:   bool,              // the upstream proxy has authenticated it
     route:   blob::Blob,        // addresses to dial
     next:    i64,               // of these, the next one
@@ -124,22 +126,22 @@ fn fresh() -> Conn {
 // ---- the memory of a loop. It outlives the worker that runs the loop.
 
 struct Header {
-    epoll:   i32,
-    running: i32,               // the slot of the running step, -1 between steps
-    top:     i32,               // slots that were ever used
-    slots:   i32,
-    told:    bool,              // the loop knows of the stop
-    hot:     i32[2 + TRIES],    // the descriptors of the running connection
-    pipes:   Pipe[PIPES],
+    epoll:      i32,
+    running:    i32,            // the slot of the running step, -1 between steps
+    top:        i32,            // slots that were ever used
+    slots:      i32,
+    told:       bool,           // the loop knows of the stop
+    hot:        i32[2 + TRIES], // the descriptors of the running connection
+    pipes_room: i32,            // how many it may open
+    pipe_size:  i32,
+    pipes:      Pipe[PIPES],
 }
 struct Pipe { r: i32, w: i32 }
 
-// Pipes carry what splice moves. Their number is fixed, so that tunnels work on
-// when the process has no descriptor left.
-const PIPES = 16;
-const PIPE_SIZE = 65536;
-const HEADER = 256;
-const ROOM = 512;
+// What a loop may open at most. Each one is opened when bytes want it.
+const PIPES = 32;
+const HEADER = 512;
+const ROOM = 352;
 
 extern "libc.so.6" {
     fn get_conn(to: Conn&, from: u64, n: u64) -> u64 = "memcpy";
@@ -157,20 +159,12 @@ var memory:  u64 = 0;
 var wake_fd: i32 = -1;
 var header = Header { .. };
 
-// Without a pipe the bytes are copied.
-fn new_pipe() -> Pipe {
-    var fds: i32[2] = [-1, -1];
-    if sys::pipe2(fds[0], sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC) != 0 { return Pipe { -1, -1 }; }
-    return Pipe { fds[0], fds[1] };
-}
-
-fn stride() -> i64 { (conn_size + ROOM + 63) / 64 * 64 }
-fn new_memory(slots: i64, pipes: i64) -> u64 {
+fn stride() -> i64 { (conn_size + ROOM + 15) / 16 * 16 }
+fn new_memory(slots: i64, pipes: i64, pipe_size: i64) -> u64 {
     assert(header_size <= HEADER);
     let p = sys::shared_memory(HEADER + slots * stride());
-    var h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
-                       pipes: [Pipe { -1, -1 }; PIPES] };
-    for k in min(pipes, PIPES) { h.pipes[k] = new_pipe(); }
+    let h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
+                       pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
     put_header(p, h, header_size as u64);
     return p;
 }
@@ -226,5 +220,7 @@ fn earlier(a: i64, b: i64) -> i64 { if a == 0 { b } else if b == 0 { a } else { 
 
 // The client has aborted. One that only ended its sending has not.
 fn client_gone() -> bool { cur.client.gone || cur.client.aborted || cur.client.fd < 0 }
+
+fn host() -> u8[>..] { blob::text(cur.host) }
 
 fn address() -> u8[..64] { sys::text(cur.from) }

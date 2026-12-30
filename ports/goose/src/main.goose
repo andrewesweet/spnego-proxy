@@ -17,6 +17,7 @@ import breaker;
 import source;
 import conn;
 import events;
+import pipe;
 import lookup;
 import version;
 
@@ -136,6 +137,9 @@ fn bind_listener() -> i32, sys::Addr {
         let fd = sys::socket(sys::family(a) as! i32, sys::SOCK_STREAM | sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC, 0);
         if fd < 0 { continue; }
         sys::set_option(fd, sys::SOL_SOCKET, sys::SO_REUSEADDR, 1);
+        // Every accepted socket inherits these options.
+        net::tune(fd);
+        sys::set_option(fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, net::UNSENT);
         if sys::family(a) == sys::AF_INET6 {
             sys::set_option(fd, sys::IPPROTO_IPV6, sys::IPV6_V6ONLY, if host.len > 0 { 1 } else { 0 });
         }
@@ -293,9 +297,10 @@ fn main() {
     };
     let slots = if config::v.max_conns > 0 { min(config::v.max_conns + conn::QUEUE, SLOTS_WITHOUT_LIMIT) }
         else { SLOTS_WITHOUT_LIMIT };
-    let pipes = clamp(files / (32 * n), 1, conn::PIPES);
+    let pipes = clamp(min(files / (32 * n), pipe::PAGES / (16 * n)), 1, conn::PIPES);
+    let pipe_size = pipe::size_for(pipes * n);
     announce(bound);
-    for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots, pipes), h.wake[k]); }
+    for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots, pipes, pipe_size), h.wake[k]); }
     wait_for_stop(h, signals);
     stop(h, listener);
     exit(0);

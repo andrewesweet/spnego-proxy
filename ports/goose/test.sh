@@ -4,6 +4,7 @@
 #   test.sh live CASE...    checks of the whole proxy, listed in tests/live.py
 #   test.sh faults [FAULT...]  plants a fault for each check, which must then fail
 # live and faults need a KDC (krb5-kdc, krb5-admin-server), unshare, openssl and strace.
+# unit needs unshare: the loopback of a host may deliver late, as that of WSL does.
 set -euo pipefail
 cd "$(dirname "$0")"
 goose=${GOOSE:-$HOME/.local/share/goose-toolchain/939062aa/bin/goose}
@@ -34,7 +35,7 @@ all() { # waits for the processes given and fails if one of them did
 run() { # NAME [PLANTS]
 	local out=$1${2:+-$2}
 	build "$out" "$1" "$(sed -n 's/^\/\/ plant: //p' "tests/$1.goose") ${2:-}" --debug
-	timeout 120 "$work/$out" 2>"$work/$out.err" || { tail -5 "$work/$out.err" >&2; echo "FAIL: $out" >&2; return 1; }
+	timeout 120 unshare -rn sh -c 'ip link set lo up && exec "$0"' "$work/$out" 2>"$work/$out.err" || { tail -5 "$work/$out.err" >&2; echo "FAIL: $out" >&2; return 1; }
 }
 
 lint() {
@@ -65,6 +66,7 @@ planted() {
 	adoption | adoption-in-drain) echo loop ;;
 	adoption-of-login) echo login login-locked ;;
 	refusal) echo login ;;
+	quick-close) echo pause ;;
 	esac
 }
 
@@ -86,6 +88,7 @@ FAULTS='
 high-water    unit kerberos_test and the clock 20270115080000
 same-micros   unit kerberos_test two authenticators are the same
 keep-typed    unit kerberos_test a password is left
+late-token    unit kerberos_test a ticket at 1800036301
 one-suffix    unit rules_test -noproxy *.corp.com with notcorp.com gives *.corp.com
 mapped        unit rules_test -noproxy 10.0.0.0/8 with ::ffff:10.1.2.3 gives
 small-entry   unit rules_test -noproxy Example.COM with example.com gives example.com
@@ -97,6 +100,10 @@ early-refresh unit breaker_test a refresh came too early
 no-refresh    unit breaker_test a refresh was due
 wrong-reason  unit tunnel_test wrong log line
 changed-byte  unit tunnel_test got "blient 1
+short-pipe    unit tunnel_test wrong log line
+old-name      live referral Keytab contains no suitable keys
+trust-short   live quick-close 502
+refusal-as-tunnel live broken-refusal the refusal does not end
 accept-grant  live grant assert p.get()[0] == 503 and not trigger.exists()
 void-grant    live grant not in time: open
 mark-any      live rejection AssertionError: skew
@@ -110,16 +117,20 @@ bare-end      live last-word no close_notify
 early-end     live half-close assert facts["1.3"] == facts["1.2"]
 no-write-clock live idle p.said("tunnel closed", reason="write_timeout")
 no-idle-clock live idle a silent tunnel lives on
-small-pieces  live calls too many calls: [512, 512], 0
+small-pieces  live calls too many calls: [505, 505], 0
 busy-clock    live calls AssertionError: the clock was set
 late-look     live discovery assert p.get(c=c)[0] == 503
 any-interim   live hints the connection stays open after a final answer
 sixteen       live addresses assert p.get(f"http://many.test:{port}/")[0] == 200
 dropped-date  live date assert len(dates) == 1
+left-key      live secrets parts of the derived key are in memory
 left-password live secrets the password is in memory 1 times
 open-refusal  live refusal assert ("Connection: close" in fields) != stays
 lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
 lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
+generous      live slow-client for a response:
+stingy        live slow-client for a tunnel on a fresh connection:
+stingy-kept   live slow-client for a tunnel on a kept connection:
 late-stop     live adoption-in-drain assert took < 1.5 and p.said("all connections drained")
 '
 
@@ -164,5 +175,5 @@ lint) lint ;;
 unit) shift; unit "$@" ;;
 live) shift; live "$@" ;;
 faults) shift; faults "$@" ;;
-*) sed -n '2,6s/^# \?//p' "$0" >&2; exit 2 ;;
+*) sed -n '2,7s/^# \?//p' "$0" >&2; exit 2 ;;
 esac
