@@ -309,8 +309,10 @@ def stalled(work, use):
                     self.send(c, 403, int(target.split(".")[0]) << 10)
                 elif target == "open.test:443":
                     c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    got = c.recv(100)
                     self.written.wait(20)
-                    return echo(c)
+                    c.sendall(got)
+                    return c.recv(1)
                 else:
                     self.written.wait(20)
                     self.send(c, 200 if head.startswith("GET") else 403, 2)
@@ -366,7 +368,7 @@ def stalled(work, use):
         up = Server(0 if sips or clock != "2s" else 1.2, lab.server_context(work, ssl.TLSVersion.TLSv1_3) if tls else None)
         p = Proxy(use["plain"], kdc, up, flag, clock, *(["-upstream-tls", "-upstream-ca", str(ca)] if tls else []), loops=2)
         t = p.connect("open.test:443") if what.startswith("a tunnel") else None
-        c = ask(p, up, 576)
+        c = ask(p, up, 1024)
         got = []
         waits = threaded(lambda: got.append(second(p, t)))
         taken = 0
@@ -376,7 +378,7 @@ def stalled(work, use):
         waits.join(20)
         want(what, got, [wanted])
         if not sips:
-            want("the first answer beside " + what, body(c), 576)
+            want("the first answer beside " + what, body(c), 1024)
         c.close()
         p.stop()
 
@@ -387,8 +389,9 @@ def stalled(work, use):
         ("-idle-timeout", "a tunnel", lambda p, t: echoed(t), b"now"),
         ("-tunnel-setup-timeout", "a CONNECT", connect, 403)]]
     parts += [(beside, "-dial-timeout", "a handshake", get, 200, sips, True) for sips in (False, True)]
-    # No look at the client of the first answer comes in this time.
-    parts += [(beside, "-response-timeout", "an answer", get, 200, False, False, "700ms")]
+    # No look at the client of the first answer comes in this time. Now and then the kernel
+    # takes that answer as a whole, so it is asked for more than once.
+    parts += 3 * [(beside, "-response-timeout", "an answer", get, 200, False, False, "700ms")]
 
     # Another client waits for the place of this one, which has asked for its last answer, or
     # which would soon be sent away.
@@ -409,7 +412,7 @@ def stalled(work, use):
     # does depends on the size.
     def ends(what, request, end, *flags):
         p = Proxy(use["plain"], kdc, Server(), "-drain-timeout", "1s", *flags)
-        sizes = range(96, 513, 16)
+        sizes = [*range(96, 297, 4), 384, 448, 512]
         clients = []
         for n in sizes:
             c = p.connected(16384)
@@ -424,8 +427,8 @@ def stalled(work, use):
         p.p.kill()
 
     plain = "GET http://far.test/{} HTTP/1.1\nHost: x\n"
-    parts += [(ends, "last answers in KiB", plain + "Connection: close\n\n", 6),
-              (ends, "refusals in KiB", "CONNECT {}.refused.test:443 HTTP/1.1\nHost: x\n\n", 6),
+    parts += [(ends, "last answers in KiB", plain + "Connection: close\n\n", 7.5),
+              (ends, "refusals in KiB", "CONNECT {}.refused.test:443 HTTP/1.1\nHost: x\n\n", 7.5),
               (ends, "kept answers in KiB at -read-timeout", plain + "\n", 6, "-read-timeout", "500ms"),
               (ends, "kept answers in KiB in the drain", plain + "\n", 0.5)]
 

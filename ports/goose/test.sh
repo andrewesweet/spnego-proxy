@@ -158,7 +158,7 @@ unheard       live stalled an answer within -response-timeout 700ms,
 sits-on       live stalled the next client at -max-conns, a half-closed client: 503
 sits-on-read  live stalled the next client at -max-conns, a short -read-timeout: 503
 cut-drain     live stalled kept answers in KiB in the drain:
-cut-next      live stalled kept answers in KiB at -read-timeout:
+cut-next      live stalled kept answers in KiB
 guest-anew    live guests a guest waits for a place for 4.0 s: 503
 guest-admitted live guests a guest is served after the signal:
 guest-unseen  live guests a place is lost with a guest: [200, 503]

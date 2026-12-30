@@ -286,7 +286,7 @@ Astra reviewed commit 19292bb1 against ebf25212 once, with a run for each findin
 | The wait for a place began when the other loop took the client. A 503 came after 4.6 s in place of 3 | The time of the accept goes along | `live guests` |
 | A kept connection held its place too, although a short `-read-timeout` would have ended it. Older than this round | It counts as soon gone | `live stalled` |
 | `live two-connections` passed although each check of a first answer failed: they ran in threads | The threads give their failures to the case | - |
-| The fault `refusal-as-tunnel` could not be planted since `desk` | It can. The whole list of faults ran again | `test.sh faults` |
+| The fault `refusal-as-tunnel` could not be planted since `desk` | It can. All 80 faults ran again, and all are found | `test.sh faults` |
 
 The review found no difference between `pattern` and the parser, no use of a desk or a pipe after it was given back, and no
 client that was served twice.

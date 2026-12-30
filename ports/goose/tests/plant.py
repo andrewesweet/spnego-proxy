@@ -114,7 +114,7 @@ PLANTS = {
     "lost-count": [("events.goose", "        shared::count(me, -1);\n", "")],
     "lost-guest": [("events.goose", "    if passed { sys::wake(hub.wake[host]); }\n", "")],
     "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
-    "lost-turn": [("shared.goose", "    if n == GUESTS || h.stop_at != 0 { return false; }", "    if n == 1 { return true; }")],
+    "lost-turn": [("shared.goose", "    if n == GUESTS || h.stop_at != 0 { return false; }", "    if !g.served { return true; }")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
     "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
     "any-interim": [("exchange.goose", "!conn::cur.up_begun && !conn::cur.told;", "!conn::cur.up_begun && !conn::cur.started;")],
