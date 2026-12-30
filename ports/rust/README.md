@@ -163,6 +163,10 @@ smallest, the receive buffer on the side of the server does not grow. That needs
 several MiB for each slow client. Bodies that are sent on in chunks, uploads,
 tunnels and answers that begin before the request is complete do not have this bound.
 
+A client may also read nothing until it has sent its next request. So the bound goes when bytes of the client wait in its socket. The
+proxy looks for them when the answer begins, and every 500 ms while the client takes nothing. A slow client that sends requests ahead can thus
+hold several MiB.
+
 ### Timeouts and drain
 
 - `-dial-timeout` covers lookup, TCP and TLS across all addresses for a single dial.

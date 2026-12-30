@@ -1705,3 +1705,23 @@ it. Then the buffers on the way have to take the whole answer. The test sends 24
 
 So round six was no worse than no proxy, but it had taken something away. Now an answer has the bound only when the request is complete, and a bound from
 an earlier answer on the connection comes off (`an_answer_that_comes_during_the_upload_has_no_bound`).
+
+**The client that sends before it reads.** Root asked about this fault, which the review of the Go version found. A client sends a GET and then a
+POST of 16 MiB on the same connection, and reads nothing until all of it has gone. The largest first answer that passed, in two runs with sizes up to 4 MiB:
+
+| First answer | Round five | Round six | Now |
+| --- | --- | --- | --- |
+| to a GET, the POST follows at once | 3 MiB | 200 KiB | 3 MiB |
+| to a GET, the POST follows after 300 ms | 3 MiB | 200 KiB | 4 MiB |
+| to a POST whose body has gone | 3 MiB | 200 KiB | 4 MiB |
+| in chunks (six runs) | 3 MiB, mostly 4 | 3 MiB, mostly 4 | 3 MiB, sometimes 4 |
+| in chunks, after an answer of 300 kB that the client has read | 4 MiB | 200 KiB | 4 MiB |
+
+The smallest size with a bound was 512 KiB, and it stopped for ever. About 4 MiB is where the buffers of Linux end, also without a proxy.
+
+- A client with bytes waiting in its socket gets no bound. While a bound holds up an answer, the proxy looks again every 500 ms and lifts it. That
+  also lets go of the held receive buffer.
+- The last row is a second fault, found here. The bound stayed on the socket for the next answer, and an answer in chunks never looked at it. Now it ends with
+  its own answer. Only a quick client's socket remembers that it needs none.
+
+The tests are `a_client_that_sends_all_before_it_reads_does_not_wait_for_ever` and `the_bound_ends_with_the_answer`. Both fail without the repair.
