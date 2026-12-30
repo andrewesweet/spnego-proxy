@@ -108,4 +108,11 @@ func (w roomWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (w roomWriter) writeParts(parts net.Buffers) (int64, error) {
+	start := time.Now()
+	n, err := writeParts(w.Conn, parts)
+	w.room.wrote(int(n), time.Since(start))
+	return n, err
+}
+
 func boundWrites(client net.Conn, room *sendRoom) net.Conn { return roomWriter{client, room} }
