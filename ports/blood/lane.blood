@@ -1497,6 +1497,11 @@ fn Lane.at_limit(mut l: Lane, hub: Hub, i: u64, now: u64) -> Limit
         } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
         return .Again
     }
+    if l.slots[i].session.client_look_due() <= now {
+        let left = unacknowledged(l.slots[i].session.client.fd) ?? NEVER
+        l.slots[i].session.looked_at_client(left, now)
+        return .Again
+    }
     if l.slots[i].session.still_sending(now) { return .NotYet }
     if l.hears(i, now) || l.slots[i].session.hang_up(hub.config, now) { return .Again }
     if l.slots[i].session.phase is .Tunnel {
@@ -1693,12 +1698,16 @@ fn tcp_info(fd: i32, at: u64) -> Option<u64> needs { Sockets } {
     .Some(std.bytes.load_u32_le(info.view_of(), at).to_u64())
 }
 
+fn unacknowledged(fd: i32) -> Option<u64> needs { Sockets } {
+    let count = IntOption { value: 0 }
+    if Sockets.outq(fd, TIOCOUTQ, mut count) != 0 { return .None }
+    .Some(count.value.to_u64())
+}
+
 /// The kernel may still be sending the request to a slow server.
 fn Session.still_sending(mut s: Session, now: u64) -> bool needs { Sockets } {
     if !(s.phase is .Exchange) || s.answered || !s.server.rx.is_empty() || s.setup <= now || s.client.stuck_since != NEVER { return false }
-    let count = IntOption { value: 0 }
-    if Sockets.outq(s.server.fd, TIOCOUTQ, mut count) != 0 { return false }
-    let left = count.value.to_u64()
+    let .Some(left) = unacknowledged(s.server.fd) else { return false }
     if left > 0 && s.work[0].look.mark == s.mark && left >= s.work[0].look.left { return false }
     let .Some(ago) = tcp_info(s.server.fd, TCPI_LAST_DATA_SENT_MS) else { return false }
     let sent = now - std.num.min(now, ago * MILLISECOND)

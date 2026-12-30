@@ -1798,3 +1798,68 @@ test "a client that may still send has no bound on its answer" {
         }
     }
 }
+
+test "a client that takes nothing for ten seconds loses the bound on this answer" {
+    let cfg = test_config("")
+    cfg.response_timeout = Timeout.of(SECOND)
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        takes(mut s, HEAD_READ, 0)
+        s.wrote(Taken { server: false, client: false }, 0)
+        assert s.is_paced() && s.deadline(cfg) == .Some(SECOND) && s.client_look_due() == NEVER
+        s.server.rx.resize(FIRST_ROOM, 'x')
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.wrote(Taken { server: false, client: false }, 0)
+        s.client.tx.push_str("xx")
+        assert !s.reads_server()
+
+        // Nothing goes out for a long time, but the client takes a little between the looks.
+        let now: u64 = 0
+        for step in 0..40 {
+            now += CLIENT_LOOK
+            assert s.deadline(cfg) == .Some(now)
+            s.looked_at_client(900_000 - step / 5, now)
+            s.wrote(Taken { server: false, client: false }, now)
+            assert s.is_paced()
+        }
+        // A write shows it as well.
+        s.client.sent += 1
+        s.wrote(Taken { server: false, client: true }, now)
+        assert !s.reads_server() && s.client_look_due() == NEVER
+        s.wrote(Taken { server: false, client: false }, now)
+        // Then it takes nothing.
+        for _ in 0..6 {
+            assert s.is_paced() && !s.reads_server()
+            now += CLIENT_LOOK
+            s.looked_at_client(1, now)
+            s.wrote(Taken { server: false, client: false }, now)
+        }
+        assert now <= 40 * CLIENT_LOOK + 10 * SECOND
+        assert s.phase is .Exchange && s.reads_server() && s.most_unsent() == 0
+        assert s.deadline(cfg) == .Some(now + SECOND)
+        for step in 0..44 {
+            s.server.rx.resize(FIRST_ROOM, 'x')
+            assert s.drive(cfg, false, now) is .Nothing
+            let _ = drain(mut s.client)
+            s.wrote(Taken { server: false, client: true }, now + step * MS)
+            assert !s.is_paced()
+        }
+        s.server.rx.resize(3_000_000 - 45 * FIRST_ROOM, 'x')
+        assert s.drive(cfg, false, 900 * SECOND) is .Nothing
+        assert s.phase is .Head
+
+        let _ = drain(mut s.client)
+        s.client.rx.push_str(GET_TWO)
+        assert s.drive(cfg, false, 900 * SECOND) is .Probe
+        assert s.reuse(true, cfg, 900 * SECOND) is .Nothing
+        let _ = drain(mut s.server)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n")
+        assert s.drive(cfg, false, 900 * SECOND) is .Nothing
+        s.client.tx.clear()
+        takes(mut s, HEAD_READ, 900 * SECOND)
+        assert s.is_paced()
+    }
+}

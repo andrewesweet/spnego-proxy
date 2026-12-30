@@ -17,7 +17,8 @@ refused  a server refuses an upload. Either it waits for the end of the request 
 slow    the time in which a server takes a request slowly does not count for -response-timeout.
 early   a client that sends a large request behind its first one, and reads nothing before all of
         that has gone, gets both answers. So does the client of a server that answers before it
-        reads the body.
+        reads the body, one that sends an urgent byte before its second request, and one that first
+        reads another answer of a server that handles one request at a time.
 forced  TUNNEL-17: at the end of the drain every open tunnel is reset and logged before the exit.
 """
 import hashlib, multiprocessing, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
@@ -816,19 +817,26 @@ def refused(tmp):
 
 
 def early(tmp):
-    size, upload = 1 << 20, 16 << 20
+    size, upload, longest = 1 << 20, 16 << 20, 6 << 20
     with open(os.open(tmp + "/password", os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
         f.write("unused")
     with open(tmp + "/krb5.conf", "w") as f:
         f.write("[libdefaults]\n default_realm = X\n[realms]\n X = {\n  kdc = 127.0.0.1:1\n }\n")
     ls = socket.create_server(("127.0.0.1", 0))
+    # The answer has to wait in the proxy and not in the server.
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
     at = f"127.0.0.1:{ls.getsockname()[1]}"
+    turn = threading.Lock()
 
     def serve(c):
         while True:
             head = read_head(c)
             path = head.split()[1]
             length = int((re.search(rb"content-length: (\d+)", head.lower()) or [0, 0])[1])
+            if b"alone" in path:
+                with turn:
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % longest + bytes(longest))
+                continue
             if b"first" not in path:
                 read_exact(c, length)
             if b"chunked" in path:
@@ -862,7 +870,7 @@ def early(tmp):
     def request(path, body):
         return f"POST http://{at}/{path} HTTP/1.1\r\nHost: {at}\r\nContent-Length: {body}\r\n\r\n".encode() + bytes(body)
 
-    def answer(s):
+    def answer(s, size=size):
         head, got = read_head(s), 0
         assert b" 200 " in head, head
         # The proxy may cut a body into other chunks than the server.
@@ -874,11 +882,12 @@ def early(tmp):
 
     try:
         read_until(p.stderr.fileno(), b"listening")
-        for body, pause in [(0, 0), (1000, 0), (0, 0.5), (1000, 0.5)]:
+        for body, pause, urgent in [(0, 0, b""), (1000, 0, b""), (0, 0.5, b""), (1000, 0.5, b""), (0, 0.5, b"!")]:
             for path in ["plain", "chunked"]:
                 s = socket.create_connection(("127.0.0.1", port), 10)
                 s.sendall(request(path, body))
                 time.sleep(pause)
+                s.sendall(urgent, socket.MSG_OOB)
                 s.sendall(request("last", upload))
                 answer(s)
                 answer(s)
@@ -886,6 +895,14 @@ def early(tmp):
         for path in ["plain", "first"]:
             s.sendall(request(path, upload))
             answer(s)
+        waiting, asked = [], time.monotonic()
+        for _ in range(2):
+            waiting.append(socket.create_connection(("127.0.0.1", port), 20))
+            waiting[-1].sendall(request("alone", 0))
+            time.sleep(0.5)
+        answer(waiting[1], longest)
+        assert time.monotonic() - asked < 15
+        answer(waiting[0], longest)
         print("PASS early: no client waits for a proxy that waits for the client")
     finally:
         p.kill()

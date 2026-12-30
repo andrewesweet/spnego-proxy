@@ -5,6 +5,10 @@ pub const MOST_HELD: u64 = 524_288
 pub const MOST_TUNNELLED: u64 = 1_048_576
 const FIRST_ROOM: u64 = 65_536
 const TENTH: u64 = 100_000_000
+const CLIENT_LOOK: u64 = 1_500_000_000
+/// A client that took nothing between so many looks may wait for something that the bound on its
+/// answer holds up, such as another answer of the same server.
+const MOST_QUIET_LOOKS: u8 = 5
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -173,6 +177,9 @@ pub struct Work {
     paced_at: u64 = NEVER
     paced_from: u64 = 0
     unsent: u32 = 0
+    client_look: Look = Look {}
+    quiet_looks: u8 = 0
+    unbound: bool = false
     look: Look = Look {}
     dialing: Vec<Dialing>
 }
@@ -338,7 +345,8 @@ pub fn Session.most_down(s: Session) -> u64 {
 }
 
 pub fn Session.is_paced(s: Session) -> bool {
-    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD && !s.client_may_send()
+    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD &&
+        !s.work[0].unbound && !s.client_may_send()
 }
 
 /// Such a client may read nothing before it has sent everything. A bound on its answer could then
@@ -360,7 +368,7 @@ pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
 }
 
 fn Session.pace(mut s: Session, now: u64) {
-    if !(s.phase is .Exchange) || !s.answered || s.client_may_send() { return }
+    if !(s.phase is .Exchange) || !s.answered || s.work[0].unbound || s.client_may_send() { return }
     if s.work[0].paced_at == NEVER {
         if s.work[0].room == 0 {
             if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
@@ -381,6 +389,31 @@ fn Session.pace(mut s: Session, now: u64) {
     } else if took > 4 * TENTH && room > FIRST_ROOM {
         s.work[0].room = room / 2
     }
+}
+
+fn Session.note_stall(mut s: Session, moved: bool, now: u64) {
+    if s.work.is_empty() { return }
+    // A refused CONNECT has a shorter limit of its own.
+    if moved || !s.is_paced() || s.client_has_room() || s.is_connect() { s.work[0].client_look = Look {} }
+    else if s.work[0].client_look.mark == NEVER {
+        s.work[0].client_look = Look { mark: now, left: NEVER }
+        s.work[0].quiet_looks = 0
+    }
+}
+
+pub fn Session.client_look_due(s: Session) -> u64 {
+    if !(s.phase is .Exchange) || s.work[0].client_look.mark == NEVER { NEVER } else { s.work[0].client_look.mark + CLIENT_LOOK }
+}
+
+/// `left` counts the bytes that the client has not acknowledged. The time of the last write would not
+/// do: the kernel takes more only after a large part has gone, which a slow client may need 30 s for.
+pub fn Session.looked_at_client(mut s: Session, left: u64, now: u64) {
+    s.work[0].quiet_looks = if left < s.work[0].client_look.left { 0 } else { s.work[0].quiet_looks + 1 }
+    s.work[0].client_look = Look { mark: now, left }
+    if s.work[0].quiet_looks < MOST_QUIET_LOOKS { return }
+    s.work[0].client_look = Look {}
+    s.work[0].unbound = true
+    s.mark = now
 }
 
 pub fn Session.piped_up(mut s: Session, n: u64) {
@@ -485,6 +518,7 @@ pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     if (taken.server && !refused) || heard { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
     s.pace(now)
+    s.note_stall(taken.client, now)
     if s.phase is .Exchange && s.is_connect() {
         s.client.note_write(taken.client, now)
         if taken.client && s.answered { s.mark = now }
@@ -529,7 +563,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     }
     due = std.num.min(due, s.setup)
     if s.phase is .Exchange && s.client.stuck_since != NEVER { due = std.num.min(due, s.client.stuck_since + LINGER) }
-    if s.phase is .Exchange { due = std.num.min(due, s.hang_up_at(cfg)) }
+    if s.phase is .Exchange { due = std.num.min(due, std.num.min(s.hang_up_at(cfg), s.client_look_due())) }
     if due == NEVER { .None } else { .Some(due) }
 }
 
@@ -620,6 +654,8 @@ fn Session.next_request(mut s: Session, now: u64) {
     s.work[0].retry_at = 0
     s.work[0].served += 1
     s.work[0].paced_at = NEVER
+    s.work[0].client_look = Look {}
+    s.work[0].unbound = false
     if s.work[0].room < MOST_HELD { s.work[0].room = 0 }
     s.work[0].scanned = 0
     s.phase = .Head
