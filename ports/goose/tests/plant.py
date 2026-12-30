@@ -33,6 +33,9 @@ PLANTS = {
     "login-locked": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
                       TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    if planted() { shared::with(h) { h.state.count = 77; assert(false); }; }\n")],
 
+    # ---- each event of a server waits before it is handled
+    "pause": [("events.goose", "    step(k);\n}\n\nfn visit", "    if tag == conn::cur.tags[conn::SERVER] { sleep_ms(60); }\n    step(k);\n}\n\nfn visit")],
+
     # ---- a grant that makes no token
     "grant": [("attempt.goose", "fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {\n",
                TRIGGER + "fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {\n    if planted() { creds.key.enctype = 9999; }\n")],
@@ -72,6 +75,7 @@ PLANTS = {
     "stingy": [("tunnel.goose", "        if f.bulk { net::spare_no_more(to); }\n", "")],
     "stingy-kept": [("tunnel.goose", "        if f.bulk { net::spare_no_more(to); }\n", ""),
                     ("tunnel.goose", "{ f.bulk = true; }", "{ f.bulk = true; net::spare_no_more(to); }")],
+    "short-pipe": [("pipe.goose", "if n > 0 { f.held = n; from.got += n;", "if n > 0 { f.held = n - 1; from.got += n;")],
     "small-pieces": [("pipe.goose", "0, room as u64, SPLICE)", "0, 4096, SPLICE)")],
     "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
@@ -90,6 +94,12 @@ PLANTS = {
     "open-refusal": [("client.goose", "    if own || !conn::cur.up_done || ", "    if own || ")],
     "busy-clock": [("events.goose", "/ 1000000, 0, 1000000) as! i32;", "/ 1000000, 0, 30) as! i32;")],
     "left-password": [("password.goose", "    defer sys::wipe(buffer[0], LIMIT + 1);\n", "")],
+    "left-key": [("attempt.goose", "    defer krb::krb5_kt_close(ctx, keys);\n", "")],
+    "late-token": [("krb.goose", "    if seconds > maker.ends { return TICKET_EXPIRED; }\n", "")],
+    "old-name": [("attempt.goose", "if known && !moved {", "if known {"),
+                 ("attempt.goose", "                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }\n", "")],
+    "trust-short": [("exchange.goose", "    net::doubt(conn::cur.server);\n", "")],
+    "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { run(); return; }", "if conn::cur.mode != conn::Mode.Refusal { run(); return; }")],
     "case-host": [("request.goose", "name.push(http::lower(c));", "name.push(c);")],
 }
 

@@ -129,6 +129,46 @@ fn next_stamp(ctx: u64) -> Stamp {
 
 // ---- a token of the proxy and one of the library
 
+fn library_says(ctx: u64, creds: u64, seconds: i64) -> i32 {
+    var ac: u64 = 0;
+    assert(krb5_set_debugging_time(ctx, seconds as! i32, 0) == 0 && krb5_auth_con_init(ctx, ac) == 0);
+    krb5_auth_con_set_req_cksumtype(ctx, ac, krb::GSS_CHECKSUM);
+    let sum = krb::Data { magic: 0, length: 24, data: sys::address_of(krb::NO_BINDINGS[0]) };
+    var request = krb::Data { .. };
+    let code = krb5_mk_req_extended(ctx, ac, 0, sum, creds, request);
+    krb::krb5_free_data_contents(ctx, request);
+    krb5_auth_con_free(ctx, ac);
+    return code;
+}
+
+// A request may wait long for its connection after it got the ticket.
+fn test_ends(ctx: u64) {
+    let text = ticket_text();
+    var refused = 0;
+    for start in [0, 1800000000] {
+        let c = krb::Creds { client: principal(ctx, "alice@TEST.LOCAL"), server: principal(ctx, "HTTP/up.test@TEST.LOCAL"), key: key(),
+                             authtime: 1700000000, starttime: start as! i32, endtime: 1800036000,
+                             ticket: krb::Data { magic: 0, length: text.len as! u32, data: sys::address_of(text[0]) }, .. };
+        var creds: u64 = 0;
+        assert(krb::copy_creds_of(ctx, c, creds) == 0);
+        var maker = krb::Maker { .. };
+        assert(krb::prepare(ctx, creds, maker) == 0);
+        for around in [if start > 0 { start } else { 1700000000 }, 1800036000] {
+            for off in [-301, -300, -299, 0, 299, 300, 301] {
+                var token: u8[>..] = [];
+                let ours = krb::token(ctx, maker, around + off, 0, token);
+                let theirs = library_says(ctx, creds, around + off);
+                if ours != theirs { abort(str("a ticket at ", around + off, ": ", krb::message(ctx, ours), ", and the library: ", krb::message(ctx, theirs))); }
+                if ours != 0 { refused += 1; }
+            }
+        }
+        krb::forget(ctx, maker);
+        krb::krb5_free_creds(ctx, creds);
+    }
+    assert(refused == 4);
+    print("ok the ends of a ticket: as the library");
+}
+
 fn library_request(ctx: u64, creds: u64, seconds: i64, micros: i64) -> u8[>..] {
     var ac: u64 = 0;
     assert(krb5_set_debugging_time(ctx, seconds as! i32, micros as! i32) == 0 && krb5_auth_con_init(ctx, ac) == 0);
@@ -476,6 +516,7 @@ fn main() {
     ticket::create();
     test_spn();
     test_same_as_library(ticket::ctx);
+    test_ends(ticket::ctx);
     test_keys(ticket::ctx);
     test_wanted();
     test_authenticators(ticket::ctx);

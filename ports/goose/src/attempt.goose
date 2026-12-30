@@ -119,16 +119,8 @@ fn judge(reply: const u8[:]) -> i64 {
 // The ticket is as old as the difference of the clocks, and it ends by the clock
 // of this host.
 fn untimely(c: const krb::Creds&) -> bool {
-    var tolerance: i32     = 300;
-    var text:      u8[>..] = [];
-    if krb::setting(ctx, ["libdefaults", "clockskew"], text) > 0 {
-        let one, rest, more = split_once(text, '\n');
-        let z = krb::z(one);
-        var given: i32 = 0;
-        if krb::krb5_string_to_deltat(z[0], given) == 0 { tolerance = given; }
-    }
     let start = if c.starttime != 0 { c.starttime } else { c.authtime };
-    if abs(wall() - start) > tolerance {
+    if abs(wall() - start) > krb::tolerance(ctx) {
         because("clock skew too great between this host and the KDC");
         return true;
     }
@@ -266,6 +258,7 @@ fn converse(h: shared::Hub&, icc: u64, client: u64, keys: u64) -> Got {
     var proving = false;        // the next message is the first one of the proof
     var proved = false;
     var handed: i64 = -1;       // the type of the key that the library got
+    var moved = false;          // another realm knows the user, and the key would have the wrong name
     loop {
         var request = krb::Data { .. };
         var realm = krb::Data { .. };
@@ -281,6 +274,7 @@ fn converse(h: shared::Hub&, icc: u64, client: u64, keys: u64) -> Got {
         proved = proved || proving;
         proving = false;
         let answer = judge(reply);
+        moved = moved || answer == WRONG_REALM;
         if handed >= 0 && (answer == WRONG_REALM || sealed_with(reply) != handed && answer < 0) {
             handed = -1;
             code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]);
@@ -295,7 +289,11 @@ fn converse(h: shared::Hub&, icc: u64, client: u64, keys: u64) -> Got {
             code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]);
             if code != 0 { local(code); return Got.Refused; }
             let w, known = wanted(reply, ffi::bytes(request.data, request.length));
-            if known && hand_key(icc, client, keys, w) { handed = w.enctype; }
+            if known && !moved {
+                if hand_key(icc, client, keys, w) { handed = w.enctype; }
+                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }
+                if code != 0 { local(code); return Got.Refused; }
+            }
             proving = true;
         } else if answer == PREAUTH_FAILED && proved {
             reject(h);

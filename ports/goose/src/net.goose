@@ -15,11 +15,14 @@ const UNSENT = 131072;
 // Each new thread gets a copy of every global, so only a loop makes room for them.
 var wire: u8[>..<] = [];
 fn make_room() { wire.resize(WIRE, 0); }
+// Counts the times that this loop has asked epoll.
+var turn: i32 = 1;
 // Monotonic nanoseconds at the start of the running step.
 var now: i64 = 0;
 
 struct Sock {
     fd:       i32,
+    turn:     i32,          // of the loop, when a short receive was believed
     ssl:      u64,
     readable: bool,         // as far as epoll has told
     writable: bool,
@@ -68,6 +71,10 @@ fn fail(s: Sock&, fault: tls::Fault) {
     blob::drop(s.out);
 }
 
+// The next receive looks again if epoll has not been asked since a short one. What came
+// between that event and that receive has not been told yet.
+fn doubt(s: Sock&) { if s.turn == turn { s.readable = true; } }
+
 // Receives into wire. Gives the number of bytes, 0 if none is there yet, and -1
 // if none will come any more.
 fn receive(s: Sock&, room: i64) -> i64 {
@@ -78,7 +85,12 @@ fn receive(s: Sock&, room: i64) -> i64 {
     loop {
         let got = sys::recv(s.fd, wire[0], n as u64, 0);
         // A receive also ends short at an urgent mark. What comes later is a new event.
-        if got > 0 { s.got += got; s.readable = got == n || s.leaving || s.urgent; return got; }
+        if got > 0 {
+            s.got += got;
+            s.readable = got == n || s.leaving || s.urgent;
+            if !s.readable { s.turn = turn; }
+            return got;
+        }
         if got == 0 { s.ended = true; return -1; }
         let e = sys::errno();
         if e == sys::EINTR { continue; }

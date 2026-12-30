@@ -27,8 +27,8 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 163 functions in six libraries: libc 83, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
-They call them at 279 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+The sources declare 164 functions in six libraries: libc 84, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
+They call them at 284 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
 result and the parameters of each function with the headers, by size and as a number or a pointer.
 
@@ -99,7 +99,7 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 41 faults, one at a time. First every check has to pass without a fault. Then
+**Planted faults.** `test.sh faults` plants 47 faults, one at a time. First every check has to pass without a fault. Then
 the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
@@ -158,7 +158,7 @@ and `names` with the six others, and the rest with the baseline.
 | `names` | One pass over a field line, field names are numbers | S1: 20,088 to 14,649 instructions for a request | S1max 1.035 [1.028, 1.042] | +159 -61 |
 | `lowat` | `TCP_NOTSENT_LOWAT` for clients, but not for much data in a tunnel | S6: 135 to between 67 and 71 MiB | S6 peak 0.596 [0.592, 0.599] | +14 |
 
-The time for each idea was not recorded. The calls into libraries went from 151 functions at 249 places to 163 at 279.
+The time for each idea was not recorded. The calls into libraries went from 151 functions at 249 places to 164 at 284.
 
 **The first six together** against the baseline: S1max 1.286 [1.278, 1.292], and 1.281 [1.272, 1.288] with a changing field.
 S1 CPU 1.013 [0.999, 1.024] on one core and 0.915 [0.893, 0.938] with the delay of a LAN. S2 CPU 0.888 [0.846, 0.895], on two
@@ -176,6 +176,23 @@ cores 0.859 [0.849, 0.876]. S3 0.323 for a download and 0.322 for an upload. S4 
   the order of `krb5.conf`. Now it gets a key only for the first type of the request.
 - Tried and given up before a race: `malloc_trim` after a login (no gain), `TCP_WINDOW_CLAMP` and a smaller receive buffer on the
   side of the server (little gain, or slow with a far server).
+
+### The review of round one
+
+Astra reviewed commit 3dbb0eba against the baseline once. The first three were wrong answers that the baseline did not give.
+Each has a live case that the baseline passes and that commit fails.
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| A refused CONNECT whose body broke in the same receive as its head went on as a tunnel, and its head was sent twice | Only a 2xx starts a tunnel | `live broken-refusal` |
+| A server that closed right behind its answer got the next pipelined request, which ended as a 502. The short receive had ended the reading before the end was seen | A connection is read once more before it is used again, if epoll was not asked since a short receive | `live quick-close` |
+| A login failed after a KDC had named another realm. The keytab still had the first realm in the name | After a referral the library derives the key | `live referral` |
+| The proxy built a token from a ticket that had ended while it waited for the connection. libkrb5 had refused that beyond the clock skew | The same check, with the same codes as the library at each boundary | `kerberos_test` |
+| The model of the tunnel no longer sent bytes through pipes: the first empty turn switched `splice` off | It is switched on before each step. A pipe that loses a byte is found | `tunnel_test` |
+| Some working copies of the password key were not wiped | They are. No test fails without it: the search of `live secrets` found no part of the key after a login, even without any wipe, because the stack of the thread is gone. The search does find a keytab that was not closed | `live secrets` |
+| README said that at most 128 KiB wait unsent for a client. One write can go beyond that | The text | - |
+
+One finding is older than this round and not repaired. It is the first of the known weaknesses.
 
 Medians of the baseline on that laptop, 16 blocks, one core:
 
@@ -219,6 +236,8 @@ What Goose lacks, compared with other languages:
 
 ## Known weaknesses
 
+- Two tokens can have the same time and microseconds, against BREAKER-11. It takes a clock that was set back into the very second
+  of a token that was made 1,000,000 tokens, or a multiple of it, earlier. The microseconds count the tokens of the process.
 - A worker that is lost leaves the TLS session and the buffers of the lost connection in the C heap.
 - The pipes count against a limit of the user as long as they are open. Beyond it Linux makes them small, and
   tunnels get slower. Several busy proxies of one user can reach it. FEAT-TUNNEL-3 failed for this

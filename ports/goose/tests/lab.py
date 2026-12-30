@@ -89,13 +89,15 @@ def der(tag, inner):
     return bytes([tag]) + size + inner
 
 
-def krb_error(code, text="REFUSED"):
+def krb_error(code, text="REFUSED", client=b""):
+    """client names the realm that a referral leads to."""
     def number(tag, n):
         return der(tag, der(2, n.to_bytes(4, "big").lstrip(b"\0") or b"\0"))
 
     names = der(0x30, der(0x1B, b"krbtgt") + der(0x1B, b"TEST.LOCAL"))
+    who = (der(0xA7, der(0x1B, client)) + der(0xA8, der(0x30, number(0xA0, 1) + der(0xA1, der(0x30, der(0x1B, b"alice")))))) if client else b""
     fields = (number(0xA0, 5) + number(0xA1, 30) + der(0xA4, der(0x18, time.strftime("%Y%m%d%H%M%SZ", time.gmtime()).encode()))
-              + number(0xA5, 7) + number(0xA6, code) + der(0xA9, der(0x1B, b"TEST.LOCAL"))
+              + number(0xA5, 7) + number(0xA6, code) + who + der(0xA9, der(0x1B, b"TEST.LOCAL"))
               + der(0xAA, der(0x30, number(0xA0, 2) + der(0xA1, names))) + der(0xAB, der(0x1B, text.encode())))
     return der(0x7E, der(0x30, fields))
 
@@ -105,9 +107,12 @@ class Kdc:
     None passes it on, a number answers with that error, "drop" closes, "silent"
     keeps still, and an Event holds the message until it is set."""
 
-    def __init__(self, work, port=0):
-        self.dir = Path(work) / f"kdc{port}"
-        subprocess.run([KDC_SCRIPT, "start", self.dir, "8800"], check=True, stdout=subprocess.DEVNULL)
+    def __init__(self, work, port=0, realm="TEST.LOCAL", real=8800):
+        self.dir = Path(work) / f"kdc{port}-{realm}"
+        self.real = real
+        script = Path(work) / f"kdc-{realm}.sh"
+        script.write_text(KDC_SCRIPT.read_text().replace("REALM=TEST.LOCAL\n", f"REALM={realm}\n"))
+        subprocess.run(["bash", script, "start", self.dir, str(real)], check=True, stdout=subprocess.DEVNULL)
         self.rule = lambda kind: None
         self.seen = []
         self.busy = self.most = 0
@@ -163,7 +168,7 @@ class Kdc:
             reply = krb_error(*what) if isinstance(what, tuple) else krb_error(what)
             c.sendall(struct.pack(">I", len(reply)) + reply)
             return
-        with socket.create_connection(("127.0.0.1", 8800)) as real:
+        with socket.create_connection(("127.0.0.1", self.real)) as real:
             real.sendall(message)
             size = real.recv(4, socket.MSG_WAITALL)
             c.sendall(size + real.recv(struct.unpack(">I", size)[0], socket.MSG_WAITALL))

@@ -31,7 +31,7 @@ the tree, which then says `(devel)`.
 | --- | --- |
 | `-max-conns` | 512 client connections served at once. 0 or less is no limit. Every client connection counts from its accept to its close, a tunnel with one closed side too |
 | Clients above it | A further client gets a place within 3 s, or a 503. Up to 64 clients wait like this and hold a descriptor each. A client may wait longer than 3 s if more than 64 wait at once |
-| Bytes held for one direction | 256 KiB, or one message head of at most 1 MiB and 8 KiB. The kernel holds 128 KiB more that it has not sent to a client yet. For a tunnel with much data it holds as much as Linux allows |
+| Bytes held for one direction | 256 KiB, or one message head of at most 1 MiB and 8 KiB. For a client the kernel takes no more while 128 KiB wait there unsent, so one write can go beyond that. For a tunnel with much data it holds as much as Linux allows |
 | `-dial-timeout` | 30 s for the name lookup, TCP and TLS together |
 | `-tunnel-setup-timeout` | 10 minutes from a CONNECT to its answer. With 0 a CONNECT has no such limit |
 | `-drain-timeout` | 30 s. **0 ends the process at the signal**, while 0 switches the other limits off |

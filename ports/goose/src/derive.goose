@@ -24,6 +24,7 @@ extern "libcrypto.so.3" {
 extern "libc.so.6" {
     fn wipe(p: Sha&, n: u64) = "explicit_bzero";
     fn wipe(p: Aes&, n: u64) = "explicit_bzero";
+    fn wipe(p: u32&, n: u64) = "explicit_bzero";
 }
 
 let FRESH: u32[5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
@@ -53,14 +54,12 @@ fn finish(s: Sha&, before: i64, text: const u8[:]) {
     sys::wipe(rest[0], rest.len as u64);
 }
 
-// The state of a hash after the key of HMAC, with each byte changed by mask.
-fn keyed(key: const u8[:], mask: u8) -> Sha {
+// Sets s to a hash after the key of HMAC, with each byte changed by mask.
+fn take_key(s: Sha&, key: const u8[:], mask: u8) {
     var piece: u8[BLOCK] = [mask; BLOCK];
     for b, k in key { piece[k] ^= b; }
-    var s = Sha { h: FRESH, .. };
     SHA1_Transform(s, piece[0]);
     sys::wipe(piece[0], BLOCK);
-    return s;
 }
 
 fn pbkdf2(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[:]) {
@@ -70,9 +69,12 @@ fn pbkdf2(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[:]) {
         finish(s, 0, password);
         key.resize(DIGEST, 0);
         digest(s, key);
+        wipe(s, 96);
     } else { key.append(password); }
-    var inner = keyed(key, 0x36);
-    var outer = keyed(key, 0x5c);
+    var inner = Sha { h: FRESH, .. };
+    var outer = Sha { h: FRESH, .. };
+    take_key(inner, key, 0x36);
+    take_key(outer, key, 0x5c);
     // Each later round hashes one digest, and only that part of the block changes.
     var piece: u8[BLOCK] = [0; BLOCK];
     piece[DIGEST] = 0x80;
@@ -99,6 +101,8 @@ fn pbkdf2(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[:]) {
         for k in 5 { put(piece, 4 * k, sum[k]); }
         let at = part * DIGEST;
         for k in min(DIGEST, out.len - at) { out[at + k] = piece[k]; }
+        wipe(s, 96);
+        wipe(sum[0], 20);
     }
     key.resize(BLOCK, 0);
     sys::wipe(key[0], BLOCK);
@@ -118,4 +122,5 @@ fn key(password: const u8[:], salt: const u8[:], rounds: i64, out: u8[:]) {
         for k in 16 { from[k] = out[16 * part + k]; }
     }
     wipe(aes, 244);
+    sys::wipe(from[0], 16);
 }

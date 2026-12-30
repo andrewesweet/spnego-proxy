@@ -36,6 +36,9 @@ const DATA = 16;
 const STEP_CONTINUE = 1;
 const GSS_CHECKSUM = 0x8003;
 const AP_REQ = 14;
+// KRB_AP_ERR_TKT_EXPIRED and KRB_AP_ERR_TKT_NYV in the table of com_err.
+const TICKET_EXPIRED = -1765328352;
+const NOT_YET_VALID = -1765328351;
 const KEY_USE = 11;         // RFC 4120 7.5.1: the authenticator of an AP-REQ
 
 extern "libkrb5.so.3" {
@@ -167,6 +170,18 @@ fn realm_of(ctx: u64, host: const u8[:]) -> u8[>..] {
     return out;
 }
 
+// The difference between two clocks that krb5.conf allows, in seconds.
+fn tolerance(ctx: u64) -> i64 {
+    var text: u8[>..] = [];
+    if setting(ctx, ["libdefaults", "clockskew"], text) > 0 {
+        let one, rest, more = split_once(text, '\n');
+        let given = z(one);
+        var seconds: i32 = 0;
+        if krb5_string_to_deltat(given[0], seconds) == 0 { return seconds; }
+    }
+    return 300;
+}
+
 // The checksum of RFC 4121 4.1.1 without channel bindings and without flags.
 let NO_BINDINGS = "\x10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
@@ -175,6 +190,8 @@ let NO_BINDINGS = "\x10\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 struct Maker {
     key:     u64,
     enctype: i32,
+    start:   i64,       // the time of the ticket, with the tolerance
+    ends:    i64,
     split:   i64,
     fixed:   u8[>..<],  // up to split the fields [0] to [3] of the Authenticator, then those of the AP-REQ
 }
@@ -186,6 +203,9 @@ fn prepare(ctx: u64, creds: u64, maker: Maker&) -> i32 {
     let code = krb5_k_create_key(ctx, held.key, maker.key);
     if code != 0 { maker.key = 0; return code; }
     maker.enctype = held.key.enctype;
+    let skew = tolerance(ctx);
+    maker.start = (if held.starttime != 0 { held.starttime } else { held.authtime }) - skew;
+    maker.ends = held.endtime + skew;
 
     var client = Principal { .. };
     read_principal(client, held.client, PRINCIPAL);
@@ -243,8 +263,10 @@ fn first_number() -> i64 {
 }
 
 // Appends a SPNEGO token. The authenticator has the time that is given, because the
-// proxy guarantees that no pair repeats.
+// proxy guarantees that no pair repeats. The ticket may have ended since the request got it.
 fn token(ctx: u64, maker: Maker&, seconds: i64, micros: i64, out: u8[>..]&) -> i32 {
+    if seconds < maker.start { return NOT_YET_VALID; }
+    if seconds > maker.ends { return TICKET_EXPIRED; }
     var fields: u8[>..] = [];
     fields.append(maker.fixed[..maker.split]);
     der::number(fields, 0xa4, micros);

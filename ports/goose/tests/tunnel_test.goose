@@ -99,8 +99,6 @@ fn start() {
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, client, sys::EPOLL_CTL_ADD);
     conn::cur.tags[conn::SERVER] = conn::watch(conn::SERVER, server, sys::EPOLL_CTL_ADD);
     blob::refill(conn::cur.host, "a.test");
-    // Little is copied, and only much is spliced. The rounds with pipes splice all.
-    for k in 2 { conn::cur.flows[k].bulk = pipes > 0; }
     over = false;
     reason = "";
     shift = 0;
@@ -260,6 +258,8 @@ fn main() {
         var c = code;
         for k in LENGTH {
             happen(ALL[c % ALL.len]);
+            // Little is copied, and only much is spliced. The rounds with pipes splice all.
+            for k in 2 { conn::cur.flows[k].bulk = pipes > 0; }
             run();
             c /= ALL.len;
         }

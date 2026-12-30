@@ -340,10 +340,13 @@ coro fn connect() {
         client::linger(conn::DRAIN);
         return;
     }
-    if conn::cur.mode != conn::Mode.Refusal { run(); return; }
-    conn::cur.marks[1] = conn::cur.client.passed;
-    conn::cur.flows[1].since = net::now;
-    exchange::relay();
+    if conn::cur.mode == conn::Mode.Plain { run(); return; }
+    // The body that came with the head may have broken the refusal already.
+    if conn::cur.mode == conn::Mode.Refusal {
+        conn::cur.marks[1] = conn::cur.client.passed;
+        conn::cur.flows[1].since = net::now;
+        exchange::relay();
+    }
     conn::close_server();
     if conn::cur.mode == conn::Mode.Cut { cut(); } else { client::linger(conn::DRAIN); }
 }

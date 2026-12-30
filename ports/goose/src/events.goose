@@ -429,6 +429,7 @@ thread_fn worker(from: i32, memory: u64, wake: i32) {
     var evs: sys::EpollEvent[EVENTS] = [sys::EpollEvent { 0, 0 }; EVENTS];
     loop {
         let n = sys::epoll_wait(conn::header.epoll, evs[0], EVENTS, patience());
+        net::turn = (net::turn + 1) & 0x3fffffff;
         net::now = clock_ns();
         for i in n {
             let tag = evs[i].data;

@@ -400,6 +400,7 @@ fn set_peer() {
 
 // The kept connection leads to the right host, and nothing has come on it.
 fn fits() -> bool {
+    net::doubt(conn::cur.server);
     client::watch_server();
     if conn::cur.server.fd < 0 || conn::cur.server.gone || conn::cur.server.aborted { return false; }
     if blob::len(conn::cur.back) > 0 || conn::cur.known == conn::cur.direct { return false; }
