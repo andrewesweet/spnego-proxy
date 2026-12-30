@@ -16,12 +16,16 @@ const (
 	quickPart     = 256 << 10
 	quickTake     = 100 * time.Millisecond
 	slowTake      = 400 * time.Millisecond
-	lookAgain     = 500 * time.Millisecond
+
+	lookAgain = 500 * time.Millisecond
+	standsFor = 8 * time.Second
 )
 
 // sendRoom bounds what the socket of a slow client holds of a large answer. A
 // client that sends may read nothing until its bytes have gone, and the proxy
-// takes them only after the answer. So such a client has no bound.
+// takes them only after the answer. So such a client has no bound. Nor has one
+// that has stopped to read: it may wait for another answer, which the server
+// sends only once it has written this one.
 type sendRoom struct {
 	conn    *net.TCPConn
 	started bool
@@ -30,8 +34,11 @@ type sendRoom struct {
 
 	mu     sync.Mutex
 	bound  bool
+	never  bool
 	before int // the socket's own limit
 	look   *time.Timer
+	taken  uint64
+	since  time.Time
 }
 
 func newSendRoom(client net.Conn) *sendRoom {
@@ -70,7 +77,7 @@ func (r *sendRoom) wrote(n int, in time.Duration) {
 	}
 	switch {
 	case !r.started:
-		r.limit(queued(r.conn, unix.SIOCOUTQNSD) > leastSendRoom)
+		r.limit(unsentBytes(r.conn) > leastSendRoom)
 	case r.took > slowTake:
 		r.limit(true)
 	case r.took < quickTake:
@@ -82,20 +89,29 @@ func (r *sendRoom) wrote(n int, in time.Duration) {
 func (r *sendRoom) limit(bound bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.set(bound && queued(r.conn, unix.SIOCINQ) == 0)
+	r.set(bound && !r.never && !hasSent(r.conn))
 }
 
-func (r *sendRoom) lookForInput() {
+func (r *sendRoom) lookAtClient() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if !r.bound {
 		return
 	}
-	if queued(r.conn, unix.SIOCINQ) > 0 {
+	if hasSent(r.conn) || r.stands() {
+		r.never = true
 		r.set(false)
 		return
 	}
 	r.look.Reset(lookAgain)
+}
+
+func (r *sendRoom) stands() bool {
+	taken, waiting := progress(r.conn)
+	if !waiting || taken != r.taken {
+		r.taken, r.since = taken, time.Now()
+	}
+	return time.Since(r.since) >= standsFor
 }
 
 func (r *sendRoom) set(bound bool) {
@@ -104,15 +120,13 @@ func (r *sendRoom) set(bound bool) {
 	}
 	r.bound = bound
 	if bound {
-		r.look = time.AfterFunc(lookAgain, r.lookForInput)
+		r.taken, _ = progress(r.conn)
+		r.since = time.Now()
+		r.look = time.AfterFunc(lookAgain, r.lookAtClient)
 	} else {
 		r.look.Stop()
 	}
-	raw, err := r.conn.SyscallConn()
-	if err != nil {
-		return
-	}
-	_ = raw.Control(func(fd uintptr) {
+	onSocket(r.conn, func(fd uintptr) {
 		unsent := r.before
 		if bound {
 			r.before, _ = unix.GetsockoptInt(int(fd), syscall.IPPROTO_TCP, unix.TCP_NOTSENT_LOWAT)
@@ -122,15 +136,35 @@ func (r *sendRoom) set(bound bool) {
 	})
 }
 
-func queued(conn *net.TCPConn, which uint) (n int) {
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return 0
-	}
-	_ = raw.Control(func(fd uintptr) {
-		n, _ = unix.IoctlGetInt(int(fd), which) // 0 if the kernel does not tell
-	})
+func unsentBytes(conn *net.TCPConn) (n int) {
+	onSocket(conn, func(fd uintptr) { n, _ = unix.IoctlGetInt(int(fd), unix.SIOCOUTQNSD) }) // 0 if the kernel does not tell
 	return n
+}
+
+// The kernel counts waiting bytes only up to an urgent one. A look at the next
+// byte passes over it.
+func hasSent(conn *net.TCPConn) (sent bool) {
+	onSocket(conn, func(fd uintptr) {
+		var next [1]byte
+		n, _ := socketPeek(fd, next[:])
+		sent = n > 0
+	})
+	return sent
+}
+
+func progress(conn *net.TCPConn) (taken uint64, waiting bool) {
+	onSocket(conn, func(fd uintptr) {
+		if info, err := unix.GetsockoptTCPInfo(int(fd), syscall.IPPROTO_TCP, unix.TCP_INFO); err == nil {
+			taken, waiting = info.Bytes_acked, info.Unacked > 0 || info.Notsent_bytes > 0
+		}
+	})
+	return taken, waiting
+}
+
+func onSocket(conn *net.TCPConn, call func(fd uintptr)) {
+	if raw, err := conn.SyscallConn(); err == nil {
+		_ = raw.Control(call)
+	}
 }
 
 type roomWriter struct {
