@@ -15,7 +15,7 @@ use crate::error::ProxyError;
 use crate::exchange::{Failure, broken, http_date};
 use crate::http::body::Framing;
 use crate::http::head::{RequestHead, parse_request};
-use crate::http::plain::{Pattern, answer};
+use crate::http::plain::{Answers, Pattern};
 use crate::log;
 
 const READ_SIZE: usize = 16 * 1024;
@@ -24,12 +24,14 @@ const MOST_UNUSED_PATTERNS: u8 = 8;
 struct Space {
     read: Box<[u8]>,
     out: Vec<u8>,
+    answers: Answers,
 }
 
 thread_local! {
     static SPACE: RefCell<Space> = RefCell::new(Space {
         read: vec![0; READ_SIZE].into(),
         out: Vec::with_capacity(READ_SIZE + 1024),
+        answers: Answers::default(),
     });
 }
 
@@ -171,8 +173,10 @@ impl Session<'_, '_> {
                 }
                 let received = read.filled();
                 space.out.clear();
+                let pseudonym = &self.config.pseudonym;
+                let (answers, out) = (&mut space.answers, &mut space.out);
                 if self.shutdown.is_cancelled()
-                    || !answer(received, &self.config.pseudonym, http_date, &mut space.out)
+                    || !answers.pass(received, pseudonym, http_date, out)
                 {
                     buf.extend_from_slice(received);
                     return Poll::Ready(Answered::Other);
