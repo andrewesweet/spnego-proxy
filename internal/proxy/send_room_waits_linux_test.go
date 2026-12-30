@@ -6,7 +6,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -103,8 +102,11 @@ func sendUrgent(t *testing.T, conn *net.TCPConn) {
 
 func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
 	const body = 3 << 20
-	for _, chunked := range []bool{false, true} {
-		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) {
+	for _, way := range []struct {
+		chunked bool
+		timeout time.Duration
+	}{{false, 0}, {true, 0}, {false, 3 * time.Second}, {true, 3 * time.Second}} {
+		t.Run(fmt.Sprintf("chunked=%t, response timeout %v", way.chunked, way.timeout), func(t *testing.T) {
 			t.Parallel()
 			firstTaken := make(chan struct{})
 			var oneAtATime sync.Mutex
@@ -121,10 +123,12 @@ func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
 					return
 				}
 				close(firstTaken)
-				head, large := largeReply(chunked, body)
+				head, large := largeReply(way.chunked, body)
 				_, _ = io.WriteString(conn, head+large)
 			})
-			addr, _, _ := startServeForTest(t, defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"}), rawIOTimeout)
+			cfg := defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"})
+			cfg.ResponseTimeout = way.timeout
+			addr, _, _ := startServeForTest(t, cfg, rawIOTimeout)
 			var clients [2]net.Conn
 			for i, path := range []string{"first", "second"} {
 				clients[i] = dialRawClient(t, addr)
@@ -143,8 +147,8 @@ func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
 				}
 				n, err := io.Copy(io.Discard, resp.Body)
 				_ = resp.Body.Close()
-				if n != want || err != nil {
-					t.Errorf("got %d bytes, want %d: %v", n, want, err)
+				if n != want || err != nil || resp.StatusCode != http.StatusOK {
+					t.Errorf("got %s and %d bytes, want %d: %v", resp.Status, n, want, err)
 				}
 				if i == 0 {
 					if waited := time.Since(start); waited > 10*time.Second {
@@ -162,8 +166,7 @@ func TestClientThatPausesKeepsTheBound(t *testing.T) {
 	if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
 		t.Fatal(err)
 	}
-	r := newSendRoom(conn, newResponseConn(conn, 0))
-	defer r.end()
+	r := &sendRoom{conn: conn, patience: standsFor}
 	stands := func() bool {
 		r.since = time.Now().Add(-standsFor)
 		return r.stands()
@@ -205,27 +208,15 @@ func TestAnswerAfterAnUploadHasNoBound(t *testing.T) {
 		return r
 	}
 	for _, way := range []struct {
-		name    string
-		body    int
-		chunked bool
-		relay   func(*testing.T, *ClientSession) bool
+		name  string
+		body  int
+		relay func(*testing.T, *ClientSession) bool
 	}{
-		{"body with the head", 5, true, ownPath},
-		{"body after the head", 64 << 10, true, ownPath},
-		{"request from the loop", 5, true, func(t *testing.T, s *ClientSession) bool { return fromLoop(t, s).finish() }},
-		{"answer from the loop", 5, false, func(t *testing.T, s *ClientSession) bool {
-			r := fromLoop(t, s)
-			head := s.proxyConn.reader.peekHead()
-			got, _ := s.proxyConn.reader.Peek(s.proxyConn.reader.Reader.Buffered())
-			r.answering, r.toClient, r.bodyLeft = true, slices.Clone(got), int64(largeBody-len(got)+len(head))
-			_, _ = s.proxyConn.reader.Discard(len(got))
-			return r.finish()
-		}},
+		{"body with the head", 5, ownPath},
+		{"body after the head", 64 << 10, ownPath},
+		{"request from the loop", 5, func(t *testing.T, s *ClientSession) bool { return fromLoop(t, s).finish() }},
 	} {
 		for _, chunked := range []bool{false, true} {
-			if chunked && !way.chunked {
-				continue
-			}
 			t.Run(fmt.Sprintf("%s, chunked=%t", way.name, chunked), func(t *testing.T) {
 				client, near := tcpPair(t)
 				server, upstream := tcpPair(t)
@@ -255,5 +246,13 @@ func TestAnswerAfterAnUploadHasNoBound(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestClosedClientCountsAsWaiting(t *testing.T) {
+	_, conn := tcpPair(t)
+	_ = conn.Close()
+	if _, waiting := progress(conn); !waiting {
+		t.Error("a client that the kernel tells nothing about never counts as one that has stopped")
 	}
 }

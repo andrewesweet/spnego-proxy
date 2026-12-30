@@ -433,9 +433,11 @@ queue can wait longer. The request deadline starts on admission.
 The proxy holds at most 1 MiB per direction for tunnel or refusal data,
 excluding headers and socket buffers. On Linux the socket of a client that
 reads a large answer slowly soon holds about 64 KiB of unsent bytes. From
-Linux 5.14 the socket from the server holds little too. This does not cover
-tunnels, refusals of a tunnel, answers to requests with a body, clients that
-send while they get an answer or those that take nothing for 9 seconds. A final drain lasts at most five
+Linux 5.14 the socket from the server holds little too, unless it has grown
+for an earlier answer. This does not cover tunnels, refusals of a tunnel,
+answers to requests with a body, clients that send while they get an answer or
+those that take nothing for 9 seconds, or for less with a `-response-timeout`
+below 24 seconds. A final drain lasts at most five
 seconds. At that limit the receiver can lose both held bytes and bytes
 accepted by TCP but still unacknowledged.
 

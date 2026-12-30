@@ -29,7 +29,7 @@ const (
 // nothing until its bytes have gone, and the proxy takes them only after the
 // answer. So such a client has no bound. Nor has one that has stopped to read:
 // it may wait for another answer, which the server sends only once it has
-// written this one.
+// written this one, and which has a time limit of its own.
 type sendRoom struct {
 	conn    *net.TCPConn
 	wroteAt time.Time
@@ -39,18 +39,27 @@ type sendRoom struct {
 
 	mu     sync.Mutex
 	server *responseConn
+	source *net.TCPConn
 	held   bool
+	locks  int // of the source without the hold
 	bound  bool
 	never  bool
 	before int // the socket's own limit
 	look   *time.Timer
 	taken  uint64
 	since  time.Time
+
+	patience time.Duration
 }
 
 func newSendRoom(client net.Conn, server *responseConn) *sendRoom {
 	conn, _ := transportOf(client).(*net.TCPConn)
-	r := &sendRoom{conn: conn, server: server}
+	r := &sendRoom{conn: conn, server: server, patience: standsFor}
+	// Later transportOf would change the deadline of a read that waits.
+	r.source, _ = transportOf(server.Conn).(*net.TCPConn)
+	if server.timeout > 0 {
+		r.patience = min(standsFor, server.timeout/3)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.change(false, conn != nil && !server.mayGrow)
@@ -75,24 +84,23 @@ func (r *sendRoom) change(bound, held bool) {
 	case r.look == nil:
 		r.taken, _ = progress(r.conn)
 		r.since = time.Now()
-		r.look = time.AfterFunc(lookAgain, r.lookAtClient)
+		r.look = time.AfterFunc(r.untilLook(), r.lookAtClient)
 	}
 }
 
 func (r *sendRoom) hold(held bool) {
-	if r.held == held {
+	if r.held == held || r.source == nil {
 		return
 	}
 	r.held = held
-	var lock int32
-	if held {
-		lock = unix.SOCK_RCVBUF_LOCK
-	}
-	if conn, ok := transportOf(r.server.Conn).(*net.TCPConn); ok {
-		onSocket(conn, func(fd uintptr) {
-			_ = socketOption(int(fd), syscall.SOL_SOCKET, unix.SO_BUF_LOCK, lock) // Linux before 5.14 lets it grow
-		})
-	}
+	onSocket(r.source, func(fd uintptr) {
+		locks := r.locks
+		if held {
+			r.locks, _ = unix.GetsockoptInt(int(fd), syscall.SOL_SOCKET, unix.SO_BUF_LOCK)
+			locks = r.locks | unix.SOCK_RCVBUF_LOCK
+		}
+		_ = socketOption(int(fd), syscall.SOL_SOCKET, unix.SO_BUF_LOCK, int32(locks)) //nolint:gosec // two flags. Linux before 5.14 lets the buffer grow
+	})
 }
 
 func (r *sendRoom) size() int {
@@ -167,7 +175,7 @@ func (r *sendRoom) lookAtClient() {
 		r.letGrow()
 		return
 	}
-	r.look.Reset(lookAgain)
+	r.look.Reset(r.untilLook())
 }
 
 func (r *sendRoom) stands() bool {
@@ -175,8 +183,10 @@ func (r *sendRoom) stands() bool {
 	if !waiting || taken != r.taken {
 		r.taken, r.since = taken, time.Now()
 	}
-	return time.Since(r.since) >= standsFor
+	return time.Since(r.since) >= r.patience
 }
+
+func (r *sendRoom) untilLook() time.Duration { return min(lookAgain, r.patience/4) }
 
 func (r *sendRoom) set(bound bool) {
 	if r.bound == bound {
@@ -210,6 +220,7 @@ func hasSent(conn *net.TCPConn) (sent bool) {
 }
 
 func progress(conn *net.TCPConn) (taken uint64, waiting bool) {
+	waiting = true // also if the kernel does not tell, so that no bound stands for ever
 	onSocket(conn, func(fd uintptr) {
 		if info, err := unix.GetsockoptTCPInfo(int(fd), syscall.IPPROTO_TCP, unix.TCP_INFO); err == nil {
 			taken, waiting = info.Bytes_acked, info.Unacked > 0 || info.Notsent_bytes > 0

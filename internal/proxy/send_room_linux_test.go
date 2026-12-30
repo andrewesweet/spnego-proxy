@@ -165,6 +165,37 @@ func TestStoppedClientLetsTheServerGoBeforeTheBound(t *testing.T) {
 	}
 }
 
+func TestLettingGoKeepsTheReadDeadline(t *testing.T) {
+	_, conn := tcpPair(t)
+	server, _ := tcpPair(t)
+	defer conn.Close() //nolint:errcheck // nothing was sent
+	direct := newDirectConn(server)
+	r := newSendRoom(conn, newResponseConn(direct, 0))
+	src := plainConn(direct)
+	_ = src.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	stop := time.AfterFunc(rawIOTimeout, func() { _ = server.Close() })
+	defer stop.Stop()
+	r.end()
+	if _, err := src.Read(make([]byte, 1)); !isTimeoutError(err) {
+		t.Errorf("the wait for the server ended with %v, want a timeout", err)
+	}
+}
+
+func TestHoldKeepsTheLocksOfTheDialer(t *testing.T) {
+	_, conn := tcpPair(t)
+	_, far := tcpPair(t)
+	defer conn.Close() //nolint:errcheck // nothing was sent
+	defer far.Close()  //nolint:errcheck // nothing was sent
+	if err := far.SetReadBuffer(64 << 10); err != nil {
+		t.Fatal(err)
+	}
+	r := newSendRoom(conn, newResponseConn(far, 0))
+	r.end()
+	if held, _ := bufferHeld(t, far); !held {
+		t.Error("the receive buffer that the dialer chose may grow now")
+	}
+}
+
 func TestFarServerMayFillItsWindow(t *testing.T) {
 	_, conn := tcpPair(t)
 	defer conn.Close() //nolint:errcheck // nothing was sent
