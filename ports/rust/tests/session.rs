@@ -1926,9 +1926,93 @@ async fn a_clean_drain_leaves_no_poll_instance_alone() {
     timeout(Duration::from_secs(5), gone).await.expect("closed");
 }
 
-/// A program that ends right after the server has to have written the record of every tunnel.
+/// The option of the proxy's own socket that is connected to `peer`.
+#[cfg(target_os = "linux")]
+fn unsent_bound(peer: std::net::SocketAddr) -> u32 {
+    use std::os::fd::BorrowedFd;
+    let found = (3..4096).find_map(|fd| {
+        // SAFETY: a number that is no open socket only makes the calls below fail.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let socket = socket2::SockRef::from(&fd);
+        let other = socket.peer_addr().ok()?.as_socket()?;
+        (other == peer).then(|| socket.tcp_notsent_lowat().unwrap())
+    });
+    found.expect("a connection of the proxy")
+}
+
+/// A bound wakes the writer less often, so a slow server would seem to have stopped reading.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn only_a_download_has_a_bound() {
+    const SIZE: usize = 8 << 20;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let proxy = RunningProxy::start(config(address, ok_tokens("tok").0)).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+
+    let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\nContent-Length: 200000\r\n\r\n";
+    client.write_all(head.as_bytes()).await.unwrap();
+    client.write_all(&vec![b'x'; 100_000]).await.unwrap();
+    let mut server = Wire::new(listener.accept().await.unwrap().0);
+    server.read_head_bytes().await.unwrap();
+    server.read_exact(100_000).await.unwrap();
+    assert_eq!(unsent_bound(address), 0, "an upload");
+    client.write_all(&vec![b'x'; 100_000]).await.unwrap();
+    server.read_exact(100_000).await.unwrap();
+    server.write_all(&empty_ok()).await.unwrap();
+    assert_eq!(read_response(&mut client).await.status(), 200);
+
+    let head = "GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    client.write_all(head.as_bytes()).await.unwrap();
+    server.read_head_bytes().await.unwrap();
+    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+    let answer = [head.as_bytes(), &vec![b'x'; SIZE]].concat();
+    let sending = tokio::spawn(async move { server.write_all(&answer).await.map(|()| server) });
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(SIZE / 2).await.unwrap();
+    assert_ne!(unsent_bound(here), 0, "a download");
+    client.read_exact(SIZE / 2).await.unwrap();
+    let _server = sending.await.unwrap().unwrap();
+
+    let head = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n";
+    client.write_all(head.as_bytes()).await.unwrap();
+    let mut server = Wire::new(listener.accept().await.unwrap().0);
+    server.read_head_bytes().await.unwrap();
+    let agreement = b"HTTP/1.1 200 OK\r\n\r\nhello";
+    server.write_all(agreement).await.unwrap();
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(5).await.unwrap();
+    assert_eq!(unsent_bound(here), 0, "a tunnel");
+}
+
+/// TUNNEL-20. A program that ends right after the server has to have written every record.
+#[test]
+fn a_forced_end_leaves_a_record_of_every_tunnel() {
+    let name = "every_tunnel_is_over_when_the_server_returns_from_a_forced_end";
+    // After 700 ms the tunnels are at rest.
+    let runs = ["0", "700"].map(|wait| {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name])
+            .env("PROXY_TEST_FORCED_END", wait)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        (wait, run.unwrap())
+    });
+    for (wait, run) in runs {
+        let output = run.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let records = String::from_utf8(output.stderr).unwrap();
+        let closed = records.matches(r#""tunnel closed""#).count();
+        assert_eq!(closed, 3, "after {wait} ms: {records}");
+    }
+}
+
 #[tokio::test]
 async fn every_tunnel_is_over_when_the_server_returns_from_a_forced_end() {
+    let wait = std::env::var("PROXY_TEST_FORCED_END").ok();
     let upstream = scripted(|_, mut wire| async move {
         tokio::spawn(async move {
             wire.read_head_bytes().await.expect("CONNECT");
@@ -1960,6 +2044,9 @@ async fn every_tunnel_is_over_when_the_server_returns_from_a_forced_end() {
             assert!(head.starts_with(b"HTTP/1.1 200 "));
             clients.push(client.into_std().expect("socket"));
         }
+        if let Some(wait) = &wait {
+            tokio::time::sleep(Duration::from_millis(wait.parse().unwrap())).await;
+        }
         shutdown.cancel();
         clients
     };
@@ -1969,5 +2056,8 @@ async fn every_tunnel_is_over_when_the_server_returns_from_a_forced_end() {
     for client in clients {
         let error = client.peek(&mut [0]).expect_err("the tunnel is cut");
         assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
+    if wait.is_some() {
+        std::process::exit(0);
     }
 }

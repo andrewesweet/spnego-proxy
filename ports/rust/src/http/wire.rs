@@ -15,6 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use super::body::{Decoder, Framing, Piece, may_trail};
 use super::head::{BareLf, Outline, find_end};
 use crate::alarm::Alarm;
+use crate::room::Room;
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
@@ -576,12 +577,18 @@ where
     W: Socket,
 {
     let unsupported = || io::Error::from(io::ErrorKind::Unsupported);
+    let from = source.io.socket().ok_or_else(unsupported);
+    let from = from.map_err(CopyError::Read)?;
+    let to = out.socket().ok_or_else(unsupported);
+    let to = to.map_err(CopyError::Write)?;
     let mut splice = Splice::default();
+    let mut room = (source.patience.is_some() && decoder.plain() > Some(Room::WORTH))
+        .then(|| Room::new(to, from));
     loop {
-        let from = source.io.socket().ok_or_else(unsupported);
-        let from = from.map_err(CopyError::Read)?;
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
-        let take = poll_fn(|cx| splice.poll_take(cx, from, left));
+        let most = room.as_ref().map_or(left, |room| left.min(room.size()));
+        let take = poll_fn(|cx| splice.poll_take(cx, from, most));
+        let asked = Instant::now();
         let count = match (&mut source.patience, source.listener) {
             (Some((patience, alarm)), _) => patience.wait(alarm, take).await,
             (None, Some(listener)) => listener.hear(take).await,
@@ -596,9 +603,8 @@ where
         {
             listener.consumed.store(true, Ordering::Relaxed);
         }
+        let start = Instant::now();
         while !splice.is_empty() {
-            let to = out.socket().ok_or_else(unsupported);
-            let to = to.map_err(CopyError::Write)?;
             let put = poll_fn(|cx| splice.poll_put(cx, to)).await;
             if put.map_err(CopyError::Write)? == 0 {
                 return Err(CopyError::Write(io::ErrorKind::WriteZero.into()));
@@ -607,7 +613,13 @@ where
                 listener.request_moved();
             }
         }
-        if count < WORTH_SPLICING || decoder.plain() == Some(0) {
+        if let Some(room) = &mut room {
+            room.fetched(start - asked);
+            room.passed(count, start.elapsed());
+        }
+        // With little room the pieces are small, however much the sender has.
+        let small = count < WORTH_SPLICING && room.as_ref().is_none_or(Room::is_open);
+        if count == 0 || small || decoder.plain() == Some(0) {
             return Ok(Some(count));
         }
     }
