@@ -26,6 +26,61 @@ from lab import Kdc, Proxy, Upstream, answer, echo, ending, threaded, until
 LOST = "event loop lost and started again"
 
 
+# ---- what the kernel holds for a slow client
+
+def held(c):
+    """The bytes of the proxy that the kernel has not sent to the client c yet."""
+    own, port = c.getsockname()[1], c.getpeername()[1]
+    facts = subprocess.run(["ss", "-tinHO", f"sport = :{port} and dport = :{own}"], capture_output=True, text=True, check=True).stdout
+    assert facts, "ss does not know the connection"
+    return int(re.search(r"notsent:(\d+)|$", facts)[1] or 0)
+
+
+def slow_client(work, use):
+    kdc = Kdc(work)
+    size = 8 << 20
+    big = os.urandom(size)
+
+    def get(c, head):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + big)
+
+    def most(c, enough=None):
+        """The most that waited while the client read nothing."""
+        seen = 0
+        end = time.monotonic() + 1
+        while time.monotonic() < end and not (enough and seen > enough):
+            seen = max(seen, held(c))
+            time.sleep(0.02)
+        return seen
+
+    def whole(c):
+        got = b""
+        while len(got) < size or not got.endswith(big[-1000:]):
+            got += c.recv(1 << 20)
+        return got.endswith(big)
+
+    def tunnel(c, rest):
+        c.sendall(big)
+        c.close()
+
+    p = Proxy(use["plain"], kdc, Upstream(get=get, tunnel=tunnel))
+    c = p.client()
+    c.sendall(b"GET http://far.test/ HTTP/1.1\r\nHost: x\r\n\r\n")
+    response = most(c)
+    # One piece of the last write may stand above the limit.
+    assert 0 < response <= 131072 + 65536, f"for a response: {response}"
+    assert whole(c)
+    # A tunnel on a fresh connection, and one after a large response.
+    c.sendall(b"CONNECT far.test:443 HTTP/1.1\r\nHost: far.test:443\r\n\r\n")
+    for name, t in [("fresh", p.connect()), ("kept", c)]:
+        waiting = most(t, 400000)
+        assert waiting > 400000, f"for a tunnel on a {name} connection: {waiting}"
+        assert whole(t)
+        t.close()
+    p.stop()
+    print(f"  waiting in the kernel: {response} bytes for a response, more than 400000 for a tunnel")
+
+
 # ---- STD-N1
 
 def early_data(work, use):
@@ -1098,6 +1153,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
+    "slow-client": slow_client,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
     "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "last-word": last_word, "calls": calls,
     "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,

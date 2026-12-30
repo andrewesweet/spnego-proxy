@@ -33,6 +33,7 @@ fn pump(f: conn::Flow&, from: net::Sock&, to: net::Sock&) {
         if !pipe::drain(f, to) || to.gone || f.ended { return; }
         if from.ended { f.ended = true; return; }
         if from.gone || !from.readable { return; }
+        if f.bulk { net::spare_no_more(to); }
         if plain && f.bulk && !from.urgent && pipe::take(f) {
             if pipe::fill(f, from, pipe::SIZE) { continue; }
             if !from.readable { f.bulk = from.got - before >= pipe::GLANCE; return; }

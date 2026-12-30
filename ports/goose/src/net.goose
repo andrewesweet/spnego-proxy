@@ -9,6 +9,8 @@ import tls;
 namespace net;
 
 const WIRE = 65536;
+// The bytes that wait in the kernel for a slow client, beside those under way to it.
+const UNSENT = 131072;
 // The bytes of the last receive. They are used or kept before the next one.
 // Each new thread gets a copy of every global, so only a loop makes room for them.
 var wire: u8[>..<] = [];
@@ -29,6 +31,7 @@ struct Sock {
     urgent:   bool,         // the peer has sent an urgent mark
     leaving:  bool,         // epoll has told of an end or an error, which a receive has to fetch
     old_tls:  bool,         // TLS 1.2, which cannot end one direction alone
+    sparing:  bool,         // the kernel takes at most UNSENT bytes for later
     fault:    tls::Fault,
     out:      blob::Blob,   // received, and not yet passed on to this peer
     passed:   i64,          // bytes passed on so far
@@ -39,6 +42,13 @@ struct Sock {
 
 fn none() -> Sock { Sock { fd: -1, .. } }
 fn over(fd: i32) -> Sock { Sock { fd: fd, readable: true, writable: true, .. } }
+
+// A bulk transfer needs what the kernel can hold.
+fn spare_no_more(s: net::Sock&) {
+    if !s.sparing { return; }
+    s.sparing = false;
+    sys::set_option(s.fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, 0);
+}
 
 // Notes what epoll has told.
 fn mark(s: net::Sock&, events: u32) {

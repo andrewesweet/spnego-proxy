@@ -243,6 +243,7 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     conn::cur = conn::fresh();
     conn::cur.seq = seq;
     conn::cur.client = net::over(fd);
+    conn::cur.client.sparing = true;
     conn::cur.from = from;
     conn::cur.place = place;
     conn::cur.since = net::now;
