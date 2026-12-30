@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use aws_lc_rs::cipher::{AES_128, AES_256, EncryptingKey, UnboundCipherKey};
+use aws_lc_rs::cipher::{AES_128, AES_256, Algorithm, EncryptingKey, UnboundCipherKey};
 use aws_lc_rs::{hmac, pbkdf2};
 use zeroize::Zeroizing;
 
@@ -31,6 +31,62 @@ impl Kind {
             Self::Aes256Sha1 | Self::Aes256Sha384 => 32,
         }
     }
+
+    pub fn of(number: i32) -> Option<Self> {
+        [
+            Self::Aes128Sha1,
+            Self::Aes256Sha1,
+            Self::Aes128Sha256,
+            Self::Aes256Sha384,
+        ]
+        .into_iter()
+        .find(|&kind| kind as i32 == number)
+    }
+
+    pub fn cipher(self) -> &'static Algorithm {
+        if self.length() == 16 {
+            &AES_128
+        } else {
+            &AES_256
+        }
+    }
+
+    pub fn hash(self) -> hmac::Algorithm {
+        if self.length() == 16 {
+            hmac::HMAC_SHA256
+        } else {
+            hmac::HMAC_SHA384
+        }
+    }
+
+    pub const fn checksum(self) -> usize {
+        match self {
+            Self::Aes128Sha1 | Self::Aes256Sha1 => 12,
+            Self::Aes128Sha256 => 16,
+            Self::Aes256Sha384 => 24,
+        }
+    }
+}
+
+/// A key for one purpose, for the SHA-1 types (RFC 3961 §5.1).
+pub fn stretch(key: &[u8], mut block: [u8; 16]) -> Option<Zeroizing<Vec<u8>>> {
+    let mut out = Zeroizing::new(vec![0; key.len()]);
+    let cipher = if key.len() == 16 { &AES_128 } else { &AES_256 };
+    let cipher = EncryptingKey::ecb(UnboundCipherKey::new(cipher, key).ok()?).ok()?;
+    for part in out.as_chunks_mut().0 {
+        cipher.encrypt(&mut block).ok()?;
+        *part = block;
+    }
+    zeroize::Zeroize::zeroize(&mut block);
+    Some(out)
+}
+
+/// The same for the SHA-2 types (RFC 8009 §3).
+pub fn expand(kind: Kind, key: &[u8], label: &[u8], length: usize) -> Zeroizing<Vec<u8>> {
+    let bits = 8 * u32::try_from(length).expect("at most 32 octets");
+    let input = [&[0, 0, 0, 1], label, &[0], &bits.to_be_bytes()].concat();
+    let made = hmac::sign(&hmac::Key::new(kind.hash(), key), &input);
+    Zeroizing::new(made.as_ref()[..length].to_vec())
 }
 
 /// Reads the type, salt and rounds from the error that asks for a proof. Returns
@@ -120,31 +176,12 @@ pub fn derive(wanted: &Wanted<'_>, password: &[u8], salt: &[u8]) -> Option<Zeroi
     let salt = [name.as_bytes(), salt].concat();
     pbkdf2::derive(algorithm, wanted.rounds, &salt, password, &mut key);
     match kind {
+        // "kerberos", folded to one block.
         Kind::Aes128Sha1 | Kind::Aes256Sha1 => {
-            // "kerberos", folded to one block (RFC 3961 §5.1).
-            let mut block = *b"kerberos\x7b\x9b\x5b\x2b\x93\x13\x2b\x93";
-            let cipher = if key.len() == 16 { &AES_128 } else { &AES_256 };
-            let cipher = EncryptingKey::ecb(UnboundCipherKey::new(cipher, &key).ok()?).ok()?;
-            for part in key.as_chunks_mut().0 {
-                cipher.encrypt(&mut block).ok()?;
-                *part = block;
-            }
-            zeroize::Zeroize::zeroize(&mut block);
+            stretch(&key, *b"kerberos\x7b\x9b\x5b\x2b\x93\x13\x2b\x93")
         }
-        Kind::Aes128Sha256 | Kind::Aes256Sha384 => {
-            let hash = if key.len() == 16 {
-                hmac::HMAC_SHA256
-            } else {
-                hmac::HMAC_SHA384
-            };
-            let bits = 8 * u32::try_from(key.len()).ok()?;
-            let input = [&[0, 0, 0, 1][..], b"kerberos\0", &bits.to_be_bytes()].concat();
-            let made = hmac::sign(&hmac::Key::new(hash, &key), &input);
-            let length = key.len();
-            key.copy_from_slice(&made.as_ref()[..length]);
-        }
+        Kind::Aes128Sha256 | Kind::Aes256Sha384 => Some(expand(kind, &key, b"kerberos", key.len())),
     }
-    Some(key)
 }
 
 #[cfg(test)]
