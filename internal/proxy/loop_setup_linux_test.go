@@ -42,6 +42,7 @@ var setupScripts = []setupScript{
 	{name: "agreement with fields", answer: say("HTTP/1.1 200 OK\r\nX-Field: a\r\nConnection: x\r\n\r\n")},
 	{name: "agreement after an interim answer", answer: say("HTTP/1.1 100 Continue\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\n")},
 	{name: "refusal", answer: say("HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied")},
+	{name: "refusal with a broken body", answer: say("HTTP/1.1 403 Forbidden\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"), early: "early"},
 	{name: "refusal of the token", answer: func(n int, conn net.Conn) {
 		say(map[bool]string{true: upstream407WireResponse, false: "HTTP/1.1 200 OK\r\n\r\n"}[n == 0])(n, conn)
 	}},
@@ -117,12 +118,7 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 	})
 	addr := upstream.Addr()
 	if script.refused {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr = l.Addr().String()
-		_ = l.Close()
+		addr = refusingAddress
 	}
 	token := script.token
 	if token == "" {
@@ -164,6 +160,9 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 	waitServe(t, served, rawIOTimeout)
 	_ = upstream.ln.Close()
 	upstream.wg.Wait()
+	if resp.StatusCode != http.StatusOK && script.early != "" && strings.Contains(requests[0].String(), script.early) {
+		t.Error("a refused tunnel passed on what the client sent early")
+	}
 	got += "\nserver: "
 	for i := range requests {
 		got += requests[i].String()

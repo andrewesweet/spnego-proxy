@@ -130,6 +130,12 @@ func (c *directConn) Write(p []byte) (int, error) {
 	return c.written(p, err)
 }
 
+func (c *directConn) writeParts(parts net.Buffers) (int64, error) {
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	return parts.WriteTo(c.tcp)
+}
+
 func (c *directConn) written(p []byte, err error) (int, error) {
 	n := len(p) - len(c.out)
 	c.out = nil

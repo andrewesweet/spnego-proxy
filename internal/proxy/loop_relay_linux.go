@@ -328,7 +328,7 @@ func (r *loopRelay) resume(client, server *loopSocket) *tunnel {
 	s.mu.Unlock()
 	s.reqReader = newHeadReader(s.conn)
 	s.reqReader.src.pushed = r.fromClient
-	s.proxyConn = newResponseConn(newDirectConn(upstream), s.cfg.ResponseTimeout)
+	s.proxyConn = s.newServerConn(newDirectConn(upstream))
 	s.proxyConn.reader.src.pushed = r.fromServer
 	s.tunnel, s.first, s.plain = nil, 1, 0
 	if r.served >= loopAfterRequests*4 {
@@ -361,7 +361,7 @@ func (r *loopRelay) finish() bool {
 			logForwardError(r.clientErr, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
 			return false
 		}
-		return s.finishFastResponse(r.toClient, r.bodyLeft)
+		return s.finishFastResponse(r.toClient, r.bodyLeft, r.fast.bodyLen > 0)
 	}
 	head := (*r.fast.out)[:r.headLen]
 	if e, ok := r.serverErr.(*net.OpError); ok && e.Op == "write" { //nolint:errorlint // made by opError
@@ -371,9 +371,8 @@ func (r *loopRelay) finish() bool {
 		return s.retryClient
 	}
 	var up *upload
-	var body *uploadBody
+	body := r.fast.body(len(r.toServer) == 0)
 	if len(r.toServer) > 0 {
-		body = new(uploadBody)
 		up = startUpload(s.conn, s.reqReader, s.proxyConn, false, func() error {
 			_, err := s.proxyConn.Write(r.toServer)
 			body.done = err == nil

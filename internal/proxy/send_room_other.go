@@ -6,8 +6,10 @@ import "net"
 
 type sendRoom struct{}
 
-func newSendRoom(net.Conn) *sendRoom { return nil }
+func newSendRoom(net.Conn, *responseConn) *sendRoom { return nil }
 
-func (*sendRoom) limit(bool) {}
+func (*sendRoom) end() {}
+
+func (*sendRoom) letGo() {}
 
 func boundWrites(client net.Conn, _ *sendRoom) net.Conn { return client }

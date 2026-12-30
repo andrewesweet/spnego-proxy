@@ -321,15 +321,6 @@ func TestL2_RFC9110_GatewayTimeoutOnDialTimeout(t *testing.T) {
 
 // RFC 9112 §6.1: 502 with Proxy-Status connection_refused on connection failure.
 func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
-	// Bind then immediately close a listener to produce a free-then-closed
-	// port. Any subsequent connection attempt will be refused by the OS.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	refusedAddr := ln.Addr().String()
-	_ = ln.Close()
-
 	client, server := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -337,7 +328,7 @@ func TestL1_RFC9112_BadGatewayOnConnectionRefused(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		handleClient(server, defaultTestConfig(refusedAddr, provider))
+		handleClient(server, defaultTestConfig(refusingAddress, provider))
 	}()
 
 	sendRequest(t, client, "http://example.com/refused-test")
@@ -383,14 +374,8 @@ func TestJ1_RFC9112_HTTP11AdvertisedInProxyGeneratedResponses(t *testing.T) {
 		},
 		{
 			name: "502 BadGateway_ConnectionRefused",
-			setupFunc: func(t *testing.T) string {
-				ln, err := net.Listen("tcp", "127.0.0.1:0")
-				if err != nil {
-					t.Fatalf("listen: %v", err)
-				}
-				addr := ln.Addr().String()
-				_ = ln.Close()
-				return addr
+			setupFunc: func(_ *testing.T) string {
+				return refusingAddress
 			},
 			wantStatus:  http.StatusBadGateway,
 			dialTimeout: 5 * time.Second,

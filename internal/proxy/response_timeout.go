@@ -17,6 +17,7 @@ type responseConn struct {
 	net.Conn
 	reader    *headReader
 	timeout   time.Duration
+	session   *ClientSession // nil if the answer belongs to none
 	expired   bool
 	waitBegan time.Time
 
@@ -28,6 +29,8 @@ type responseConn struct {
 	bodyBegun    atomic.Bool
 	sentAt       atomic.Pointer[time.Time]
 	reads        readStop
+
+	mayGrow bool // the receive buffer, because the client took a large answer quickly
 }
 
 func newResponseConn(conn net.Conn, timeout time.Duration) *responseConn {

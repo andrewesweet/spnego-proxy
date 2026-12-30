@@ -130,12 +130,7 @@ func TestHTTP14LocalErrorPipelinedReuse(t *testing.T) {
 }
 
 func TestHTTP14PipelinedReuseAfterDialFailure(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	refused := ln.Addr().String()
-	_ = ln.Close()
+	const refused = refusingAddress
 	for _, direct := range []bool{false, true} {
 		for _, tc := range []struct {
 			name, method, fieldsAndBody string
