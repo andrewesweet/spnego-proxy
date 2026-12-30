@@ -22,6 +22,56 @@ func largeReply(chunked bool) (head, body string) {
 	return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", largeBody), body
 }
 
+func TestClientThatSendsBeforeItReads(t *testing.T) {
+	const upload = 16 << 20
+	for _, chunked := range []bool{false, true} {
+		for name, after := range map[string]time.Duration{"at once": 0, "later": 200 * time.Millisecond} {
+			t.Run(fmt.Sprintf("%s, chunked=%t", name, chunked), func(t *testing.T) {
+				upstream := startRawTCPServer(t, func(conn net.Conn) {
+					r := bufio.NewReader(conn)
+					for {
+						req, err := http.ReadRequest(r)
+						if err != nil {
+							return
+						}
+						if req.Method == http.MethodGet {
+							head, body := largeReply(chunked)
+							_, _ = io.WriteString(conn, head+body)
+							continue
+						}
+						n, _ := io.Copy(io.Discard, req.Body)
+						_, _ = fmt.Fprintf(conn, "HTTP/1.1 200 OK\r\nX-Took: %d\r\nContent-Length: 0\r\n\r\n", n)
+					}
+				})
+				addr, _, _ := startServeForTest(t, defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"}), rawIOTimeout)
+				client := dialRawClient(t, addr)
+				if err := client.(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+					t.Fatal(err)
+				}
+				_ = client.SetDeadline(time.Now().Add(rawIOTimeout))
+				_, _ = io.WriteString(client, "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+				time.Sleep(after)
+				_, _ = fmt.Fprintf(client, "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: %d\r\n\r\n", upload)
+				if n, err := client.Write(make([]byte, upload)); err != nil {
+					t.Fatalf("the proxy waits for the client after %d bytes of its upload: %v", n, err)
+				}
+				r := bufio.NewReader(client)
+				for i, want := range []string{"", fmt.Sprint(upload)} {
+					resp, err := http.ReadResponse(r, nil)
+					if err != nil {
+						t.Fatal(err)
+					}
+					n, err := io.Copy(io.Discard, resp.Body)
+					_ = resp.Body.Close()
+					if err != nil || i == 0 && n != largeBody || resp.Header.Get("X-Took") != want {
+						t.Errorf("answer %d has %d bytes, X-Took %q, %v", i, n, resp.Header.Get("X-Took"), err)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestAnswerAfterAnUploadHasNoBound(t *testing.T) {
 	ownPath := func(_ *testing.T, s *ClientSession) bool {
 		var fr fastRequest
