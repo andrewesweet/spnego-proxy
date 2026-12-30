@@ -280,14 +280,7 @@ func TestCircuitBreakerWithRealProvider(t *testing.T) {
 	}
 	cleanup()
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedAddr := ln.Addr().String()
-	_ = ln.Close()
-
-	cfgFile := writeMockKDCKrb5Conf(t, closedAddr, "TEST.REALM.COM")
+	cfgFile := writeMockKDCKrb5Conf(t, refusingAddress, "TEST.REALM.COM")
 	pwFile := writePasswordFile(t, "somepassword", 0o600)
 
 	failProvider, err := NewGokrb5TokenProvider(

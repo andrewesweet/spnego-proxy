@@ -47,10 +47,21 @@ func (b *responseBuffer) Write(p []byte) (int, error) {
 	}
 	held := b.n
 	b.n = 0
-	parts := net.Buffers{b.buf[:held], p}
-	n, err := parts.WriteTo(b.conn)
+	n, err := writeParts(b.conn, net.Buffers{b.buf[:held], p})
 	b.err = err
 	return max(int(n)-held, 0), err
+}
+
+type partsWriter interface {
+	writeParts(parts net.Buffers) (int64, error)
+}
+
+// net.Buffers needs one system call only on a connection of package net.
+func writeParts(conn net.Conn, parts net.Buffers) (int64, error) {
+	if w, ok := conn.(partsWriter); ok {
+		return w.writeParts(parts)
+	}
+	return parts.WriteTo(conn)
 }
 
 func (b *responseBuffer) flush() error {

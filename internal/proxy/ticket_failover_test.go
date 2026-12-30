@@ -37,7 +37,7 @@ func TestBreakerTripsOnConnectionRefusedWithDueTGTAndMissingPassword(t *testing.
 	if err := os.Remove(pwFile); err != nil {
 		t.Fatalf("remove password file: %v", err)
 	}
-	p.cfg.Realms[0].KDC = []string{closedLoopbackAddress(t)}
+	p.cfg.Realms[0].KDC = []string{refusingAddress}
 
 	for i := range int(CBConsecutiveFailures) {
 		_, err := cb.GetToken()
@@ -56,19 +56,6 @@ func TestBreakerTripsOnConnectionRefusedWithDueTGTAndMissingPassword(t *testing.
 	if err == nil || !strings.Contains(err.Error(), "circuit breaker open") {
 		t.Fatalf("expected breaker to open after %d KDC connection failures, got: %v", CBConsecutiveFailures, err)
 	}
-}
-
-func closedLoopbackAddress(t *testing.T) string {
-	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen for closed KDC address: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close KDC listener: %v", err)
-	}
-	return addr
 }
 
 func TestSendKDCProofFreeFailsOverFromSilentServer(t *testing.T) {

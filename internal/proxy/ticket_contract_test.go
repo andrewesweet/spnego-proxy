@@ -194,7 +194,7 @@ func TestContractClockSteps(t *testing.T) {
 		const cooldown = 10 * time.Second
 		cb := NewCircuitBreakerTokenProvider(p, 1, cooldown)
 		address := p.cfg.Realms[0].KDC
-		p.cfg.Realms[0].KDC = []string{closedLoopbackAddress(t)}
+		p.cfg.Realms[0].KDC = []string{refusingAddress}
 		if _, err := cb.GetToken(); err == nil {
 			t.Fatal("a token without a KDC")
 		}
