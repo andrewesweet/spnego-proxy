@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jcmturner/gokrb5/v8/client"
+	"github.com/jcmturner/gokrb5/v8/credentials"
 	"github.com/jcmturner/gokrb5/v8/crypto"
 	"github.com/jcmturner/gokrb5/v8/iana/errorcode"
 	"github.com/jcmturner/gokrb5/v8/iana/etypeID"
@@ -19,6 +20,7 @@ import (
 	"github.com/jcmturner/gokrb5/v8/iana/keyusage"
 	"github.com/jcmturner/gokrb5/v8/iana/nametype"
 	"github.com/jcmturner/gokrb5/v8/iana/patype"
+	"github.com/jcmturner/gokrb5/v8/keytab"
 	"github.com/jcmturner/gokrb5/v8/messages"
 	"github.com/jcmturner/gokrb5/v8/types"
 )
@@ -323,8 +325,10 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	cl := client.NewWithPassword(p.user, p.realm, string(pass), p.cfg, p.settings...)
 	clear(pass)
 	defer cl.Destroy()
+	var key types.EncryptionKey
+	defer func() { clear(key.KeyValue) }()
 	if err != nil {
-		if err := addPreauth(cl, &req, &challenge); err != nil {
+		if key, err = addPreauth(cl, &req, &challenge); err != nil {
 			return err
 		}
 		wire, err = p.roundTrip(ctx, a, realm, &req, true)
@@ -339,7 +343,7 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	if err := rep.Unmarshal(wire); err != nil {
 		return err
 	}
-	ok, err := rep.Verify(p.cfg, cl.Credentials, req)
+	ok, err := rep.Verify(p.cfg, replyCredentials(&rep, key, cl.Credentials), req)
 	// Verify populates the decrypted reply before checking the KDC clock.
 	// A reply bound to this login confirms the proof even if local policy
 	// rejects the ticket. A missing or unrelated reply still costs a proof.
@@ -357,10 +361,10 @@ func (p *Gokrb5TokenProvider) login(ctx context.Context, a *ticketAttempt) error
 	return nil
 }
 
-func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBError) error {
+func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBError) (key types.EncryptionKey, err error) {
 	var hints types.PADataSequence
 	if err := hints.Unmarshal(challenge.EData); err != nil {
-		return err
+		return key, err
 	}
 	var id int32
 	for _, hint := range hints {
@@ -368,7 +372,7 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 		case patype.PA_ETYPE_INFO2:
 			info, err := hint.GetETypeInfo2()
 			if err != nil {
-				return err
+				return key, err
 			}
 			if len(info) > 0 {
 				id = info[0].EType
@@ -376,7 +380,7 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 		case patype.PA_ETYPE_INFO:
 			info, err := hint.GetETypeInfo()
 			if err != nil {
-				return err
+				return key, err
 			}
 			if len(info) > 0 && id == 0 {
 				id = info[0].EType
@@ -384,32 +388,50 @@ func addPreauth(cl *client.Client, req *messages.ASReq, challenge *messages.KRBE
 		}
 	}
 	if !slices.Contains(req.ReqBody.EType, id) {
-		return errors.New("KDC requested a type outside default_tkt_enctypes")
+		return key, errors.New("KDC requested a type outside default_tkt_enctypes")
 	}
 	et, err := crypto.GetEtype(id)
 	if err != nil {
-		return err
+		return key, err
 	}
 	key, kvno, err := cl.Key(et, 0, challenge)
 	if err != nil {
-		return err
+		return key, err
 	}
 	// Key reads the hints again and can select a different type.
 	if !slices.Contains(req.ReqBody.EType, key.KeyType) {
-		return errors.New("proof type outside default_tkt_enctypes")
+		return key, errors.New("proof type outside default_tkt_enctypes")
 	}
 	ts, err := types.GetPAEncTSEncAsnMarshalled()
 	if err != nil {
-		return err
+		return key, err
 	}
 	encrypted, err := crypto.GetEncryptedData(ts, key, keyusage.AS_REQ_PA_ENC_TIMESTAMP, kvno)
 	if err != nil {
-		return err
+		return key, err
 	}
 	value, err := encrypted.Marshal()
 	if err != nil {
-		return err
+		return key, err
 	}
 	req.PAData = append(req.PAData, types.PAData{PADataType: patype.PA_ENC_TIMESTAMP, PADataValue: value})
-	return nil
+	return key, nil
+}
+
+// replyCredentials gives gokrb5 the key of the proof, if it opens the reply too.
+// To open the reply is what counts, whatever salt the reply names. From the
+// password gokrb5 would derive a key again, as the reply describes it.
+func replyCredentials(rep *messages.ASRep, key types.EncryptionKey, password *credentials.Credentials) *credentials.Credentials {
+	if len(key.KeyValue) == 0 || key.KeyType != rep.EncPart.EType {
+		return password
+	}
+	if _, err := crypto.DecryptEncPart(rep.EncPart, key, keyusage.AS_REP_ENCPART); err != nil {
+		return password
+	}
+	kt := keytab.New()
+	kt.Entries = slices.Grow(kt.Entries, 1)[:1]
+	entry := &kt.Entries[0]
+	entry.Principal.Realm, entry.Principal.Components = rep.CRealm, rep.CName.NameString
+	entry.Key, entry.KVNO, entry.Timestamp = key, uint32(rep.EncPart.KVNO), time.Unix(1, 0) //nolint:gosec // gokrb5 compares it in this form
+	return credentials.NewFromPrincipalName(rep.CName, rep.CRealm).WithKeytab(kt)
 }
