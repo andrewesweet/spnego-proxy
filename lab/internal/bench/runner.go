@@ -87,6 +87,10 @@ func BuildHelpers(ctx context.Context, root, dir string) (loadgen, upstreamd str
 }
 
 func commandVersion(ctx context.Context, root, name string, args ...string) string {
+	return versionWith(ctx, nil, root, name, args...)
+}
+
+func versionWith(ctx context.Context, environ []string, root, name string, args ...string) string {
 	if name == "oha" {
 		if _, err := exec.LookPath("oha"); err != nil {
 			if home, err := os.UserHomeDir(); err == nil {
@@ -100,7 +104,7 @@ func commandVersion(ctx context.Context, root, name string, args ...string) stri
 	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, name, args...)
-	cmd.Dir = root
+	cmd.Dir, cmd.Env = root, environ
 	out, err := cmd.Output()
 	if err != nil {
 		return "absent"
@@ -118,7 +122,7 @@ func compilerVersion(ctx context.Context, root, contestant, name string, args ..
 	if err != nil {
 		return "absent"
 	}
-	return commandVersion(ctx, filepath.Join(root, c.Dir), name, args...)
+	return versionWith(ctx, c.Environ(), filepath.Join(root, c.Dir), name, args...)
 }
 
 func labRevision() string {
@@ -153,7 +157,7 @@ func revisionFrom(settings []debug.BuildSetting, sum string) string {
 	return revision
 }
 
-func collectVersions(ctx context.Context, root string) (string, map[string]string) {
+func collectVersions(ctx context.Context, root string, contestants ...Contestant) (string, map[string]string) {
 	versions := map[string]string{
 		"go":     compilerVersion(ctx, root, "go", "go", "version"),
 		"rustc":  compilerVersion(ctx, root, "rust", "rustc", "--version"),
@@ -163,8 +167,13 @@ func collectVersions(ctx context.Context, root string) (string, map[string]strin
 		"git":    commandVersion(ctx, root, "git", "--version"),
 		"net":    cmp.Or(os.Getenv("LAB_NET"), "host"),
 	}
-	if pin, ok, err := env.PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), "goose"); err == nil && ok {
+	if pin, ok, err := env.PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), "goose", ""); err == nil && ok {
 		versions["goose"] = compilerVersion(ctx, root, "goose", "sh", "-c", pin.Run)
+	}
+	for _, c := range contestants {
+		if port, _, chosen := strings.Cut(c.Settings, "@"); chosen && port == "blood" {
+			versions[c.Settings] = compilerVersion(ctx, root, c.Settings, "blood", "--version")
+		}
 	}
 	return labRevision(), versions
 }

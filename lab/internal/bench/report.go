@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"slices"
@@ -74,6 +75,11 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	for _, k := range []string{"go", "rustc", "blood", "goose", "oha", "kernel", "git"} {
 		if v, ok := versions[k]; ok {
 			tv = append(tv, fmt.Sprintf("%s=%s", k, v))
+		}
+	}
+	for _, k := range slices.Sorted(maps.Keys(versions)) {
+		if strings.Contains(k, "@") {
+			tv = append(tv, fmt.Sprintf("%s=%s", k, versions[k]))
 		}
 	}
 	fmt.Fprintf(&b, "- Tools: %s\n", strings.Join(tv, "; "))
