@@ -43,17 +43,11 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		clock.arriving.Store(0)
 	}
 	for {
-		if clock.stopped.Load() {
-			return 0, net.ErrClosed
-		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return 0, errTunnelIdle
 		}
-		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
-			return 0, err
-		}
-		if clock.stopped.Load() {
+		if !clock.reads.arm(c.Conn, time.Now().Add(remaining)) {
 			return 0, net.ErrClosed
 		}
 		n, err := c.readTransport(p)
@@ -75,12 +69,12 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 
 func (c *tunnelConn) Write(p []byte) (int, error) {
 	clock := c.clock.Load()
-	if clock != nil && clock.timeout <= 0 && !clock.stopped.Load() {
+	if clock != nil && clock.timeout <= 0 && !clock.reads.stopped() {
 		// crypto/tls adds its own five-second close_notify deadline.
 		// With no idle limit only the coordinator may cut this write.
 		_ = c.SetWriteDeadline(time.Time{})
 	}
-	if clock == nil || clock.timeout <= 0 || clock.stopped.Load() || c.writeClosed.Load() {
+	if clock == nil || clock.timeout <= 0 || clock.reads.stopped() || c.writeClosed.Load() {
 		return c.Conn.Write(p)
 	}
 	total := 0

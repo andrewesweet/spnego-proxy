@@ -39,7 +39,7 @@ func TestUploadEitherFailsOrGoesOn(t *testing.T) {
 		t.Fatal("a sound upload does not go on")
 	}
 	wentOn.failed()
-	if wentOn.server.aborted.Load() {
+	if wentOn.server.reads.stopped() {
 		t.Error("an upload beside an answer cuts the answer")
 	}
 }
