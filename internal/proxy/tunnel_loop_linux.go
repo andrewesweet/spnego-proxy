@@ -352,6 +352,12 @@ func (l *loopRun) turn(uintptr) bool {
 			l.batch[i] = s.slots[l.events[i].Fd]
 		}
 		l.shared.unlock()
+		// First all news, so that a request finds the end of its server connection.
+		for i := range n {
+			if t := l.batch[i]; t != nil {
+				t.note(int(l.events[i].Pad), l.events[i].Events)
+			}
+		}
 		l.admit(joined)
 		for i := range n {
 			t := l.batch[i]
@@ -360,14 +366,6 @@ func (l *loopRun) turn(uintptr) bool {
 				continue
 			}
 			side, events := int(l.events[i].Pad), l.events[i].Events
-			if events&(epollIn|epollGone) != 0 {
-				h := &t.halves[side]
-				h.readable = true
-				h.readToEnd = h.readToEnd || events&^(syscall.EPOLLIN|syscall.EPOLLOUT) != 0
-			}
-			if events&(syscall.EPOLLOUT|epollGone) != 0 {
-				t.halves[1-side].writable = true
-			}
 			switch phase := t.loop.phase.(type) {
 			case *loopSetup:
 				l.setUp(t, phase, side, events)
@@ -384,6 +382,17 @@ func (l *loopRun) turn(uintptr) bool {
 		if l.due() {
 			l.clocks()
 		}
+	}
+}
+
+func (t *tunnel) note(side int, events uint32) {
+	if events&(epollIn|epollGone) != 0 {
+		h := &t.halves[side]
+		h.readable = true
+		h.readToEnd = h.readToEnd || events&^(syscall.EPOLLIN|syscall.EPOLLOUT) != 0
+	}
+	if events&(syscall.EPOLLOUT|epollGone) != 0 {
+		t.halves[1-side].writable = true
 	}
 }
 

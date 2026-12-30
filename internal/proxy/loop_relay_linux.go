@@ -78,6 +78,7 @@ func (s *ClientSession) joinsLoop() bool {
 func (t *tunnel) joinRelay(r *loopRelay, done func()) {
 	l := nextTunnelLoop()
 	r.waitBegan = time.Now()
+	t.halves[1].readable = true // nobody has asked epoll about it yet
 	s := l.shared.lock()
 	t.loop.slot, t.loop.done = s.takeSlot(t), done
 	for side := range t.halves {
@@ -162,8 +163,9 @@ func (l *loopRun) takeRequest(t *tunnel, r *loopRelay) {
 		return
 	}
 	whole := int64(len(got)-head) == r.fast.bodyLen
-	if whole {
-		r.notReusable = peekSocket(uintptr(server.fd))
+	if server := &t.halves[1]; whole && server.readable {
+		r.notReusable = peekSocket(uintptr(t.loop.fds[1]))
+		server.readable = server.readToEnd
 	}
 	if !whole || r.notReusable != nil {
 		r.fast.release()
