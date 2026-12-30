@@ -5,8 +5,8 @@ for `lab conform`). `CONTRADICTIONS.md` lists the contradictions found in the
 research catalogue and their resolutions. `FINDINGS.md` records Go results that
 are not explained by a ruling-table row.
 
-The 265 demands split into 244 wire and 21 native checks. There are 117 P0,
-123 P1 and 25 P2 demands. See [v2.3.11](V2311.md), [v2.3.10](V2310.md), [v2.3.9](V239.md), [v2.3.8](V238.md), [v2.3.7](V237.md), [v2.3.6](V236.md), [v2.3.5 coverage](V235.md),
+The 266 demands split into 245 wire and 21 native checks. There are 117 P0,
+124 P1 and 25 P2 demands. See [v2.3.12](V2312.md), [v2.3.11](V2311.md), [v2.3.10](V2310.md), [v2.3.9](V239.md), [v2.3.8](V238.md), [v2.3.7](V237.md), [v2.3.6](V236.md), [v2.3.5 coverage](V235.md),
 [v2.3.4 coverage](COVERAGE.md)
 and the [v2.3.3 cases and results](AGREEMENTS.md).
 

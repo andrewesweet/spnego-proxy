@@ -4933,5 +4933,21 @@
   "needs_kdc": true,
   "priority": "P1",
   "go_deviates": null
+ },
+ {
+  "id": "FEAT-RULE-73",
+  "gate": "wire",
+  "kind": "feature",
+  "source": "lab/spec/rules/http.md HTTP-20; HTTP-18; RFC 9110 §7.5, §7.6; RFC 9112 §9.3.2, §9.5",
+  "level": "MUST",
+  "statement": "A client may read an answer only after it has sent all of its next request, or all of the upload that the answer belongs to. If the sockets between two hosts hold that answer without a proxy, the client must not hang with one. The answer of the cases has 1 MiB. A bound on what waits for a client that does not read must not stop what that client sends.",
+  "stimulus": "Send a GET and then a POST of 16 MiB on one connection, or a POST of 16 MiB that the server answers with 200 as soon as it has the header section, with a Content-Length and with chunked coding. The answer has 1 MiB. The client reads nothing until its last byte is sent. It sends all at once, or stops after the GET or 8 KiB of the upload until its socket gets no more of the answer. Try the direct route and an upstream proxy with and without TLS 1.3.",
+  "expect": "The client gets rid of the whole upload within 5 s. Then it reads the whole answer, and for the GET the answer to the POST too. The server receives the whole upload. If a plain connection on the same host does not hold 1 MiB for a client that does not read, nothing was measured.",
+  "go_tests": [],
+  "formal": null,
+  "blackbox": true,
+  "needs_kdc": true,
+  "priority": "P1",
+  "go_deviates": null
  }
 ]

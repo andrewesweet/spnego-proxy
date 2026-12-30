@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -38,6 +39,7 @@ type upload struct {
 	stop  chan struct{}
 	sent  chan struct{}
 	whole bool
+	held  atomic.Bool
 
 	rest  []byte
 	err   error
@@ -73,6 +75,15 @@ func (x *exchange) upload(method, line string, u uri, fields map[string][]string
 	}
 	first, got := split(answer)
 	status, _ := strconv.Atoi(append(strings.Fields(first), "", "")[1])
+	if status < 400 && s.answersFirst() {
+		up.held.Store(true)
+		x.answered = func() {
+			up.held.Store(false)
+			<-up.sent
+		}
+		x.pass(far, br, first, got, false)
+		return
+	}
 	if status < 400 {
 		<-up.sent
 		if up.whole {
@@ -104,6 +115,13 @@ func (up *upload) send(head string, length int) {
 		return
 	}
 	for length > 0 {
+		for up.held.Load() {
+			select {
+			case <-up.quit:
+				return
+			case <-time.After(2 * time.Millisecond):
+			}
+		}
 		x.mu.Lock()
 		n := min(length, len(c.held))
 		chunk := append([]byte(nil), c.held[:n]...)

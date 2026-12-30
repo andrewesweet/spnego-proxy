@@ -58,6 +58,7 @@ product owner.
 | HTTP-17 | Apply a separate 1 MiB limit and 8 KiB tolerance to each response head, including an agreement. |
 | HTTP-18 | Relay a short error within one second during a blocked upload. After the upload has stopped, end sending to the server only when the answer has paused for 5 s, or for half of `-response-timeout` if that is shorter. Each part starts the pause again. The pause is our own choice. Never end sending before the end of an answer that only the end of the connection ends. Preserve both bodies after an early success or redirect. |
 | HTTP-19 | Serve a lone percent sign, printable characters outside RFC 3986 and octets above 0x7F in path and query unchanged, because common clients send such targets. This departs from the advice in RFC 9112 §3.2 to answer 400 or 301. A target with `#` may get 400. |
+| HTTP-20 | A client that reads an answer only after it has sent its next request, or the rest of its upload, must not hang if the sockets take that answer without a proxy. No RFC asks for it. A bound for a client that sends nothing stays allowed. |
 | BREAKER-18 | After startup wait for a complete pipe value across short gaps between writers. Discard partial input at the read limit. |
 | BREAKER-7 to 11 | Test cache replacement where applicable, unusable service grants and clock changes at the native boundaries. |
 | TUNNEL-21 | Less than two per cent of one core for 200 idle tunnels over five seconds. |
