@@ -79,7 +79,9 @@ fn look() -> http::Seen {
         }
         let n = net::receive(conn::cur.client, pipe::GLANCE);
         if n <= 0 { return http::Seen.Part; }
-        blob::append(conn::cur.inbox, net::wire[..n]);
+        let used = if blob::len(conn::cur.inbox) == 0 { request::recall(net::wire[..n]) } else { 0 };
+        blob::append(conn::cur.inbox, net::wire[used..n]);
+        if used > 0 { return http::Seen.Whole; }
     }
 }
 
@@ -103,7 +105,7 @@ coro fn head() -> answer::Cause {
         watch_server();
         if conn::client_gone() || stop_at > 0 { return answer::Cause.ClientGone; }
         let seen = if net::held(conn::cur.client) > 0 { http::Seen.Part } else { look() };
-        if seen == http::Seen.Whole { take_head(); return answer::Cause.None; }
+        if seen == http::Seen.Whole { if !request::known { take_head(); } return answer::Cause.None; }
         if seen == http::Seen.BareLf { return answer::Cause.Malformed; }
         if seen == http::Seen.TooLong {
             return if conn::cur.scan.lines == 0 { answer::Cause.TargetLong } else { answer::Cause.HeadLong };

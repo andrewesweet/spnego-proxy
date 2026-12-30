@@ -93,6 +93,12 @@ one-suffix    unit rules_test -noproxy *.corp.com with notcorp.com gives *.corp.
 mapped        unit rules_test -noproxy 10.0.0.0/8 with ::ffff:10.1.2.3 gives
 small-entry   unit rules_test -noproxy Example.COM with example.com gives example.com
 case-host     unit rules_test the case of the host matters
+blank-gap     unit pattern_test the short way of a request differs
+any-octet     unit pattern_test the short way of a request differs
+zero-length   unit pattern_test the short way of a request differs
+free-fields   unit pattern_test the short way of a request differs
+keep-407      unit pattern_test the short way of a response differs
+no-gaps       unit pattern_test assert failed
 side-of-all   unit limits_test small extensions of many chunks end the body
 short-hops    unit limits_test was sent on as
 short-time    unit limits_test the duration 2500001h gives false
