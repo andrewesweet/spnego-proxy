@@ -136,16 +136,24 @@ func largeAnswer(body io.Reader, length int64, sent io.ReadCloser) *http.Respons
 	}
 }
 
-func TestAnswerBesideAnUploadHasNoBound(t *testing.T) {
+func TestAnswersWithoutABound(t *testing.T) {
 	const body = 512 << 10
-	client, near := tcpPair(t)
-	defer near.Close() //nolint:errcheck // nobody reads the answer
-	if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
-		t.Fatal(err)
-	}
-	_ = near.SetWriteDeadline(time.Now().Add(rawIOTimeout))
-	unfinished := io.NopCloser(strings.NewReader("the client still sends this"))
-	if err := relayResponse(near, largeAnswer(bytes.NewReader(make([]byte, body)), body, unfinished), newResponseConn(nil, 0)); err != nil { //nolint:bodyclose // it holds no connection
-		t.Errorf("the answer waits for a client that does not read yet: %v", err)
+	for name, request := range map[string]*http.Request{
+		"beside an upload":    {Method: http.MethodPost, ProtoMajor: 1, ProtoMinor: 1, Body: io.NopCloser(strings.NewReader("the client still sends this"))},
+		"refusal of a tunnel": {Method: http.MethodConnect, ProtoMajor: 1, ProtoMinor: 1, Body: http.NoBody},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, near := tcpPair(t)
+			defer near.Close() //nolint:errcheck // nobody reads the answer
+			if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+				t.Fatal(err)
+			}
+			_ = near.SetWriteDeadline(time.Now().Add(rawIOTimeout))
+			answer := largeAnswer(bytes.NewReader(make([]byte, body)), body, nil)
+			answer.Request = request
+			if err := relayResponse(near, answer, newResponseConn(nil, 0)); err != nil { //nolint:bodyclose // it holds no connection
+				t.Errorf("the answer waits for a client that does not read yet: %v", err)
+			}
+		})
 	}
 }
