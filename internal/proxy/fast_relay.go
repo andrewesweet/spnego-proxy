@@ -75,7 +75,7 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 	headLen := len(*fr.out)
 	rest, err := s.sendFastRequest(fr)
 	if err != nil {
-		req := parseSentHeadInPlace((*fr.out)[:headLen])
+		req := parseSentHead((*fr.out)[:headLen])
 		if rest == 0 {
 			req.Body = http.NoBody
 		}
@@ -107,7 +107,7 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 			return s.sendFastResponse(rewritten, bodyLen)
 		}
 	}
-	req := parseSentHeadInPlace((*fr.out)[:headLen])
+	req := parseSentHead((*fr.out)[:headLen])
 	req.Body = http.NoBody
 	if up != nil {
 		req.Body = body
@@ -127,7 +127,7 @@ func (r *headReader) peekHead() []byte {
 
 func (s *ClientSession) openFastTunnel(fr fastRequest) {
 	defer relayBufferPool.Put(fr.out)
-	s.connect(parseSentHeadInPlace(*fr.out), false, fr.out)
+	s.connect(parseSentHead(*fr.out), false, fr.out)
 }
 
 func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
@@ -196,12 +196,12 @@ func copyExactly(dst io.Writer, src io.Reader, n int64) (int64, error) {
 	return 0, nil
 }
 
-func parseSentHeadInPlace(head []byte) *http.Request {
+func parseSentHead(head []byte) *http.Request {
 	method, rest, _ := bytes.Cut(head, []byte(" "))
 	if string(method) != http.MethodConnect {
 		// The target may hold octets that net/http refuses (HTTP-19).
 		target, _, _ := bytes.Cut(rest, []byte(" "))
-		head = hideTargetPath(head, string(method), string(target))
+		head = hideTargetPath(bytes.Clone(head), string(method), string(target))
 	}
 	req, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(head)))
 	if err != nil {
