@@ -17,7 +17,7 @@ use spnego_proxy::dial::Tls;
 use spnego_proxy::net::NoProxy;
 use spnego_proxy::rest::Lot;
 use spnego_proxy::server;
-use spnego_proxy::session::{Tunnel, serve};
+use spnego_proxy::session::{Config, Tunnel, serve};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::oneshot;
@@ -1926,6 +1926,14 @@ async fn a_clean_drain_leaves_no_poll_instance_alone() {
     timeout(Duration::from_secs(5), gone).await.expect("closed");
 }
 
+/// Without a response timeout only what a test is about ends the bound within its time.
+#[cfg(target_os = "linux")]
+fn patient(upstream: std::net::SocketAddr) -> Config {
+    let mut config = config(upstream, ok_tokens("tok").0);
+    config.response_timeout = None;
+    config
+}
+
 /// Looks at the proxy's own socket that is connected to `peer`. A quick reader leaves a size that is no bound.
 #[cfg(target_os = "linux")]
 fn bounded(peer: std::net::SocketAddr) -> Option<bool> {
@@ -2085,12 +2093,11 @@ async fn a_client_whose_next_request_waits_gets_no_bound() {
 
 /// The server finishes one answer before it begins the other, and the client reads them the other way round.
 #[cfg(target_os = "linux")]
-#[tokio::test(start_paused = true)]
-async fn an_answer_that_waits_for_another_connection_does_not_wait_for_ever() {
+async fn reads_the_other_answer_first(limit: Option<Duration>) {
     const SIZE: usize = 2 << 20;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut config = config(listener.local_addr().unwrap(), ok_tokens("tok").0);
-    config.response_timeout = None;
+    config.response_timeout = limit;
     let proxy = RunningProxy::start(config).await;
     let mut ends = Vec::new();
     for _ in 0..2 {
@@ -2102,7 +2109,6 @@ async fn an_answer_that_waits_for_another_connection_does_not_wait_for_ever() {
         ends.push((client, server.into_inner()));
     }
     let [(mut client, mut server), (mut other, mut last)] = ends.try_into().ok().unwrap();
-    let here = client.local_addr().unwrap();
     socket2::SockRef::from(&server)
         .set_send_buffer_size(64 << 10)
         .unwrap();
@@ -2113,11 +2119,87 @@ async fn an_answer_that_waits_for_another_connection_does_not_wait_for_ever() {
         last.write_all(&empty_ok()).await.unwrap();
         (server, last)
     });
-    let first = timeout(Duration::from_secs(60), other.read_u8()).await;
-    assert!(first.is_ok(), "bounded: {:?}", bounded(here));
+    let mut status = [0; 12];
+    let first = timeout(Duration::from_secs(60), other.read_exact(&mut status)).await;
+    assert!(first.is_ok(), "a response timeout of {limit:?}");
+    assert_eq!(&status, b"HTTP/1.1 200", "a response timeout of {limit:?}");
     let mut answer = vec![0; head.len() + SIZE];
     client.read_exact(&mut answer).await.unwrap();
     sending.await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_waits_for_another_connection_does_not_wait_for_ever() {
+    reads_the_other_answer_first(None).await;
+}
+
+/// The paused clock would jump to the timeout whenever the sockets are quiet.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_answer_that_waits_for_another_connection_does_not_time_out() {
+    let short = reads_the_other_answer_first(Some(Duration::from_secs(1)));
+    tokio::join!(
+        short,
+        reads_the_other_answer_first(Some(Duration::from_secs(5)))
+    );
+}
+
+#[cfg(target_os = "linux")]
+const FITS: usize = 1 << 20;
+
+#[cfg(target_os = "linux")]
+async fn fitting_answers() -> std::net::SocketAddr {
+    scripted(|_, mut wire| async move {
+        wire.read_head_bytes().await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {FITS}\r\n\r\n");
+        wire.write_all(head.as_bytes()).await.unwrap();
+        wire.write_all(&vec![b'y'; FITS]).await.unwrap();
+    })
+    .await
+}
+
+/// The answer fits into the sockets, so the proxy could be done with a client that reads later.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_bound_does_not_keep_a_place_that_somebody_waits_for() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let config = Arc::new(patient(fitting_answers().await));
+    let run = server::run(listener, config, Some(1), None, CancellationToken::new());
+    tokio::spawn(run);
+    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\nConnection: close\r\n\r\n";
+    let client = TcpStream::connect(address).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    client.write_all(get).await.unwrap();
+    wait_for_the_bound(here).await;
+
+    let mut next = Wire::connect(address).await;
+    next.write_all(get).await.unwrap();
+    let head = next.read_head_bytes().await.unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 200"), "{}", head.escape_ascii());
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(FITS).await.unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_bound_does_not_hold_up_a_proxy_that_stops() {
+    let config = patient(fitting_answers().await);
+    let proxy = RunningProxy::start_with_drain(config, Some(Duration::from_secs(3))).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    client.write_all(get).await.unwrap();
+    wait_for_the_bound(here).await;
+    proxy.cancel();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_ne!(bounded(here), Some(true), "no time is lost");
+    assert!(proxy.wait().await, "the answer was cut");
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(FITS).await.unwrap();
 }
 
 /// The client reads the first answer only when its second request is on the way. A later request finds the bound in force.
@@ -2138,7 +2220,7 @@ async fn a_client_that_sends_all_before_it_reads_does_not_wait_for_ever() {
             wire.read_exact(UPLOAD).await.unwrap();
             wire.write_all(&empty_ok()).await.unwrap();
         });
-        let proxy = RunningProxy::start(config(upstream.await, ok_tokens("tok").0)).await;
+        let proxy = RunningProxy::start(patient(upstream.await)).await;
         let client = TcpStream::connect(proxy.addr).await.unwrap();
         let here = client.local_addr().unwrap();
         let mut client = Wire::new(client);
@@ -2177,7 +2259,7 @@ async fn the_bound_ends_with_the_answer() {
         wire.read_head_bytes().await.unwrap();
         wire.write_all(&empty_ok()).await.unwrap();
     });
-    let proxy = RunningProxy::start(config(upstream.await, ok_tokens("tok").0)).await;
+    let proxy = RunningProxy::start(patient(upstream.await)).await;
     let client = TcpSocket::new_v4().unwrap();
     // Otherwise the whole answer may go in before the first look at the bound.
     client.set_recv_buffer_size(16 << 10).unwrap();

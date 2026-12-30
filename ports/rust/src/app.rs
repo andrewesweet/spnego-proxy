@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use tokio::runtime::{Builder, Runtime};
 use tokio::signal::unix::{SignalKind, signal};
@@ -243,6 +244,7 @@ fn config(options: &Options, tokens: queue::Tokens) -> Result<Config, (&'static 
         noproxy: NoProxy::parse(&patterns),
         forwarded: options.forwarded,
         x_forwarded_for: options.x_forwarded_for,
+        waiting: AtomicUsize::new(0),
     })
 }
 

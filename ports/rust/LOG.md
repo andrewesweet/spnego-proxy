@@ -1739,3 +1739,29 @@ The tests are `a_client_that_sends_all_before_it_reads_does_not_wait_for_ever` a
 The 10 s come from a measurement. In S6 a client reads 32 KiB/s, and Linux lets the sender go on only when much of its buffer is free. So
 nothing moves for about 4 s at a time, and a shorter limit would take the bound from the clients that it is for. Seven copies of the source, each without
 one of the guards, fail at least one test each.
+
+**Four more from the reviews of Go and Blood.** All four were here, and each has a test that was red before:
+
+| Fault | Repair |
+| --- | --- |
+| The 10 s are fixed. With a shorter `-response-timeout` the answer on the other connection became a 504 before the bound went | a third of the timeout, if that is shorter. |
+| A client with a bound kept its place until another one had waited for 3 s and got a 503. Without the bound its answer would have gone into the sockets | a client that waits for a place ends every bound within 500 ms |
+| At `-drain-timeout` an answer was cut that would have gone out without the bound | the signal ends every bound at once |
+| The clock began again only when the proxy could write. A client that reads steadily but slowly lost its bound | the clock begins again whenever the client acknowledges something (`TIOCOUTQ`) |
+
+How many steady clients lost the bound, of those that could be watched, in 60 s:
+
+| Each client reads | Before | Now | Longest time without an acknowledgement |
+| --- | --- | --- | --- |
+| 32 KiB/s, as in S6 | 0 of 59 | 0 of 54 | 2.8 s |
+| 16 KiB/s | 19 of 53 | 0 of 54 | 6.5 s |
+| 8 KiB/s | 54 of 54 | 30 of 30 | 15.5 s |
+| 32 KiB/s, with `-response-timeout 5s` | 0 of 54 | 36 of 54 | 3.5 s |
+
+The last two rows are the price. An answer that waits for another one must come first, and the proxy cannot tell such a client from one that is only
+slow. The silences are long here because a segment on the loopback has 64 KiB. On a network with segments of 1,460 bytes they should be shorter,
+which was not measured.
+
+S6 lasts 5 s, so it could not show this. A paused clock in a test jumps to the next timeout whenever the sockets are quiet for a moment. So the test with
+the short timeouts runs in real time. Each guard was taken out on its own, and at least one test failed each time. Four guards had lost their test at first,
+because the tests have a response timeout of 3 s and the new share of it lifted the bound before them.

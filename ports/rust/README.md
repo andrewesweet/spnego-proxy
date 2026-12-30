@@ -164,8 +164,13 @@ several MiB for each slow client. Bodies that are sent on in chunks, uploads,
 tunnels and answers that begin before the request is complete do not have this bound.
 
 A client may also read nothing until it has sent its next request. So the bound goes when bytes of the client wait in its socket. The
-proxy looks for them when the answer begins, and every 500 ms while the client takes nothing. It also goes after 10 s in which the client takes
-nothing at all, because the client may wait for something else. A client that sends requests ahead or stops for 10 s can thus hold several MiB.
+proxy looks for them when the answer begins, and every 500 ms while the client takes nothing. The bound also goes
+
+- after 10 s, or a third of `-response-timeout` if that is shorter, in which the client acknowledges nothing. It may wait for another answer.
+- when another client waits for a place (`-max-conns`), at the next look. The answer may fit into the sockets and free the place.
+- when the proxy is told to stop, at once.
+
+Such a client can hold several MiB.
 
 ### Timeouts and drain
 

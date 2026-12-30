@@ -236,6 +236,7 @@ mod tests {
     use std::io::Write;
     use std::pin::pin;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
 
     use bytes::BytesMut;
     use socket2::SockRef;
@@ -293,6 +294,7 @@ mod tests {
             noproxy: NoProxy::parse(""),
             forwarded: false,
             x_forwarded_for: false,
+            waiting: AtomicUsize::new(0),
         }
     }
 

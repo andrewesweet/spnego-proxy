@@ -1,5 +1,6 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -14,10 +15,12 @@ use spnego_proxy::http::head::{
 use spnego_proxy::http::wire::{
     Coding, CopyError, Gather, Patience, Progress, ReadError, Source, copy_body,
 };
+use spnego_proxy::room::Relief;
 use spnego_proxy::splice::Socket;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::time::{Instant, sleep, timeout};
+use tokio_util::sync::CancellationToken;
 
 fn request(fields: &str) -> Bytes {
     format!("POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n{fields}\r\n").into()
@@ -496,6 +499,7 @@ async fn copy(
         framing,
         &mut out,
         coding,
+        None,
     )
     .await;
     let mut left = buf.to_vec();
@@ -563,7 +567,7 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
         let mut out = Gather::new(far);
         let mut source = Source::new(&mut near, &mut buf);
         let framing = Framing::Length(SIZE as u64);
-        copy_body(&mut source, framing, &mut out, Coding::Identity)
+        copy_body(&mut source, framing, &mut out, Coding::Identity, None)
             .await
             .unwrap();
         receiver.await.unwrap();
@@ -595,12 +599,21 @@ async fn a_client_that_reads_nothing_leaves_most_of_a_body_with_the_server() {
     let copying = tokio::spawn(async move {
         let mut buf = BytesMut::new();
         let mut out = Gather::new(far);
-        let patience = Patience::new(None);
-        patience.set(Progress::Sent(Instant::now()));
-        let mut alarm = Alarm::default();
-        let mut source = Source::with_patience(&mut near, &mut buf, &patience, &mut alarm);
+        let mut source = Source::new(&mut near, &mut buf);
         let framing = Framing::Length(SIZE as u64);
-        copy_body(&mut source, framing, &mut out, Coding::Identity).await
+        let relief = Relief {
+            shutdown: &CancellationToken::new(),
+            waiting: &AtomicUsize::new(0),
+            response_timeout: None,
+        };
+        copy_body(
+            &mut source,
+            framing,
+            &mut out,
+            Coding::Identity,
+            Some(relief),
+        )
+        .await
     });
 
     let mut sent = 0;

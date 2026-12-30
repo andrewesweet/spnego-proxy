@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::future::poll_fn;
 use std::io;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -25,6 +25,7 @@ use crate::http::wire::{
     Coding, CopyError, Gather, Noted, Patience, Progress, ReadError, Source, copy_body,
 };
 use crate::log;
+use crate::room::Relief;
 use crate::splice::Socket;
 
 /// How long to read from a client after telling it the connection is over. Closing with unread
@@ -56,6 +57,7 @@ pub struct Terms<'a> {
     pub pseudonym: &'a str,
     pub response_timeout: Option<Duration>,
     pub shutdown: &'a CancellationToken,
+    pub waiting: &'a AtomicUsize,
 }
 
 pub fn version_digits(version: Version) -> &'static [u8] {
@@ -280,7 +282,7 @@ where
         patience.may_send();
         course.body_is_coming.store(true, Ordering::Relaxed);
     }
-    copy_body(&mut source, framing, &mut out, coding).await
+    copy_body(&mut source, framing, &mut out, coding, None).await
 }
 
 fn after_upload(outcome: Result<(), CopyError>) -> Result<Progress, Failure> {
@@ -454,7 +456,14 @@ where
     };
     let mut out = Gather::new(client);
     response_head(head, Some(&body), !reusable, terms, out.head());
-    match copy_body(source, body.framing, &mut out, coding).await {
+    // A client may read nothing until its request is complete.
+    let sent = matches!(patience.progress(), Progress::Sent(_));
+    let relief = sent.then_some(Relief {
+        shutdown: terms.shutdown,
+        waiting: terms.waiting,
+        response_timeout: terms.response_timeout,
+    });
+    match copy_body(source, body.framing, &mut out, coding, relief).await {
         Ok(()) => {
             // The client may wait for the end of such a body before it sends the rest of its request.
             let until_close =
