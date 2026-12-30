@@ -1271,6 +1271,15 @@ answers in chunks.
 takes nothing for 5 s. With the bound, a refusal of 512 KiB waited for a client that does not read yet.
 Before round six the socket took all of it, and it does so again.
 
-`master` also has no bound for an answer on the short path if the request had a body. Go keeps that
-one. It takes the short path only once the client has sent its whole body, so the client has no reason
-left not to read.
+### Two faults of the bound, found by the review for `master`
+
+Both were there in Go too. Each test was red before the repair.
+
+- **A client could hang.** It sends a GET and then a POST of 16 MiB on the same connection, and reads
+  nothing until the POST has gone. The proxy takes the POST only after the answer to the GET. With the
+  bound that answer of 1 MiB did not fit into the socket, so both sides waited. In round five the same
+  test passes. Now a client with bytes waiting in its socket gets no bound. While a bound stands, a timer
+  looks every 0.5 s and lifts it. A quick client pays nothing for that.
+- **An answer after an upload had the bound.** The fast path and the event loop forgot the body of a
+  request once it had gone out, so the request looked like one without a body. Now they remember it. No
+  answer to a request with a body has a bound, on any path.

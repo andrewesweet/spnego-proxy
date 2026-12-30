@@ -111,6 +111,33 @@ func TestSendRoomFollowsTheClient(t *testing.T) {
 	}
 }
 
+func TestClientThatSendsLetsGoOfBoth(t *testing.T) {
+	client, conn := tcpPair(t)
+	_, far := tcpPair(t)
+	defer conn.Close() //nolint:errcheck // nothing was sent
+	defer far.Close()  //nolint:errcheck // nothing was sent
+	r := newSendRoom(conn, newResponseConn(far, 0))
+	defer r.end()
+	r.limit(true)
+	room, _ := unsentRoom(t, conn)
+	held, _ := bufferHeld(t, far)
+	if room != leastSendRoom || !held {
+		t.Fatal("no bound for a slow client")
+	}
+	if _, err := io.WriteString(client, "x"); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(rawIOTimeout); held; time.Sleep(time.Millisecond) {
+		held, _ = bufferHeld(t, far)
+		if time.Now().After(end) {
+			t.Fatal("the socket from the server is still held")
+		}
+	}
+	if room, _ := unsentRoom(t, conn); room == leastSendRoom {
+		t.Error("the bound still stands")
+	}
+}
+
 func TestFarServerMayFillItsWindow(t *testing.T) {
 	_, conn := tcpPair(t)
 	defer conn.Close() //nolint:errcheck // nothing was sent
@@ -131,7 +158,7 @@ func TestFarServerMayFillItsWindow(t *testing.T) {
 func TestSlowClientHoldsLittle(t *testing.T) {
 	const body = 16 << 20
 	fast := func(client net.Conn, server *responseConn) bool {
-		return (&ClientSession{conn: client, proxyConn: server}).finishFastResponse(nil, body)
+		return (&ClientSession{conn: client, proxyConn: server}).finishFastResponse(nil, body, false)
 	}
 	for name, relay := range map[string]func(client net.Conn, server *net.TCPConn) bool{
 		"spliced": func(client net.Conn, server *net.TCPConn) bool { return fast(client, newResponseConn(server, 0)) },
