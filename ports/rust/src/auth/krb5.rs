@@ -1018,8 +1018,8 @@ impl Ticket {
             sequence: (u32::from_ne_bytes(*sequence) & 0x3fff_ffff).max(1),
         });
         let cipher = match &key.3 {
-            Some(seal) => seal.encrypt(first, &plain),
-            None => key.encrypt(&plain),
+            Some(seal) => seal.encrypt(first, plain.bytes()),
+            None => key.encrypt(plain.bytes()),
         };
         Some(template.token(&cipher?))
     }
