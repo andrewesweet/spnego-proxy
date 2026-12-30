@@ -2042,3 +2042,23 @@ test "the server gets its whole time again if a look finds room for the client" 
         assert s.deadline(cfg) == .Some(now + 300 * SECOND)
     }
 }
+
+test "the loop has to look at a server connection that was put aside" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("direct.example")
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str(OK_ONE)
+        let _ = s.drive(cfg, false, 0)
+        s.client.rx.push_str("GET http://direct.example/ HTTP/1.1\r\nHost: direct.example\r\n\r\n")
+        let _ = drain(mut s.client)
+        assert s.drive(cfg, false, 0) is .Dial(_) && s.has_parked()
+        connect_server(mut s, cfg)
+        let _ = drain(mut s.server)
+        s.server.rx.push_str(OK_ONE)
+        let _ = s.drive(cfg, false, 0)
+        let _ = drain(mut s.client)
+        s.work[0].told = 7
+        s.client.rx.push_str(GET_ONE)
+        assert s.drive(cfg, false, 0) is .Probe && s.work[0].told == NEVER
+    }
+}
