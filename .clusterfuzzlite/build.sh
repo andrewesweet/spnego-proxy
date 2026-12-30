@@ -45,6 +45,7 @@ compile_native_go_fuzzer_v2 "$PKG" FuzzHeaderByteValidators    fuzz_header_byte_
 compile_native_go_fuzzer_v2 "$PKG" FuzzFastHeadsMatchGeneralPath fuzz_fast_heads_match_general_path
 compile_native_go_fuzzer_v2 "$PKG" FuzzPathOctets              fuzz_path_octets
 compile_native_go_fuzzer_v2 "$PKG" FuzzKDCReply                fuzz_kdc_reply
+compile_native_go_fuzzer_v2 "$PKG" FuzzHeadPattern             fuzz_head_pattern
 
 # Carry the committed Go regression seed into the ClusterFuzzLite corpus so a
 # fresh storage repo starts from the known FuzzNoProxyMatch reproducer.

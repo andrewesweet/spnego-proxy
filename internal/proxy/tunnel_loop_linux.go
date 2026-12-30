@@ -45,6 +45,8 @@ type loopRun struct {
 	relays       []*idleList
 	buf          *[]byte
 	answer       []byte
+	requests     headPatterns
+	answers      headPatterns
 }
 
 type loopTunnel struct {
