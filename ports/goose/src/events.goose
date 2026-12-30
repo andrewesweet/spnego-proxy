@@ -102,6 +102,32 @@ fn rest_marker() {
     conn::save_header();
 }
 
+const LOOK = 2 * conn::SECOND;
+const LOOKS = 3;
+
+// Whether the limit on what waits in the kernel for the client has just ended. The client
+// may read only after something that this connection does not show, such as an answer on
+// another one, whose server first wants to be rid of the answer here. So the limit also
+// ends when the client has taken nothing for three looks.
+fn relents() -> bool {
+    if !conn::cur.client.sparing || conn::cur.client.writable || conn::cur.client.gone {
+        conn::cur.watch.next = 0;
+        return false;
+    }
+    if net::relent(conn::cur.client) { return true; }
+    if conn::cur.watch.next == 0 {
+        conn::cur.watch = conn::Watch { next: net::now + LOOK, taken: -1, looks: 0 };
+    } else if net::now >= conn::cur.watch.next {
+        let taken = conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd);
+        conn::cur.watch.looks = if taken == conn::cur.watch.taken { conn::cur.watch.looks + 1 } else { 0 };
+        conn::cur.watch.taken = taken;
+        conn::cur.watch.next = net::now + LOOK;
+        if conn::cur.watch.looks == LOOKS { net::spare_no_more(conn::cur.client); conn::cur.client.writable = true; return true; }
+    }
+    conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.watch.next);
+    return false;
+}
+
 // Runs the connection in cur as far as it goes now.
 fn step(k: i64) {
     run_marker(k);
@@ -113,10 +139,11 @@ fn step(k: i64) {
     net::flush(conn::cur.server);
     get_frame(frame, conn::frame_at(k), frame_size as u64);
     let more = resume(frame);
-    if more && net::relent(conn::cur.client) {
+    if more && relents() {
         conn::cur.again = true;
         conn::cur.quick = true;
         net::keep_still(conn::cur.server, false);
+        net::make_wide(conn::cur.server);
     }
     if more { put_frame(conn::frame_at(k), frame, frame_size as u64); } else { bury(k); }
     if more { follow_up(k); }

@@ -34,6 +34,7 @@ const SO_ERROR = 4;
 const SO_KEEPALIVE = 9;
 const SO_LINGER = 13;
 const SO_RCVBUF = 8;
+const SO_RCVLOWAT = 18;
 const SO_BUF_LOCK = 72;
 const SOCK_RCVBUF_LOCK = 2;
 const IPPROTO_TCP = 6;

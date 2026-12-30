@@ -37,6 +37,13 @@ struct Try { fd: i32, tag: u64, events: u32 }
 // copy. For content, small is true after a small piece, and slow once there was no room.
 struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool, bulk: bool, small: bool, slow: bool }
 
+// What a client that has no room has taken so far.
+struct Watch {
+    next:  i64,                 // the time of the next look, 0 while the client has room
+    taken: i64,                 // at the last look
+    looks: i32,                 // that found no more
+}
+
 struct Conn {
     client: net::Sock,
     server: net::Sock,
@@ -52,6 +59,7 @@ struct Conn {
     listed: bool,
     again:  bool,               // more to do without a new event
     mode:   Mode,
+    watch:  Watch,
 
     inbox: blob::Blob,          // from the client, not yet used
     back:  blob::Blob,          // from the server, not yet used

@@ -83,6 +83,15 @@ fn keep_still(s: net::Sock&, on: bool) {
     sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_BUF_LOCK, if on { sys::SOCK_RCVBUF_LOCK } else { 0 });
 }
 
+// Room for as much as Linux would ever give this socket. SO_RCVBUF ends at rmem_max, but
+// a low-water mark makes room for twice its size, and the room stays when the mark goes.
+const MARK = 3145728;
+fn make_wide(s: net::Sock&) {
+    if s.fd < 0 { return; }
+    sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_RCVLOWAT, MARK);
+    sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_RCVLOWAT, 1);
+}
+
 // Notes what epoll has told.
 fn mark(s: net::Sock&, events: u32) {
     let bad = (events & sys::EPOLLERR) != 0 || ((events & sys::EPOLLHUP) != 0 && !s.shut);
