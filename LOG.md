@@ -1101,7 +1101,8 @@ In the filter race on the laptop, 12 blocks, the peak fell from 139 to 88 MiB: 0
 S3 was at 1.011 for downloads and 1.014 for uploads, and S1max at 0.997.
 
 What keeps Go at 88 MiB is the other side: the socket from the server still takes about 1 MiB for each
-of the 64 slow clients, 59 of 80 MiB on the development machine. Go does not bound that receive buffer.
+of the 64 slow clients, 59 of 80 MiB on the development machine. Go did not bound that receive
+buffer in round six. It does now, see the last exchange.
 
 ### The key of a login
 
@@ -1165,8 +1166,8 @@ and all that concerns the event loop.
 
 ## The last exchange
 
-One idea goes to a race: the hold of the receive buffer, from Rust. All others were there already, or
-a count put them below the rule of 3 %.
+One idea was worth a race and stays: the hold of the receive buffer, from Rust. All others were there
+already, or a count put them below the rule of 3 %.
 
 ### The receive buffer of a slow client's answer, held
 
@@ -1174,6 +1175,10 @@ What kept S6 at 88 MiB was the socket from the server. It grew to about 1 MiB fo
 while the first part of an answer went out. Go now sets `SO_BUF_LOCK` on that socket before the first
 part and lets go when the client proves quick, and at the end of each answer. It also lets go if the
 proxy waits 5 ms for the server before it has asked the client's socket. That socket then stays free.
+
+In the filter race on the laptop, 12 blocks, the peak of S6 fell to 0.373 [0.370, 0.377]. No other
+metric moved with an interval that excludes 1. S2 CPU on two cores was wide, 1.051 [0.984, 1.079]. The
+repairs of the last section came after that race.
 
 Counts on the development machine, new against old:
 
@@ -1199,7 +1204,7 @@ serves the ciphers other than AES with SHA-1. A token takes 1.5 µs and 7 alloca
 
 | Idea | Answer | Evidence |
 | --- | --- | --- |
-| Hold the receive buffer while the client's room is smallest | Adopted, needs a race | See above |
+| Hold the receive buffer while the client's room is smallest | Adopted | See above |
 | The room of 128 or 64 KiB without the hold | Had it | Go's bound of round six |
 | A room of 32 KiB | Not taken | Rust lost 13 % of p99 with it. The hold saves more |
 | Ask the socket once, after the first part | Had it | Go's own idea |
