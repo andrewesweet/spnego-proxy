@@ -52,7 +52,7 @@ fn run(opts: Options)
         fail Refusal { msg: "invalid flag value", attrs: [attr("error", why)], show_usage: true }
     }
     let guard = open_source(opts)?
-    let listener = listen(opts.addr, split_csv(opts.allowed_ips).is_empty()) catch {
+    let listener = listen(opts.addr, split_csv(opts.allowed_ips).is_empty(), nanos(opts.keepalive)) catch {
         Refusal { msg, attrs, .. } => {
             guard.source.typed.zeroize()
             fail Refusal { msg, attrs }
@@ -199,7 +199,7 @@ fn first_password(path: str) -> std.bytes.Bytes
     typed
 }
 
-fn listen(addr: str, unrestricted: bool) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, Log } fails { Refusal } {
+fn listen(addr: str, unrestricted: bool, keepalive: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Dns, Sockets, Log } fails { Refusal } {
     let why = "address $addr: missing or invalid port"
     let parts = split_host_port(addr)
     let port: Option<u16> = match parts {
@@ -214,6 +214,7 @@ fn listen(addr: str, unrestricted: bool) -> std.os.Fd needs { std.sys.Net, std.s
                     continue
                 },
             }
+            prepare_listener(fd, keepalive)
             std.sys.Net.set_nonblocking(fd, true) catch {
                 std.sys.IoError { kind, .. } => {
                     std.sys.Net.close_quiet(move fd)
