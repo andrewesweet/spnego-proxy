@@ -299,8 +299,9 @@ fn main() {
         else { SLOTS_WITHOUT_LIMIT };
     let pipes = clamp(min(files / (32 * n), pipe::PAGES / (16 * n)), 1, conn::PIPES);
     let pipe_size = pipe::size_for(pipes * n);
+    let large = pipe::large_for(pipes, n, pipe_size);
     announce(bound);
-    for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots, pipes, pipe_size), h.wake[k]); }
+    for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots, pipes, pipe_size, large), h.wake[k]); }
     wait_for_stop(h, signals);
     stop(h, listener);
     exit(0);

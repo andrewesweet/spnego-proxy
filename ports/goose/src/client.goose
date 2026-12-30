@@ -61,6 +61,8 @@ coro fn admitted() -> bool {
         }
         conn::cur.sleep = conn::Sleep.Place;
         conn::cur.limit = conn::cur.since + conn::PLACE_WAIT;
+        let crowds = conn::cur.since + conn::PLACE_WAIT / 3;
+        if net::now >= crowds { conn::crowded = conn::cur.limit; } else { conn::cur.limit = crowds; }
         yield;
     }
     return true;
@@ -79,7 +81,9 @@ fn look() -> http::Seen {
         }
         let n = net::receive(conn::cur.client, pipe::GLANCE);
         if n <= 0 { return http::Seen.Part; }
-        blob::append(conn::cur.inbox, net::wire[..n]);
+        let used = if blob::len(conn::cur.inbox) == 0 { request::recall(net::wire[..n]) } else { 0 };
+        blob::append(conn::cur.inbox, net::wire[used..n]);
+        if used > 0 { return http::Seen.Whole; }
     }
 }
 
@@ -103,7 +107,7 @@ coro fn head() -> answer::Cause {
         watch_server();
         if conn::client_gone() || stop_at > 0 { return answer::Cause.ClientGone; }
         let seen = if net::held(conn::cur.client) > 0 { http::Seen.Part } else { look() };
-        if seen == http::Seen.Whole { take_head(); return answer::Cause.None; }
+        if seen == http::Seen.Whole { if !request::known { take_head(); } return answer::Cause.None; }
         if seen == http::Seen.BareLf { return answer::Cause.Malformed; }
         if seen == http::Seen.TooLong {
             return if conn::cur.scan.lines == 0 { answer::Cause.TargetLong } else { answer::Cause.HeadLong };
@@ -162,6 +166,8 @@ fn released() -> bool {
 // and what it still sends is read, because a close with unread input is a reset.
 coro fn linger(limit: i64) {
     conn::cur.setup = 0;
+    // The time for this stage is shorter than the wait for a client that takes nothing.
+    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }
     var since = net::now;
     var passed = conn::cur.client.passed;
     loop {

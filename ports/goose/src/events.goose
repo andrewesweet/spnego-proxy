@@ -27,12 +27,18 @@ struct Timer { at: i64, slot: i64 }
 extern "libc.so.6" {
     fn get_frame(to: serve::session&, from: u64, n: u64) -> u64 = "memcpy";
     fn put_frame(to: u64, from: const serve::session&, n: u64) -> u64 = "memcpy";
+    fn get_tunnel(to: tunnel::run&, from: u64, n: u64) -> u64 = "memcpy";
+    fn put_tunnel(to: u64, from: const tunnel::run&, n: u64) -> u64 = "memcpy";
 }
 
 let frame_size = size_of_frame();
 fn size_of_frame() -> i64 { let one: serve::session[>..] = [serve::session {}]; return bytes_of(one).len; }
 
+let tunnel_size = size_of_tunnel();
+fn size_of_tunnel() -> i64 { let one: tunnel::run[>..] = [tunnel::run {}]; return bytes_of(one).len; }
+
 var frame = serve::session {};
+var tunnel_frame = tunnel::run {};
 var hub = shared::Hub { .. };
 var timers:    Timer[>..<] = [];
 var free:      i64[>..<]   = [];
@@ -43,6 +49,7 @@ var listener:  i32         = -1;
 var listening: bool        = false;
 var relisten:  i64         = 0;
 var live:      i64         = 0;
+var me:        i64         = 0;     // the number of this loop
 
 // ---- timers, a heap with the next one at 0
 
@@ -86,9 +93,6 @@ fn arm(k: i64) {
 
 // ---- connections
 
-fn load(k: i64) { conn::get_conn(conn::cur, conn::slot_at(k), conn::conn_size as u64); }
-fn store(k: i64) { conn::put_conn(conn::slot_at(k), conn::cur, conn::conn_size as u64); }
-
 fn run_marker(k: i64) {
     conn::header.running = k as! i32;
     conn::header.hot[conn::CLIENT] = conn::cur.client.fd;
@@ -102,6 +106,43 @@ fn rest_marker() {
     conn::save_header();
 }
 
+const LOOK = conn::SECOND;
+const LOOKS = 6;
+
+// Whether this client gives its place back soon after its answer.
+fn ends_soon() -> bool {
+    return conn::cur.close || conn::cur.client.ended || conn::cur.client.leaving
+        || (config::v.read > 0 && config::v.read <= conn::PLACE_WAIT / 2);
+}
+
+// Whether the limit on what waits in the kernel for the client has just ended. The client
+// may read only after something that this connection does not show, such as an answer on
+// another one, whose server first wants to be rid of the answer here. So the limit also
+// ends when the client has acknowledged nothing for some looks. After the stop signal only
+// what the kernel has can still reach a client that is slower than the drain.
+fn relents() -> bool {
+    if !conn::cur.client.sparing || conn::cur.client.writable || conn::cur.client.gone {
+        conn::cur.watch.next = 0;
+        return false;
+    }
+    if client::stop_at > 0 || hub.pressed > net::now || (hub.crowded > net::now && ends_soon()) {
+        net::ease(conn::cur.client);
+        return true;
+    }
+    if net::relent(conn::cur.client) { return true; }
+    if conn::cur.watch.next == 0 {
+        conn::cur.watch = conn::Watch { next: net::now + LOOK, taken: -1, looks: 0 };
+    } else if net::now >= conn::cur.watch.next {
+        let taken = conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd);
+        conn::cur.watch.looks = if taken == conn::cur.watch.taken { conn::cur.watch.looks + 1 } else { 0 };
+        conn::cur.watch.taken = taken;
+        conn::cur.watch.next = net::now + LOOK;
+        if conn::cur.watch.looks == LOOKS { net::ease(conn::cur.client); return true; }
+    }
+    conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.watch.next);
+    return false;
+}
+
 // Runs the connection in cur as far as it goes now.
 fn step(k: i64) {
     run_marker(k);
@@ -111,12 +152,52 @@ fn step(k: i64) {
     conn::cur.again = false;
     net::flush(conn::cur.client);
     net::flush(conn::cur.server);
-    get_frame(frame, conn::frame_at(k), frame_size as u64);
-    let more = resume(frame);
-    if more { put_frame(conn::frame_at(k), frame, frame_size as u64); } else { bury(k); }
+    let more = if conn::desk > 0 { go_on(k) } else { tunnel_on(k) };
+    if more && relents() {
+        conn::cur.again = true;
+        conn::cur.quick = true;
+        net::keep_still(conn::cur.server, false);
+        net::make_wide(conn::cur.server);
+    }
+    if conn::pressed > 0 || conn::crowded > 0 { press(); }
+    if !more { bury(k); }
     if more { follow_up(k); }
-    store(k);
+    conn::store(k);
     rest_marker();
+}
+
+// Tells all loops of a clock that is half over.
+fn press() {
+    let pressed = conn::pressed;
+    let crowded = conn::crowded;
+    conn::pressed = 0;
+    conn::crowded = 0;
+    if hub.pressed >= pressed && hub.crowded >= crowded { return; }
+    shared::with(hub) {
+        hub.pressed = max(hub.pressed, pressed);
+        hub.crowded = max(hub.crowded, crowded);
+    };
+    shared::wake_all(hub);
+}
+
+// The session of a client, or false when it is over. One that ends with a tunnel gives its
+// desk back, and the tunnel goes on with a frame of its own.
+fn go_on(k: i64) -> bool {
+    get_frame(frame, conn::frame_at(k), frame_size as u64);
+    if resume(frame) { put_frame(conn::frame_at(k), frame, frame_size as u64); return true; }
+    if conn::cur.mode != conn::Mode.Tunnel { return false; }
+    tunnel_frame = tunnel::run {};
+    let more = resume(tunnel_frame);
+    conn::leave_desk(k);
+    if more { put_tunnel(conn::frame_at(k), tunnel_frame, tunnel_size as u64); }
+    return more;
+}
+
+fn tunnel_on(k: i64) -> bool {
+    get_tunnel(tunnel_frame, conn::frame_at(k), tunnel_size as u64);
+    let more = resume(tunnel_frame);
+    if more { put_tunnel(conn::frame_at(k), tunnel_frame, tunnel_size as u64); }
+    return more;
 }
 
 fn follow_up(k: i64) {
@@ -135,12 +216,8 @@ fn bury(k: i64) {
     pipe::give(conn::cur.flows[1]);
     conn::close_server();
     conn::close_client();
-    blob::drop(conn::cur.inbox);
-    blob::drop(conn::cur.back);
-    blob::drop(conn::cur.head);
-    blob::drop(conn::cur.route);
     blob::drop(conn::cur.host);
-    blob::drop(conn::cur.peer);
+    conn::leave_desk(k);
     release(conn::cur.place);
     conn::cur.place = conn::Place.None;
     free.push(k);
@@ -151,6 +228,7 @@ fn release(place: conn::Place) {
     var waiting = false;
     shared::with(hub) {
         if place == conn::Place.Waiting { hub.above -= 1; } else { hub.served -= 1; }
+        shared::count(me, -1);
         waiting = hub.above > 0 || hub.deaf;
         hub.deaf = false;
     };
@@ -161,7 +239,7 @@ fn release(place: conn::Place) {
 fn dispatch(tag: u64, events: u32) {
     let k = (tag >> 32) as i64;
     if k >= conn::header.top { return; }
-    load(k);
+    conn::load(k);
     if conn::cur.place == conn::Place.None { return; }
     if tag == conn::cur.tags[conn::CLIENT] { net::mark(conn::cur.client, events); }
     else if tag == conn::cur.tags[conn::SERVER] { net::mark(conn::cur.server, events); }
@@ -174,7 +252,7 @@ fn dispatch(tag: u64, events: u32) {
 }
 
 fn visit(k: i64) {
-    load(k);
+    conn::load(k);
     if conn::cur.place != conn::Place.None { step(k); }
 }
 
@@ -182,13 +260,18 @@ fn visit(k: i64) {
 
 enum Room { Served, Waiting, Full, Later }
 
-fn reserve() -> Room {
+// Also counts the connection for the loop that should have it.
+fn reserve(host: i64&) -> Room {
     var room = Room.Full;
     shared::with(hub) {
         if hub.retry_at > net::now { room = Room.Later; relisten = hub.retry_at; }
         else if config::v.max_conns <= 0 || hub.served < config::v.max_conns { hub.served += 1; room = Room.Served; }
         else if hub.above < conn::QUEUE { hub.above += 1; room = Room.Waiting; }
         else { hub.deaf = true; }
+        if room == Room.Served || room == Room.Waiting {
+            host = shared::emptiest(hub, me);
+            shared::count(host, 1);
+        }
     };
     return room;
 }
@@ -204,14 +287,29 @@ fn listen(on: bool) {
 
 fn accept_one() -> bool {
     if free.len == 0 && conn::header.top >= conn::header.slots { listen(false); relisten = net::now + conn::SECOND; return false; }
-    let room = reserve();
+    var host = me;
+    let room = reserve(host);
     if room == Room.Full || room == Room.Later { listen(false); return false; }
     var from = sys::Addr { .. };
     from.len = 28;
     let fd = sys::accept4(listener, from.b[0], from.len, sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC);
-    if fd < 0 { refused(sys::errno(), room); return false; }
-    welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting });
+    let e = sys::errno();
+    if host != me && !pass_on(host, fd, from, room) { host = me; }
+    if fd < 0 { refused(e, room); return false; }
+    if host == me { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, net::now); }
     return true;
+}
+
+// Gives a new client to another loop. False, and counted here, if that has to stay here.
+fn pass_on(host: i64, fd: i32, from: const sys::Addr&, room: Room) -> bool {
+    var passed = false;
+    let guest = shared::Guest { fd: fd, served: room == Room.Served, from: from, since: net::now };
+    shared::with(hub) {
+        passed = fd >= 0 && shared::send_guest(hub, host, guest);
+        if !passed { shared::count(host, -1); shared::count(me, 1); }
+    };
+    if passed { sys::wake(hub.wake[host]); }
+    return passed;
 }
 
 // Nobody was there, or the process has no descriptor left.
@@ -235,10 +333,12 @@ fn refused(e: i32, room: Room) {
     log::end();
 }
 
-fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
+fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place, since: i64) {
+    // Nothing that this client sends after the signal is served.
+    client::stop_at = hub.stop_at;
     if hub.retry_after != 0 { shared::with(hub) { hub.retry_after = 0; hub.retry_at = 0; }; }
     let k = if free.len > 0 { free.pop() } else { conn::header.top as i64 };
-    load(k);
+    conn::load(k);
     let seq = conn::cur.seq;
     conn::cur = conn::fresh();
     conn::cur.seq = seq;
@@ -246,25 +346,47 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     conn::cur.client.sparing = true;
     conn::cur.from = from;
     conn::cur.place = place;
-    conn::cur.since = net::now;
+    conn::cur.since = since;
     live += 1;
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
+    // Whoever takes over after a failure finds the place in the slot.
+    conn::store(k);
     run_marker(k);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, fd, sys::EPOLL_CTL_ADD);
+    conn::take_desk(k);
     let start = serve::session {};
     put_frame(conn::frame_at(k), start, frame_size as u64);
-    store(k);
     step(k);
 }
 
 // ---- messages from other threads
 
+var stopping: bool = false;
+var pressed:  i64  = 0;     // as far as this loop has heard
+var crowded:  i64  = 0;
+
+// Ends the limits that hold an answer back now. Later ones end in relents().
+fn ease_all() {
+    for k in conn::header.top {
+        conn::load(k);
+        if conn::cur.place != conn::Place.None && conn::cur.client.sparing && !conn::cur.client.writable { step(k); }
+    }
+}
+
 fn woken() {
     var n: u8[8] = [0; 8];
     sys::read(conn::wake_fd, n[0], 8);
-    shared::with(hub) {};
+    loop {
+        var guest = shared::Guest { .. };
+        var came = false;
+        // One at a time, so that the loss of this worker costs only one.
+        shared::with(hub) { came = shared::take_guest(me, guest); };
+        if !came { break; }
+        welcome(guest.fd, guest.from, if guest.served { conn::Place.Served } else { conn::Place.Waiting }, guest.since);
+    }
     batch.clear();
-    if hub.stop_at != 0 && client::stop_at == 0 {
+    if hub.stop_at != 0 && !stopping {
+        stopping = true;
         client::stop_at = hub.stop_at;
         if !conn::header.told { shared::with(hub) { hub.told += 1; }; }
         conn::header.told = true;
@@ -277,10 +399,14 @@ fn woken() {
     }
     sleepers.clear();
     for k in batch {
-        load(k);
+        conn::load(k);
         conn::cur.listed = false;
         if conn::cur.place != conn::Place.None { step(k); }
     }
+    let news = (hub.pressed > pressed && pressed <= net::now) || (hub.crowded > crowded && crowded <= net::now);
+    pressed = hub.pressed;
+    crowded = hub.crowded;
+    if news { ease_all(); }
 }
 
 fn run_ready() {
@@ -295,12 +421,12 @@ fn run_timers() {
     let now = clock_ns();
     while timers.len > 0 && timers[0].at <= now {
         let t = pop_timer();
-        load(t.slot);
+        conn::load(t.slot);
         if conn::cur.place == conn::Place.None || conn::cur.armed != t.at { continue; }
         conn::cur.armed = 0;
         if conn::cur.limit != 0 && conn::cur.limit <= now { step(t.slot); continue; }
         arm(t.slot);
-        store(t.slot);
+        conn::store(t.slot);
     }
     if relisten != 0 && relisten <= now && client::stop_at == 0 { relisten = 0; listen(true); }
 }
@@ -329,12 +455,12 @@ fn end_now() {
 
 fn end_all() {
     for k in conn::header.top {
-        load(k);
+        conn::load(k);
         if conn::cur.place == conn::Place.None { continue; }
         run_marker(k);
         end_now();
         bury(k);
-        store(k);
+        conn::store(k);
         rest_marker();
     }
 }
@@ -379,18 +505,21 @@ fn adopt() -> i64 {
     sys::check(conn::header.epoll >= 0, "epoll_create1");
     if lost >= 0 {
         for fd in conn::header.hot { if fd >= 0 { sys::close_with_reset(fd); } }
-        load(lost);
+        conn::load(lost);
         let place = conn::cur.place;
         let seq = conn::cur.seq;
         conn::cur = conn::fresh();
         conn::cur.seq = seq + 1024;
-        store(lost);
+        conn::store(lost);
+        conn::seat(lost, 0);
         if place != conn::Place.None { release(place); }
     }
     rest_marker();
-    var used: bool[conn::PIPES] = [false; conn::PIPES];
+    var used:  bool[conn::PIPES] = [false; conn::PIPES];
+    var taken: i64[>..]          = [];
     for k in conn::header.top {
-        load(k);
+        conn::load(k);
+        if conn::desk > 0 { taken.push(conn::desk); conn::desk_top = max(conn::desk_top, conn::desk); }
         if conn::cur.place == conn::Place.None { free.push(k); continue; }
         live += 1;
         for f in conn::cur.flows { if f.pipe >= 0 { used[f.pipe] = true; } }
@@ -398,9 +527,10 @@ fn adopt() -> i64 {
         conn::cur.armed = 0;
         watch_again(k);
         ready.push(k);
-        store(k);
+        conn::store(k);
     }
-    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::free.push(p); } }
+    for d in conn::desk_top { if position(taken, d + 1) < 0 { conn::desks.push(d + 1); } }
+    for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::put_back(p); } }
     return lost;
 }
 
@@ -409,9 +539,11 @@ fn begin(from: i32, memory: u64, wake: i32) {
     conn::memory = memory;
     net::make_room();
     conn::wake_fd = wake;
-    assert(frame_size <= conn::ROOM);
+    assert(frame_size <= conn::ROOM && tunnel_size <= conn::NOOK);
     conn::get_header(conn::header, memory, conn::header_size as u64);
     ticket::create();
+    shared::with(hub) {};
+    me = find_index(hub.wake[..hub.loops]) { it == wake };
     adopt();
     unregister(wake);
     unregister(from);
@@ -439,7 +571,7 @@ thread_fn worker(from: i32, memory: u64, wake: i32) {
         }
         run_timers();
         run_ready();
-        if client::stop_at == 0 { continue; }
+        if !stopping { continue; }
         if live > 0 && clock_ns() >= client::stop_at + config::v.drain {
             shared::with(hub) { hub.forced = true; };
             end_all();

@@ -11,6 +11,9 @@ namespace net;
 const WIRE = 65536;
 // The bytes that wait in the kernel for a slow client, beside those under way to it.
 const UNSENT = 131072;
+// A receive buffer that was held has seen its fastest round trip and would not grow by
+// itself. It goes on from this size.
+const GROWN = 1048576;
 // The bytes of the last receive. They are used or kept before the next one.
 // Each new thread gets a copy of every global, so only a loop makes room for them.
 var wire: u8[>..<] = [];
@@ -35,6 +38,7 @@ struct Sock {
     leaving:  bool,         // epoll has told of an end or an error, which a receive has to fetch
     old_tls:  bool,         // TLS 1.2, which cannot end one direction alone
     sparing:  bool,         // the kernel takes at most UNSENT bytes for later
+    still:    bool,         // the receive buffer in the kernel does not grow
     fault:    tls::Fault,
     out:      blob::Blob,   // received, and not yet passed on to this peer
     passed:   i64,          // bytes passed on so far
@@ -51,6 +55,48 @@ fn spare_no_more(s: net::Sock&) {
     if !s.sparing { return; }
     s.sparing = false;
     sys::set_option(s.fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, 0);
+}
+
+// The limit ends, and what is held for the peer has room again.
+fn ease(s: net::Sock&) {
+    if !s.sparing { return; }
+    spare_no_more(s);
+    s.writable = true;
+}
+
+// A client may read only after it has sent all, so more of its bytes in the socket mean
+// that it may never read while the limit stands. True when the limit has ended for that.
+fn relent(s: net::Sock&) -> bool {
+    if !s.sparing || s.writable || !s.readable || s.gone { return false; }
+    var first: u8[1] = [0];
+    let n = sys::recv(s.fd, first[0], 1, sys::MSG_PEEK);
+    if n > 0 { ease(s); return true; }
+    let e = if n < 0 { sys::errno() } else { 0 };
+    if e == sys::EAGAIN && s.ssl == 0 { s.readable = false; }
+    // The error is reported once.
+    if e != 0 && e != sys::EAGAIN && e != sys::EINTR { fail(s, tls::Fault.Lost); }
+    return false;
+}
+
+// Keeps the receive buffer in the kernel as small as it is, or lets it grow again. Linux
+// before 5.14 does not know the option, and the buffer grows there.
+fn keep_still(s: net::Sock&, on: bool) {
+    if s.still == on || s.fd < 0 { return; }
+    s.still = on;
+    if !on {
+        sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_RCVBUF, GROWN);
+        sys::set_option(s.fd, sys::IPPROTO_TCP, sys::TCP_WINDOW_CLAMP, GROWN);
+    }
+    sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_BUF_LOCK, if on { sys::SOCK_RCVBUF_LOCK } else { 0 });
+}
+
+// Room for as much as Linux would ever give this socket. SO_RCVBUF ends at rmem_max, but
+// a low-water mark makes room for twice its size, and the room stays when the mark goes.
+const MARK = 3145728;
+fn make_wide(s: net::Sock&) {
+    if s.fd < 0 { return; }
+    sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_RCVLOWAT, MARK);
+    sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_RCVLOWAT, 1);
 }
 
 // Notes what epoll has told.

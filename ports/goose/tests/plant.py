@@ -18,6 +18,9 @@ fn planted() -> bool {
 }
 """
 
+# Hands each client to the other loop.
+HANDED = ("shared.goose", "    let mine = sys::peek_i32(loop_at(me));\n", "    if h.loops > 1 { return (me + 1) % h.loops; }\n    let mine = sys::peek_i32(loop_at(me));\n")
+
 PLANTS = {
     # ---- failed checks
     # In the step of a connection, when a tunnel to burst.test has got 5000 bytes.
@@ -32,6 +35,11 @@ PLANTS = {
     # The same while the thread holds the mutex of the shared state.
     "login-locked": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
                       TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    if planted() { shared::with(h) { h.state.count = 77; assert(false); }; }\n")],
+
+    # The loop that gets a client is late with it, or fails before it has registered it.
+    "guest-late": [HANDED, ("events.goose", "fn woken() {\n", TRIGGER + "fn woken() {\n    if planted() { sleep_ms(1000); net::now = clock_ns(); }\n")],
+    "guest-lost": [HANDED, ("events.goose", "fn welcome(", TRIGGER + "fn welcome("),
+                   ("events.goose", "    conn::cur.tags[conn::CLIENT] = conn::watch(", "    assert(!planted());\n    conn::cur.tags[conn::CLIENT] = conn::watch(")],
 
     # ---- each event of a server waits before it is handled
     "pause": [("events.goose", "    step(k);\n}\n\nfn visit", "    if tag == conn::cur.tags[conn::SERVER] { sleep_ms(60); }\n    step(k);\n}\n\nfn visit")],
@@ -72,12 +80,41 @@ PLANTS = {
                        ("tunnel.goose", "    return first || second;\n", "    return false;\n")],
     "no-idle-clock": [("tunnel.goose", "let idle = max(conn::cur.idle, conn::cur.server.part) +", "let idle = net::now +")],
     "generous": [("main.goose", "        sys::set_option(fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, net::UNSENT);\n", "")],
+    "no-hold": [("exchange.goose", "    net::keep_still(conn::cur.server, !conn::cur.quick);\n", "")],
+    "hold-always": [("exchange.goose", "    conn::cur.quick = conn::cur.pauses == 2 || conn::cur.client.passed >= conn::cur.taken + QUICK;", "    conn::cur.quick = conn::cur.pauses == 2;")],
+    "hold-far": [("exchange.goose", "conn::cur.pauses == 2 || ", "")],
     "stingy": [("tunnel.goose", "        if f.bulk { net::spare_no_more(to); }\n", "")],
     "stingy-kept": [("tunnel.goose", "        if f.bulk { net::spare_no_more(to); }\n", ""),
                     ("tunnel.goose", "{ f.bulk = true; }", "{ f.bulk = true; net::spare_no_more(to); }")],
+    "unrelenting": [("events.goose", "    if net::relent(conn::cur.client) { return true; }\n", ""),
+                    ("events.goose", "conn::cur.watch.looks == LOOKS", "conn::cur.watch.looks == 100")],
+    "impatient": [("events.goose", "conn::cur.watch.looks == LOOKS", "conn::cur.watch.looks == 0")],
+    "patient": [("events.goose", "conn::cur.watch.looks == LOOKS", "conn::cur.watch.looks == 100")],
+    "last-write": [("events.goose", "conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd)", "conn::cur.client.passed")],
+    "late-answer": [("exchange.goose", "    conn::hurry(until - config::v.response, until);\n", "")],
+    "late-tunnel": [("tunnel.goose", "    if conn::cur.asked { conn::hurry(idle - config::v.idle, idle); }\n", "")],
+    "late-connect": [("tunnel.goose", "    if conn::cur.setup > 0 { conn::hurry(conn::cur.setup - config::v.setup, conn::cur.setup); }\n", "")],
+    "late-shake": [("dial.goose", "        if deadline() > 0 { conn::hurry(conn::cur.dialled, deadline()); }\n", "")],
+    "unheard": [("events.goose", "    if news { ease_all(); }\n", "")],
+    "sits-on": [("events.goose", " || (hub.crowded > net::now && ends_soon())", "")],
+    "sits-on-read": [("events.goose", "        || (config::v.read > 0 && config::v.read <= conn::PLACE_WAIT / 2);", ";")],
+    "cut-drain": [("events.goose", "    if client::stop_at > 0 || hub.pressed", "    if hub.pressed"),
+                  ("client.goose", "    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }\n", "")],
+    "cut-next": [("serve.goose", "if net::held(conn::cur.client) > 0 && !conn::client_gone() { client::linger(conn::DRAIN); }", "")],
+    "guest-anew": [("events.goose", "    conn::cur.since = since;\n", "    conn::cur.since = net::now;\n")],
+    "guest-admitted": [("events.goose", "    // Nothing that this client sends after the signal is served.\n    client::stop_at = hub.stop_at;\n", "")],
+    "guest-unseen": [("events.goose", "    conn::store(k);\n    run_marker(k);\n", "    run_marker(k);\n")],
+    "cut-last": [("client.goose", "    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }\n", "")],
+    "cut-refusal": [("tunnel.goose", "        net::ease(conn::cur.client);\n", "")],
+    "hold-on": [("events.goose", "        conn::cur.quick = true;\n        net::keep_still(conn::cur.server, false);\n        net::make_wide(conn::cur.server);\n", "")],
+    "relenting": [("net.goose", "    if n > 0 { ease(s);", "    if n != 0 { ease(s);")],
     "short-pipe": [("pipe.goose", "if n > 0 { f.held = n; from.got += n;", "if n > 0 { f.held = n - 1; from.got += n;")],
     "small-pieces": [("pipe.goose", "0, room as u64, SPLICE)", "0, 4096, SPLICE)")],
+    "crowd": [("shared.goose", "    for k in h.loops {\n        let n = sys", "    for k in 0 {\n        let n = sys")],
+    "lost-count": [("events.goose", "        shared::count(me, -1);\n", "")],
+    "lost-guest": [("events.goose", "    if passed { sys::wake(hub.wake[host]); }\n", "")],
     "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
+    "lost-turn": [("shared.goose", "    if n == GUESTS || h.stop_at != 0 { return false; }", "    if !g.served { return true; }")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
     "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
     "any-interim": [("exchange.goose", "!conn::cur.up_begun && !conn::cur.told;", "!conn::cur.up_begun && !conn::cur.started;")],
@@ -99,7 +136,13 @@ PLANTS = {
     "old-name": [("attempt.goose", "if known && !moved {", "if known {"),
                  ("attempt.goose", "                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }\n", "")],
     "trust-short": [("exchange.goose", "    net::doubt(conn::cur.server);\n", "")],
-    "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { run(); return; }", "if conn::cur.mode != conn::Mode.Refusal { run(); return; }")],
+    "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { conn::cur.mode", "if conn::cur.mode != conn::Mode.Refusal { conn::cur.mode")],
+    "blank-gap": [("pattern.goose", "http::is_blank(s[from]) || http::is_blank(s[i - 1])", "http::is_blank(s[from])")],
+    "any-octet": [("pattern.goose", "    while i < s.len && http::TEXT[s[i]] {", "    while i < s.len && s[i] != '\\r' {")],
+    "zero-length": [("pattern.goose", " || s[from] == '0'", "")],
+    "free-fields": [("pattern.goose", "_ => Rule.Fixed", "_ => Rule.Value")],
+    "keep-407": [("response.goose", "    if r.status == 407 { return; }\n", "")],
+    "no-gaps": [("pattern.goose", "open == GAPS {", "open == 0 {")],
     "case-host": [("request.goose", "name.push(http::lower(c));", "name.push(c);")],
 }
 

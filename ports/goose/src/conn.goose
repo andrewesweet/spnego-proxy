@@ -37,11 +37,17 @@ struct Try { fd: i32, tag: u64, events: u32 }
 // copy. For content, small is true after a small piece, and slow once there was no room.
 struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool, bulk: bool, small: bool, slow: bool }
 
+// What a client that has no room has taken so far.
+struct Watch {
+    next:  i64,                 // the time of the next look, 0 while the client has room
+    taken: i64,                 // at the last look
+    looks: i32,                 // that found no more
+}
+
 struct Conn {
     client: net::Sock,
     server: net::Sock,
     tags:   u64[2],             // what epoll reports for them
-    tries:  Try[TRIES],
     seq:    u64,
     from:   sys::Addr,
     place:  Place,
@@ -52,22 +58,35 @@ struct Conn {
     listed: bool,
     again:  bool,               // more to do without a new event
     mode:   Mode,
+    watch:  Watch,
 
+    method:  http::Method,
+    direct:  bool,
+    host:    blob::Blob,        // the target, in small letters and without brackets
+    port:    i64,
+    up_done: bool,              // the upload
+
+    // The tunnel. 0 leads to the server, 1 to the client.
+    flows:      Flow[2],
+    marks:      i64[2],         // what had been passed on before the tunnel
+    idle:       i64,
+    asked:      bool,           // the client has spoken last
+    reason:     u8[..16],       // why it is over, empty before that and after the log line
+    up_total:   i64,
+    down_total: i64,
+
+    // The rest is on a desk, which a tunnel gives back. It begins with minor.
+    minor: u8,
     inbox: blob::Blob,          // from the client, not yet used
     back:  blob::Blob,          // from the server, not yet used
     scan:  http::Scan,
     seen:  i64,                 // bytes of the head that were looked at
 
     // The request.
-    method:  http::Method,
     name:    u8[..24],          // the method as written, for the log
-    minor:   u8,
     close:   bool,              // the client connection ends after this exchange
     expects: bool,
     told:    bool,              // by a 100 that it may send the content
-    direct:  bool,
-    host:    blob::Blob,        // the target, in small letters and without brackets
-    port:    i64,
     head:    blob::Blob,        // what goes to the server, without a token
     started: bool,              // a byte of an answer has gone to the client
     code:    i64,               // of the answer that the server gave
@@ -76,7 +95,6 @@ struct Conn {
     up:       http::Framing,
     up_left:  i64,
     up_parts: http::Chunks,
-    up_done:  bool,
     up_stop:  bool,
     up_begun: bool,             // the client has sent a part of the content
 
@@ -89,8 +107,14 @@ struct Conn {
     down_since:   i64,           // the last byte of the answer, or when the wait for it began
     busy:         bool, // at the last look, something else than the answer was under way
     server_close: bool,
+    quick:        bool,          // the client has shown that it takes large answers quickly
+    taken:        i64,           // what it had taken at the moment paced
+    paced:        i64,
+    dry:          i64,           // since when the server has sent nothing that the client could take
+    pauses:       i64,           // of the server, long enough for a far one
 
     // The connection to the server.
+    tries:   Try[TRIES],
     peer:    blob::Blob,        // the host that it leads to, empty for the upstream proxy
     known:   bool,              // the upstream proxy has authenticated it
     route:   blob::Blob,        // addresses to dial
@@ -104,54 +128,56 @@ struct Conn {
     waited:  bool,              // this request was in an attempt
     serial:  i64,               // of the ticket that made its token
     retry:   i64,               // seconds for Retry-After
-
-    // The tunnel. 0 leads to the server, 1 to the client.
-    flows:      Flow[2],
-    marks:      i64[2],         // what had been passed on before the tunnel
-    idle:       i64,
-    reason:     u8[..16],       // why it is over, empty before that and after the log line
-    up_total:   i64,
-    down_total: i64,
 }
 
 var cur = Conn { .. };
 
 fn fresh() -> Conn {
     Conn {
-        client: net::none(), server: net::none(), tries: [Try { fd: -1, .. }; TRIES], lookup: -1,
-        flows:  [Flow { pipe: -1, .. }; 2], ..
+        client: net::none(), server: net::none(), flows: [Flow { pipe: -1, .. }; 2], tries: [Try { fd: -1, .. }; TRIES],
+        lookup: -1, ..
     }
 }
 
 // ---- the memory of a loop. It outlives the worker that runs the loop.
 
 struct Header {
-    epoll:      i32,
-    running:    i32,            // the slot of the running step, -1 between steps
-    top:        i32,            // slots that were ever used
-    slots:      i32,
-    told:       bool,           // the loop knows of the stop
-    hot:        i32[2 + TRIES], // the descriptors of the running connection
-    pipes_room: i32,            // how many it may open
-    pipe_size:  i32,
-    pipes:      Pipe[PIPES],
+    epoll:       i32,
+    running:     i32,           // the slot of the running step, -1 between steps
+    top:         i32,           // slots that were ever used
+    slots:       i32,
+    told:        bool,           // the loop knows of the stop
+    hot:         i32[2 + TRIES], // the descriptors of the running connection
+    pipes_room:  i32,            // how many it may open
+    pipe_size:   i32,
+    pipes_large: i32,           // the first ones, of pipe::LARGE
+    pipes:       Pipe[PIPES],
 }
 struct Pipe { r: i32, w: i32 }
 
 // What a loop may open at most. Each one is opened when bytes want it.
 const PIPES = 32;
 const HEADER = 512;
+// A slot holds the number of a desk, the part of a connection before minor, and the frame
+// of a tunnel. A desk holds the other part and the frame of the session. Only the pages of
+// slots and desks that were ever in use take memory.
+const NUMBER = 8;
+const NOOK = 56;
 const ROOM = 352;
 
 extern "libc.so.6" {
     fn get_conn(to: Conn&, from: u64, n: u64) -> u64 = "memcpy";
     fn put_conn(to: u64, from: const Conn&, n: u64) -> u64 = "memcpy";
+    // memmove returns its first argument: with n = 0, the address of a Goose value.
+    fn conn_address(p: const Conn&, from: u64, n: u64) -> u64 = "memmove";
     fn get_header(to: Header&, from: u64, n: u64) -> u64 = "memcpy";
     fn put_header(to: u64, from: const Header&, n: u64) -> u64 = "memcpy";
 }
 
 let conn_size = size_of_conn();
+let slot_part = size_of_slot_part();
 let header_size = size_of_header();
+fn size_of_slot_part() -> i64 { let one = Conn { .. }; return (sys::address_of(one.minor) - conn_address(one, 0, 0)) as i64; }
 fn size_of_conn() -> i64 { let one: Conn[>..] = [Conn { .. }]; return bytes_of(one).len; }
 fn size_of_header() -> i64 { let one: Header[>..] = [Header { .. }]; return bytes_of(one).len; }
 
@@ -159,18 +185,63 @@ var memory:  u64 = 0;
 var wake_fd: i32 = -1;
 var header = Header { .. };
 
-fn stride() -> i64 { (conn_size + ROOM + 15) / 16 * 16 }
-fn new_memory(slots: i64, pipes: i64, pipe_size: i64) -> u64 {
+let blank = fresh();
+// The desk of the connection in cur, 0 for none, and those of this loop that are free.
+var desk:     i64       = 0;
+var desks:    i64[>..<] = [];
+var desk_top: i64       = 0;
+
+fn stride() -> i64 { (NUMBER + slot_part + NOOK + 15) / 16 * 16 }
+fn desk_stride() -> i64 { (conn_size - slot_part + ROOM + 15) / 16 * 16 }
+fn new_memory(slots: i64, pipes: i64, pipe_size: i64, large: i64) -> u64 {
     assert(header_size <= HEADER);
-    let p = sys::shared_memory(HEADER + slots * stride());
+    let p = sys::shared_memory(HEADER + slots * (stride() + desk_stride()));
     let h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
-                       pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
+                       pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes_large: large as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
     put_header(p, h, header_size as u64);
     return p;
 }
 fn save_header() { put_header(memory, header, header_size as u64); }
 fn slot_at(k: i64) -> u64 { memory + (HEADER + k * stride()) as u64 }
-fn frame_at(k: i64) -> u64 { slot_at(k) + conn_size as u64 }
+fn desk_at(d: i64) -> u64 { slot_at(header.slots) + ((d - 1) * desk_stride()) as u64 }
+fn frame_at(k: i64) -> u64 {
+    if desk > 0 { desk_at(desk) + (conn_size - slot_part) as u64 } else { slot_at(k) + (NUMBER + slot_part) as u64 }
+}
+
+// The slot part comes last, so that the compiler sees that all of cur may be new.
+fn load(k: i64) {
+    desk = sys::peek_i32(slot_at(k));
+    let from = if desk > 0 { desk_at(desk) } else { sys::address_of(blank.minor) };
+    sys::memmove_raw(sys::address_of(cur.minor), from, (conn_size - slot_part) as u64);
+    get_conn(cur, slot_at(k) + NUMBER, slot_part as u64);
+}
+
+fn store(k: i64) {
+    put_conn(slot_at(k) + NUMBER, cur, slot_part as u64);
+    if desk > 0 { sys::memmove_raw(desk_at(desk), sys::address_of(cur.minor), (conn_size - slot_part) as u64); }
+}
+
+fn seat(k: i64, d: i64) {
+    desk = d;
+    sys::poke_i32(slot_at(k), d as! i32);
+}
+
+fn take_desk(k: i64) {
+    if desks.len == 0 { desk_top += 1; desks.push(desk_top); }
+    seat(k, desks.pop());
+}
+
+// Gives the desk back with what is left on it.
+fn leave_desk(k: i64) {
+    if desk == 0 { return; }
+    blob::drop(cur.inbox);
+    blob::drop(cur.back);
+    blob::drop(cur.head);
+    blob::drop(cur.route);
+    blob::drop(cur.peer);
+    desks.push(desk);
+    seat(k, 0);
+}
 
 // ---- descriptors. Each one is noted before the step can fail with it.
 
@@ -214,6 +285,17 @@ fn drop_tries() {
         }
     }
 }
+
+// What a server sends here may have to wait until it is rid of an answer to another client,
+// or on another connection of this one. So after half of the time of a clock no answer is
+// held back by the limits for slow clients, in any loop, until that clock is over.
+var pressed: i64 = 0;
+fn hurry(since: i64, until: i64) {
+    let half = since + (until - since) / 2;
+    if net::now >= half { pressed = max(pressed, until); } else { cur.limit = earlier(cur.limit, half); }
+}
+// The same for the clients that keep a place only because of the limit.
+var crowded: i64 = 0;
 
 // The next step runs at the earlier of the two moments. 0 is never.
 fn earlier(a: i64, b: i64) -> i64 { if a == 0 { b } else if b == 0 { a } else { min(a, b) } }

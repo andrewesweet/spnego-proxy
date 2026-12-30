@@ -35,7 +35,7 @@ fn pump(f: conn::Flow&, from: net::Sock&, to: net::Sock&) {
         if from.gone || !from.readable { return; }
         if f.bulk { net::spare_no_more(to); }
         if plain && f.bulk && !from.urgent && pipe::take(f) {
-            if pipe::fill(f, from, pipe::SIZE) { continue; }
+            if pipe::fill(f, from, pipe::LARGE) { continue; }
             if !from.readable { f.bulk = from.got - before >= pipe::GLANCE; return; }
         }
         let n = net::receive(from, if plain && !f.bulk { pipe::GLANCE } else { net::WIRE });
@@ -68,6 +68,7 @@ fn open() {
     conn::cur.setup = 0;
     conn::cur.reason = "";
     conn::cur.idle = net::now;
+    conn::cur.asked = true;
     conn::cur.marks[0] = conn::cur.server.passed;
     conn::cur.up_total = 0;
     conn::cur.down_total = 0;
@@ -93,6 +94,7 @@ fn write_clock(f: conn::Flow&, to: const net::Sock&) -> bool {
     if !holds(f, to) { f.since = 0; return false; }
     if f.since == 0 || moved { f.since = net::now; }
     conn::cur.limit = conn::earlier(conn::cur.limit, f.since + config::v.idle);
+    conn::hurry(f.since, f.since + config::v.idle);
     return net::now >= f.since + config::v.idle;
 }
 
@@ -102,6 +104,8 @@ fn late(moved: bool) -> bool {
     if moved { conn::cur.idle = net::now; }
     let idle = max(conn::cur.idle, conn::cur.server.part) + config::v.idle;
     conn::cur.limit = conn::earlier(conn::cur.limit, idle);
+    // A tunnel is often silent after a word of the server, and then nobody waits.
+    if conn::cur.asked { conn::hurry(idle - config::v.idle, idle); }
     let first = write_clock(conn::cur.flows[0], conn::cur.server);
     let second = write_clock(conn::cur.flows[1], conn::cur.client);
     if net::now >= idle { finish("idle_timeout"); return true; }
@@ -119,12 +123,14 @@ fn step() -> bool {
     let up = conn::cur.up_total;
     let down = conn::cur.down_total;
     let got = received();
+    let asked = conn::cur.client.got;
     let out = net::moved_out(conn::cur.server);
     pump(conn::cur.flows[0], conn::cur.client, conn::cur.server);
     pump(conn::cur.flows[1], conn::cur.server, conn::cur.client);
     count_bytes();
     // Without anything that waits, TLS has sent a message of its own.
     let part = holds(conn::cur.flows[0], conn::cur.server) && net::moved_out(conn::cur.server) != out;
+    if received() != got { conn::cur.asked = conn::cur.client.got != asked; }
     let moved = part || received() != got || conn::cur.up_total != up || conn::cur.down_total != down;
     if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
     if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
@@ -242,6 +248,7 @@ coro fn run() {
 
 fn setup_late() -> bool {
     conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.setup);
+    if conn::cur.setup > 0 { conn::hurry(conn::cur.setup - config::v.setup, conn::cur.setup); }
     return conn::cur.setup > 0 && net::now >= conn::cur.setup;
 }
 
@@ -250,7 +257,7 @@ fn sending() -> bool { net::held(conn::cur.server) > 0 }
 // Reads what the upstream proxy says to the CONNECT. True when it is settled.
 fn heard(c: answer::Cause&) -> bool {
     loop {
-        match exchange::listen() {
+        match exchange::listen(false) {
             Nothing => { return false; },
             TooLong => { c = exchange::unparseable("response head too long"); return true; },
             Garbage => { c = exchange::unparseable("the answer does not begin like HTTP"); return true; },
@@ -340,9 +347,11 @@ coro fn connect() {
         client::linger(conn::DRAIN);
         return;
     }
-    if conn::cur.mode == conn::Mode.Plain { run(); return; }
+    // The tunnel itself does not need the desk.
+    if conn::cur.mode == conn::Mode.Plain { conn::cur.mode = conn::Mode.Tunnel; return; }
     // The body that came with the head may have broken the refusal already.
     if conn::cur.mode == conn::Mode.Refusal {
+        net::ease(conn::cur.client);
         conn::cur.marks[1] = conn::cur.client.passed;
         conn::cur.flows[1].since = net::now;
         exchange::relay();

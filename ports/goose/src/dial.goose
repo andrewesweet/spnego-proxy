@@ -221,6 +221,7 @@ coro fn secure() -> answer::Cause {
         if conn::client_gone() { return answer::Cause.ClientGone; }
         if late() { because("TLS handshake timed out"); return answer::Cause.ConnectTimeout; }
         conn::cur.limit = deadline();
+        if deadline() > 0 { conn::hurry(conn::cur.dialled, deadline()); }
         yield;
     }
 }

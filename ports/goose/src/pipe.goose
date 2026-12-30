@@ -9,6 +9,9 @@ namespace pipe;
 
 // A pipe of this loop. The process stays below half of what Linux gives a user.
 const SIZE = 262144;
+// Large ones save calls. They come first and take only what the others leave over, so a
+// loop that gets all the bulk still has as many pipes as the others.
+const LARGE = 1048576;
 const PAGES = 8192;
 const PAGE = 4096;
 // So many bytes at once make a direction bulky.
@@ -24,6 +27,12 @@ fn size_for(pipes: i64) -> i64 {
     return size;
 }
 
+// How many of a loop's pipes may be large.
+fn large_for(pipes: i64, loops: i64, size: i64) -> i64 {
+    if size < SIZE { return 0; }
+    return clamp((PAGES / loops - pipes * (SIZE / PAGE)) / ((LARGE - SIZE) / PAGE), 0, pipes);
+}
+
 // Without a new pipe the bytes are copied.
 fn open() -> i64 {
     let k = find_index(conn::header.pipes) { it.r < 0 };
@@ -32,7 +41,8 @@ fn open() -> i64 {
     if sys::pipe2(fds[0], sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC) != 0 { return -1; }
     conn::header.pipes[k] = conn::Pipe { fds[0], fds[1] };
     conn::save_header();
-    if conn::header.pipe_size > 16 * PAGE { sys::set_pipe_size(fds[1], conn::header.pipe_size); }
+    let size = if k < conn::header.pipes_large { LARGE } else { conn::header.pipe_size };
+    if size > 16 * PAGE { sys::set_pipe_size(fds[1], size); }
     return k;
 }
 
@@ -45,10 +55,13 @@ fn take(f: conn::Flow&) -> bool {
 fn give(f: conn::Flow&) {
     if f.pipe < 0 { return; }
     if f.held > 0 { renew(f.pipe); }
-    free.push(f.pipe);
+    put_back(f.pipe);
     f.pipe = -1;
     f.held = 0;
 }
+
+// The next user gets a large one, if there is one.
+fn put_back(p: i64) { if p < conn::header.pipes_large { free.push(p); } else { free.insert_at(0, p); } }
 
 // Empties a pipe for the next user.
 fn renew(p: i64) {
@@ -94,7 +107,7 @@ fn fill(f: conn::Flow&, from: net::Sock&, room: i64) -> bool {
 fn relay(f: conn::Flow&, from: net::Sock&, to: net::Sock&, room: i64) -> i64 {
     if !f.bulk || room <= 0 || from.ssl != 0 || to.ssl != 0 || from.urgent || !from.readable || !to.writable { return 0; }
     if from.ended || from.gone || to.gone || to.shut || from.fd < 0 || to.fd < 0 || !take(f) { return 0; }
-    if !fill(f, from, min(room, if f.slow { net::WIRE } else { SIZE })) {
+    if !fill(f, from, min(room, if f.slow { net::WIRE } else { LARGE })) {
         if !from.readable && f.small { f.bulk = false; }
         return 0;
     }

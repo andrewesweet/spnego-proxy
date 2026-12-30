@@ -9,6 +9,7 @@ import rules;
 import answer;
 import config;
 import log;
+import pattern;
 namespace request;
 
 enum Next { Refuse, Reply, Connect, Forward }
@@ -42,7 +43,14 @@ fn listed(kind: http::Name, name: const u8[:], own: const u8[:]) {
 fn rest() {
     for f in http::fields {
         if !f.dropped { field(http::of(text, f.name), http::of(text, f.value)); }
+        pattern::note_field(f, if f.dropped { -1 } else { out.len - 2 - (f.value.to - f.value.from) });
     }
+}
+
+fn length_field(n: i64) {
+    out.append(str("Content-Length: ", n));
+    pattern::note_length(out.len - str(n).len);
+    out.append("\r\n");
 }
 
 fn via(minor: u8) {
@@ -94,19 +102,53 @@ fn log_bypass(pattern: const u8[:]) {
     log::end();
 }
 
-// Reads the request in text. For Refuse the cause is given too, for Reply the
-// answer is in out, and else the head for the server is in the connection.
-fn read() -> Next, answer::Cause {
-    var r = http::Request { .. };
-    let fault = http::read_request(text, r);
+// ---- requests like the last one
+
+struct Shape { form: pattern::Form, r: http::Request, host: u8[..256], port: i64, direct: bool }
+
+// Connections share these, so that they cost the same for a thousand as for one.
+const SHAPES = 16;
+var shapes: Shape[>..] = [];
+// The head for the server is written, and nothing of the request is in text.
+var known: bool = false;
+
+fn keep(r: const http::Request&) {
+    if config::v.forwarded || config::v.x_forwarded { return; }
+    if r.method == http::Method.Connect || r.method == http::Method.Options || r.method == http::Method.Trace { return; }
+    let k = conn::header.running as i64 % SHAPES;
+    while shapes.len <= k { shapes.push(Shape { .. }); }
+    if !pattern::learn(shapes[k].form, text, out, -1) { return; }
+    shapes[k].r = r;
+    shapes[k].host = blob::text(conn::cur.host)[..];
+    shapes[k].port = conn::cur.port;
+    shapes[k].direct = conn::cur.direct;
+}
+
+// Takes a request that is like the last one from the bytes that a client has sent, and
+// gives how many of them it has, 0 if it needs the parser.
+fn recall(bytes: const u8[:]) -> i64 {
+    let k = conn::header.running as i64 % SHAPES;
+    if k >= shapes.len { return 0; }
+    let n = pattern::fits(shapes[k].form, bytes);
+    if n < 0 { return 0; }
+    known = true;
+    shapes[k].form.fails = 0;
+    var r = shapes[k].r;
+    r.length = pattern::length(shapes[k].form, bytes, r.length);
+    begin(r, http::of(bytes, r.name));
+    conn::cur.close = false;
+    blob::refill(conn::cur.host, shapes[k].host);
+    conn::cur.port = shapes[k].port;
+    conn::cur.direct = shapes[k].direct;
+    log_request();
+    if conn::cur.direct && log::verbose { log_bypass(rules::bypass(conn::host())); }
+    pattern::fill(shapes[k].form, bytes, out);
+    return n;
+}
+
+fn begin(r: const http::Request&, name: const u8[:]) {
     conn::cur.method = r.method;
     conn::cur.minor = r.minor;
-    conn::cur.close = r.close || fault != http::Fault.None || r.method == http::Method.Connect;
-    if fault != http::Fault.None {
-        log_unread(if r.unknown_coding { "unsupported transfer coding" } else { "malformed request head" });
-        return Next.Refuse, if r.unknown_coding { answer::Cause.CodingUnknown } else { answer::Cause.Malformed };
-    }
-    let name = http::of(text, r.name);
     conn::cur.name = name[..min(name.len, 24)];
     conn::cur.expects = r.expects;
     conn::cur.up = r.body;
@@ -116,6 +158,22 @@ fn read() -> Next, answer::Cause {
     conn::cur.up_done = r.body == http::Framing.None;
     conn::cur.up_stop = false;
     conn::cur.up_begun = false;
+}
+
+// Reads the request in text. For Refuse the cause is given too, for Reply the
+// answer is in out, and else the head for the server is in the connection.
+fn read() -> Next, answer::Cause {
+    if known { known = false; return Next.Forward, answer::Cause.None; }
+    var r = http::Request { .. };
+    let fault = http::read_request(text, r);
+    conn::cur.method = r.method;
+    conn::cur.minor = r.minor;
+    conn::cur.close = r.close || fault != http::Fault.None || r.method == http::Method.Connect;
+    if fault != http::Fault.None {
+        log_unread(if r.unknown_coding { "unsupported transfer coding" } else { "malformed request head" });
+        return Next.Refuse, if r.unknown_coding { answer::Cause.CodingUnknown } else { answer::Cause.Malformed };
+    }
+    begin(r, http::of(text, r.name));
     note_target(r);
     log_request();
     let k = loop_at();
@@ -154,8 +212,9 @@ fn read() -> Next, answer::Cause {
     conn::cur.direct = pattern.len > 0;
     if conn::cur.direct && log::verbose { log_bypass(pattern); }
     write(r, hops);
-    blob::set(conn::cur.head, out);
-    return if r.method == http::Method.Connect { Next.Connect } else { Next.Forward }, answer::Cause.None;
+    if r.method == http::Method.Connect { blob::set(conn::cur.head, out); return Next.Connect, answer::Cause.None; }
+    if hops.len == 0 && !conn::cur.close { keep(r); }
+    return Next.Forward, answer::Cause.None;
 }
 
 // A decimal number above zero, which may have more digits than an integer holds.
@@ -206,6 +265,7 @@ fn write(r: const http::Request&, hops: const u8[:]) {
     let path = http::of(text, r.path);
     let connect = r.method == http::Method.Connect;
     let options = r.method == http::Method.Options;
+    pattern::start();
     out.clear();
     out.append(http::of(text, r.name));
     out.push(' ');
@@ -220,6 +280,9 @@ fn write(r: const http::Request&, hops: const u8[:]) {
         out.append(authority);
         if path != "*" { out.append(path); }
     }
+    if path.len > 0 && path[0] == '/' {
+        pattern::note(http::Range { r.path.from + 1, r.path.to }, out.len - path.len + 1, pattern::Rule.Path);
+    }
     out.append(" HTTP/1.1\r\n");
     field("Host", authority);
     http::drop_hop(text);
@@ -233,7 +296,7 @@ fn write(r: const http::Request&, hops: const u8[:]) {
     if !conn::cur.direct { forwarding(r, authority); }
     rest();
     if r.body == http::Framing.Chunked { field("Transfer-Encoding", "chunked"); }
-    else if r.length >= 0 && !connect { out.append(str("Content-Length: ", r.length, "\r\n")); }
+    else if r.length >= 0 && !connect { length_field(r.length); }
 }
 
 fn forwarding(r: const http::Request&, authority: const u8[:]) {

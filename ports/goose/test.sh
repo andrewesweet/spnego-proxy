@@ -63,9 +63,10 @@ planted() {
 	case $1 in
 	close) echo closing ;;
 	grant) echo grant ;;
-	adoption | adoption-in-drain) echo loop ;;
+	adoption | adoption-in-drain | spread) echo loop ;;
 	adoption-of-login) echo login login-locked ;;
 	refusal) echo login ;;
+	guests) echo guest-late guest-lost ;;
 	quick-close) echo pause ;;
 	esac
 }
@@ -93,6 +94,12 @@ one-suffix    unit rules_test -noproxy *.corp.com with notcorp.com gives *.corp.
 mapped        unit rules_test -noproxy 10.0.0.0/8 with ::ffff:10.1.2.3 gives
 small-entry   unit rules_test -noproxy Example.COM with example.com gives example.com
 case-host     unit rules_test the case of the host matters
+blank-gap     unit pattern_test the short way of a request differs
+any-octet     unit pattern_test the short way of a request differs
+zero-length   unit pattern_test the short way of a request differs
+free-fields   unit pattern_test the short way of a request differs
+keep-407      unit pattern_test the short way of a response differs
+no-gaps       unit pattern_test assert failed
 side-of-all   unit limits_test small extensions of many chunks end the body
 short-hops    unit limits_test was sent on as
 short-time    unit limits_test the duration 2500001h gives false
@@ -126,11 +133,38 @@ dropped-date  live date assert len(dates) == 1
 left-key      live secrets parts of the derived key are in memory
 left-password live secrets the password is in memory 1 times
 open-refusal  live refusal assert ("Connection: close" in fields) != stays
+crowd         live spread an even spread of tunnels:
+lost-count    live spread an even spread of tunnels beside older ones:
+lost-guest    live spread TimeoutError
+lost-turn     live spread many clients for few places:
 lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
 lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
+no-hold       live slow-answer for a slow client:
+hold-always   live slow-answer for a client that was quick:
+hold-far      live slow-answer from a far server:
 generous      live slow-client for a response:
 stingy        live slow-client for a tunnel on a fresh connection:
 stingy-kept   live slow-client for a tunnel on a kept connection:
+unrelenting   live late-reader the client waits for the proxy, and the proxy for the client:
+patient       live two-connections clients wait for an answer behind the one that they have not read
+hold-on       live two-connections clients wait for an answer behind the one that they have not read
+impatient     live two-connections for a client that pauses:
+last-write    live two-connections for a client that sips:
+late-answer   live stalled an answer within -response-timeout 2s,
+late-tunnel   live stalled a tunnel within -idle-timeout 2s,
+late-connect  live stalled a CONNECT within -tunnel-setup-timeout 2s,
+late-shake    live stalled a handshake within -dial-timeout 2s,
+unheard       live stalled an answer within -response-timeout 700ms,
+sits-on       live stalled the next client at -max-conns, a half-closed client: 503
+sits-on-read  live stalled the next client at -max-conns, a short -read-timeout: 503
+cut-drain     live stalled kept answers in KiB in the drain:
+cut-next      live stalled kept answers in KiB
+guest-anew    live guests a guest waits for a place for 4.0 s: 503
+guest-admitted live guests a guest is served after the signal:
+guest-unseen  live guests a place is lost with a guest: [200, 503]
+cut-last      live stalled last answers in KiB:
+cut-refusal   live stalled refusals in KiB:
+relenting     live slow-client for a response to an upload:
 late-stop     live adoption-in-drain assert took < 1.5 and p.said("all connections drained")
 '
 

@@ -27,8 +27,8 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 164 functions in six libraries: libc 84, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
-They call them at 284 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+The sources declare 169 functions in six libraries: libc 89, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
+They call them at 267 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
 result and the parameters of each function with the headers, by size and as a number or a pointer.
 
@@ -99,7 +99,7 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 47 faults, one at a time. First every check has to pass without a fault. Then
+**Planted faults.** `test.sh faults` plants 80 faults, one at a time. First every check has to pass without a fault. Then
 the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
@@ -200,6 +200,195 @@ Medians of the baseline on that laptop, 16 blocks, one core:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 117,600/s | 38.2 ms for 1,000, 0.313 ms | 0.168 ms, 0.608 ms | 269.5, 273.6 ms for a GiB | 195.5 ms for a GiB | 9.6 MiB | 0.270 ms, 134 MiB | 79,700/s | 19.1 ms |
 
+## Round two of the optimisation
+
+The race: 12 paired blocks on the laptop, 789 rows, none invalid. The base is 93f0dfbe, round one with its first repair.
+`profile` and the three before it were raced one by one first. `spread` is compared with the four, `pipes2` with `spread`.
+
+| Idea | Technique | Ratio on its target | Lines of `src` |
+| --- | --- | --- | --- |
+| `pattern` | A head like an earlier one goes on without the parser | S1max 1.105 [1.099, 1.121], changing field 1.120 [1.113, 1.134] | +363 -27 |
+| `hold` | The receive buffer on the side of the server stays small while the client is slow | S6 peak 0.290 [0.288, 0.291] | +46 -1 |
+| `desk` | An open tunnel gives back what only its setup needed | S5 0.924 [0.922, 0.925] | +128 -48 |
+| `profile` | clang gets a profile of the published scenarios | S1max 1.030 [1.021, 1.040] | 0 |
+| `spread` | A loop hands a new client to a loop that has at least two fewer | S4 on two cores, time 0.745 [0.700, 0.766] | +83 -6 |
+| `pipes2` | 1 MiB for the pipes that the budget leaves over | S4 CPU on one core 0.926, S3 0.954 down and 0.968 up | +33 -18 |
+
+`quickack` and `pipes` were tried and not kept. So the round used seven of its eight ideas, with `pipes2` as the second form of `pipes`.
+
+| All together against the base | Ratio |
+| --- | --- |
+| S1max, changing field, two cores | 1.124 [1.118, 1.131], 1.123 [1.119, 1.138], 1.110 [1.094, 1.177] |
+| S1 CPU with the delay of a LAN | 0.847 [0.831, 0.863] |
+| S6 peak | 0.294 [0.293, 0.298], 80 to 23.5 MiB |
+| S5 | 0.929 [0.927, 0.931] |
+| S3 CPU, down and up | 0.935, 0.955 |
+| S4 CPU on one core | 0.918 [0.908, 0.942] |
+| S4 on two cores, time | 0.722 [0.712, 0.774], 5.2 to 3.75 s |
+| S4 on two cores, CPU for a GiB | 1.270 [1.105, 1.277] |
+| S2 p99 on one core | 1.039 [0.984, 1.220] |
+
+`spread` costs CPU in S4 on two cores, because it uses both of them now. The repairs of shorter clocks and the review came after this race.
+
+Calls into libraries, all counted by one script: 151 functions at 233 places in the baseline, 164 at 258 after round one, 169
+at 267 now. The 249 and 284 of round one were counted in another way. The five new functions are of libc.
+
+### A client that sends all before it reads
+
+`lowat` of round one could hang. A client sends a GET and then a large POST on one connection, and reads nothing until the
+POST has left. The answer to the GET fits into the sockets without the bound, and not with it. The proxy reads the POST
+after that answer, so each waits for the other. The orchestrator found it in the Go version.
+
+| Answer before a POST of 16 MiB | Baseline 789fc0d5 | Round one, ebf25212 | Now |
+| --- | --- | --- | --- |
+| 512 KiB, 1 MiB, 2 MiB, to a GET, sized and chunked | passes | hangs | passes |
+| The same to a request with a body of 200,000 bytes that has left before | passes | hangs | passes |
+| 3 and 4 MiB, all of these forms | hangs | hangs at 4 MiB, 3 not run | hangs |
+| 512 KiB to 4 MiB, to the POST itself while its content still leaves | passes | passes | passes |
+| 2 MiB in a tunnel, in pieces of 1, 8 and 64 KiB | passes | passes | passes |
+
+The bound comes from the listener, so each answer has it, also one to a request with a body. Now it ends for a client that
+sends on while it does not read. Epoll tells of those bytes, so there is no timer. S6 keeps its peak: 65 and 72 MiB, against
+68 and 69 before. `live late-reader` is red without the repair.
+
+The review of the Rust version gave two more cases:
+
+- **Two connections: Goose hung too.** The client asks for A on one and for B on another, and reads B first. The server sends B
+  only when A is written. In `live two-connections` the baseline takes an A of 4 MiB, and round one hung with some of 1.5 MiB
+  and more. Nothing on A shows it, so the limit now also ends for a client that has taken nothing for 6 to 8 s, now 6 to 7 s. The loop looks every
+  second, and only while the client has no room. A client that pauses for 3.5 s keeps the limit, and so did eight clients like
+  those of S6 for 25 s. S6 stays at 71 and 73 MiB.
+- **An urgent byte: Goose did not hang.** It looks at the next byte and does not ask for a number of waiting ones, and that
+  look steps over the mark. `live late-reader` sends one now. Ten forms passed: before and in a head, in the content, alone,
+  and one for each 64 KiB.
+
+Reviews of the same idea in Go and Blood found shorter clocks that such a limit can outlast. Commit 08c27c80 has all but the
+last of these faults, and the baseline has none.
+
+| Fault | Repair |
+| --- | --- |
+| A server sends B only when A is written, and the client reads B first. With `-response-timeout 4s` B became a 504. `-tunnel-setup-timeout` gave a 504 for a CONNECT, and `-idle-timeout` cut a tunnel | The first repair looked at the client of A more often. The review showed that it was too late, see there |
+| At `-max-conns` a client that reads nothing kept its place with its last answer. Others got a 503 after 3 s | When a client has waited 1 s for a place, the limit ends for those that would soon be gone |
+| A drain of 1 s cut an answer that would have fitted into the sockets | The stop signal ends the limit for all |
+| Our own find: the last stage of a connection lasts 5 s. When the client read nothing in that time, the end of its last answer was lost, 21 of 288 KiB. The same for a refused CONNECT | No limit there. These bytes are in the memory of the proxy anyway |
+| The time since the last write as the measure of a slow client | Not here. The proxy asks for the bytes that the client has not acknowledged. `live two-connections` has a client that takes 8 KiB a second and keeps the limit |
+
+### The review of round two
+
+Astra reviewed commit 19292bb1 against ebf25212 once, with a run for each finding. All eight were confirmed.
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| The clock of B may be half over before A meets the limit, and a client that takes A slowly never ends it. B still became a 504, and only since `hold` | A connection that has waited for half of its clock tells all loops. Until that clock ends no answer is held back. The handshake with a server has the same clock now | `live stalled` |
+| A kept connection ended with the end of an answer still in the proxy, at the stop signal and at `-read-timeout`. Older than this round | It gets the last stage like every other end | `live stalled` |
+| A client that was in the queue of another loop when the signal came was served | The loop looks at the signal before it takes the client | `live guests` |
+| A failure while a client is registered lost its place for good. Older than this round | The place is written down first | `live guests` |
+| The wait for a place began when the other loop took the client. A 503 came after 4.6 s in place of 3 | The time of the accept goes along | `live guests` |
+| A kept connection held its place too, although a short `-read-timeout` would have ended it. Older than this round | It counts as soon gone | `live stalled` |
+| `live two-connections` passed although each check of a first answer failed: they ran in threads | The threads give their failures to the case | - |
+| The fault `refusal-as-tunnel` could not be planted since `desk` | It can. All 80 faults ran again, and all are found | `test.sh faults` |
+
+The review found no difference between `pattern` and the parser, no use of a desk or a pipe after it was given back, and no
+client that was served twice.
+
+What this costs: a server that takes longer than half of a clock, 2.5 minutes by default, lets slow clients of the whole proxy
+have as much memory in the kernel as before round one, until it answers.
+
+### Answers to the ideas of the other three
+
+Six lists, [round one](../../docs/plans/port-comparison/ideas-round-one.md) to
+[round six](../../docs/plans/port-comparison/ideas-round-six.md). "Had it" names the commit or idea that had it already.
+Counts are from the development machine. Ratios are new over old with the interval of 95 %, from the race on the laptop:
+12 blocks against 93f0dfbe.
+
+| Idea | Answer |
+| --- | --- |
+| **Requests** | |
+| One buffer and one write for a response, one parser for plain messages, offsets for fields, buffers that a thread keeps | Had it. A small answer takes one `send`, `request-calls` |
+| Field names as numbers, a bitmap for tokens, fewer passes, the date once a second, no general formatter for heads | Had it, `names` and the baseline |
+| Epoll keeps a silent connection and reports changes, direct calls that cannot block | Had it since the baseline. Each socket is registered once |
+| A loop handles whole requests, a connection stays on its loop, each loop is a thread of its own, accept on the loop | Had it since the baseline |
+| With one core everything on the main thread | Had it in effect. The main thread sleeps in `sigwait`, and one loop does the work |
+| The last request as a pattern, and with gaps, for answers too | **Adopted** as `pattern`. 14,550 to 5,550 instructions for a request, 15,559 to 6,034 with a changing field. S1max 1.105 [1.099, 1.121], and 1.120 [1.113, 1.134] with a changing field |
+| Field lines like those of the last request are not parsed again, or line by line | Not tried beside `pattern`, which leaves no line to parse when it fits. It would help only heads with more than six gaps |
+| A plain first answer of a connection goes the short way | `pattern` does that, because connections share their patterns |
+| One lazy timer for a connection | Had it since the baseline. A timer is only moved to an earlier moment, and one that comes too early is set again |
+| Groups of 16 requests, a look at the next connections, keep only spare buffers that take a whole read | Not tried. The loop takes up to 128 events for each call and has one buffer. The others gained nothing |
+| Wait actively for 100 or 200 µs | Not tried. It cost Go the p99 on two cores, 4.86 times |
+| `io_uring` | Not tried. Rust's toy showed no gain over epoll |
+| No look at the server's connection before a request | Not dropped. The look is free unless epoll has told of something, or a short receive was believed in the same turn |
+| A new connection wakes one loop and not all | Had it since the baseline, with `EPOLLEXCLUSIVE` |
+| One processor of the runtime while that is enough | Not practical. Goose has no scheduler of its own |
+| Give a new connection to the loop with the fewest connections | **Adopted** as `spread`, but only when the other loop has at least two fewer. See below |
+| **Builds** | |
+| Link-time optimisation, one codegen unit | Had it in effect: the compiler writes one C file. With the runtime in that file too (`--standalone`) 2.7 % fewer instructions for a request, which is less than 1 % of S1max |
+| Optimisation level 3 | Tried, 5 % fewer instructions of 5,550, about 1 % of S1max. Not kept |
+| A build with a profile | **Adopted** as `profile`. A request takes 13,439 instructions in place of 14,490, a tunnel 50,966 in place of 52,932. S1max 1.030 [1.021, 1.040] |
+| **Bulk data** | |
+| `splice` for bodies and tunnels, a pipe only while data moves, a way back to copies | Had it, `pipes` of round one |
+| The first read takes 16 KiB | Had it, `pipe::GLANCE` |
+| The start of a body leaves with its head, and splicing begins at once | Had it, `request-calls` |
+| An upload splices at once from 16 KiB on | Had it for bodies above 64 KiB. Smaller ones need at most four receives. S3 has bodies of 1 MiB, so no scenario would show it |
+| Pipes of 512 KiB and 1 MiB | Tried as `pipes`, with half as many pipes. One core: S4 0.910 [0.884, 0.948], S3 0.944. Two cores: S4 takes 2.5 times the CPU, because one loop had most tunnels and too few pipes for them. **Adopted** as `pipes2`, which keeps the number of pipes and makes some larger. See below |
+| A loop at its limit hands tunnels to one that sleeps | Not tried. It cost Blood 1.36 times the CPU. `spread` places connections before they have a state to move |
+| Fewer wake-ups in S4, a pause before a wait, no send until the poller reports room | Not tried. The others gained nothing, and the last one broke TUNNEL-12 |
+| **Slow clients** | |
+| A bound on what waits for a client | Had it, `lowat`: 128 KiB, for downloads only, and lifted for much data in a tunnel |
+| The bound grows and shrinks with the client | Not adopted. The fixed bound of 128 KiB cost S3 nothing in round one, and the rest of S6 was on the other side of the proxy |
+| The receive buffer on the side of the server is held while the client is slow | **Adopted** as `hold`. Peak of S6 0.290 [0.288, 0.291], from 80 to 23 MiB |
+| Ask once after 256 KiB how much is unsent | Not adopted. The bound comes from the listener and needs no call |
+| A bound of 32 KiB, larger steps, forget the room after a body | Not tried, the others gave them up. `hold` first forgot the client after each body, and S3 then took 1.21 to 1.27 times the CPU here |
+| **Open tunnels** | |
+| No buffer in a silent tunnel, one for each thread, only descriptors, one loop for all tunnels, no task and no timer thread | Had it since the baseline |
+| State of rare steps only while they run, what only the exchange needs leaves the record, a table for tunnels that rest, a small task for each tunnel | **Adopted** as `desk`. A silent tunnel keeps 512 bytes in place of 1,232. S5 0.924 [0.922, 0.925], from 8.70 to 8.10 MiB with 1,000 tunnels |
+| Give back the memory of a burst, empty buffer pools, give up the pages of the program file | Tried in round one: `malloc_trim` after a login brought nothing. A tunnel of a burst leaves no buffer |
+| **New tunnels** | |
+| Tokens from fixed parts, the AP-REQ from libkrb5 with our own SPNEGO, the token on the serving thread, a buffer that fits | Had it, the baseline and `token` |
+| Options inherited from the listener, fewer calls at the start and the end, `accept4` | Had it, `tunnel-calls` |
+| `poll` before `accept`, one waker, TCP_INQ | Not practical. The loop accepts only after an event, once, so it finds somebody unless another loop was faster |
+| A first read right after the accept | Had it since the baseline. A new socket counts as readable |
+| Log lines written in one place | Had it. A line is one `write` from the loop, and a tunnel has one |
+| Random bytes from the kernel, one `getrandom` for a token | Had it: 1.02 calls for a tunnel |
+| The last ACK of the handshake leaves with the first data | Tried as `quickack`. No gain, one call more. Not kept |
+| Set up tunnels in the loop, a way for plain CONNECT without a general parser | Had it since the baseline. `pattern` leaves CONNECT to the parser, whose share of S2 is 4 % of the instructions, together with the writer |
+| **Start** | |
+| The key of the password from OpenSSL, single steps of SHA-1, in a keytab in memory | Had it, `key` |
+| The key that proves the login also opens the reply | Had it. The keytab serves both. S8 takes 21.7 million instructions, about one derivation |
+| AES from OpenSSL for tokens | Not tried. `token` uses libk5crypto, which calls libcrypto itself. Blood's S5 got worse |
+| No Multipath TCP on the listener | Never had it |
+| Fewer libraries at the start, loops before other tasks | Not tried. The others found 0.1 ms and nothing |
+| **Conventions as types** | Mostly had it: numbers for names, methods, stages and causes are enums, and a `match` must name each one |
+
+### One loop got nearly all clients
+
+The race showed 0.49 of two cores for S4, which is one core of the two. Epoll wakes a sleeping loop for a new client, and it is
+often the same one. Sockets of the two loops in six runs or more on two cores, two of each being the loop's own:
+
+| Scenario | Before, worst run | With `spread`, worst run |
+| --- | --- | --- |
+| S4, 16 tunnels | 34 and 2 | 20 and 16 |
+| S3, 16 connections | 34 and 2 | 20 and 16 |
+| S1max, 64 clients | 2 and 130 | 68 and 64 |
+
+Now each loop counts its connections in the shared memory. The loop that accepts a client hands it to another one that has
+at least two fewer, through a queue in the hub and the eventfd that wakes that loop. A difference of one stays, so most
+clients cost no wake-up. A loop that is adopted keeps its queue. S2 takes as many system calls as before, 32.0 for a tunnel.
+
+### Why `pipes` was slow on two cores, and `pipes2`
+
+`pipes` gave each of two loops 16 pipes of 1 MiB in place of 32 of 256 KiB. With all 16 tunnels of S4 on one loop, both
+directions of each want a pipe, so half of them found none and copied. `pipes2` keeps 32 pipes of the old size for each
+loop, and makes the first ones 1 MiB as far as half of the user's 64 MiB allows: 32 with one loop, 10 with two, 3 with
+three. Calls for a GiB, with the 16 tunnels forced on one of two loops:
+
+| | `recvfrom` | `sendto` | `splice` |
+| --- | --- | --- | --- |
+| `pipes` | 5,629 | 5,678 | 2,939 |
+| `pipes2` | 93 | 71 | 7,383 |
+
+With the tunnels spread, S4 takes 5,431 calls of `splice` on two cores in place of 9,816. On one core S4 takes 4,331 in place
+of 9,301, and S3 4,543 in place of 8,558.
+
 ## Proof tools
 
 What there is: bounds, overflow and tag checks at run time (`--debug` adds the last two), `goose check --claims`, which
@@ -232,7 +421,7 @@ What Goose lacks, compared with other languages:
 - The hub is copied in and out as a whole under its mutex. Most requests need three fields of it.
 - `SSL_MODE_RELEASE_BUFFERS` for idle tunnels over TLS.
 - Each step copies the connection and its frame, about 1.2 KB, in and out.
-- `-march` and profile-guided builds through the C compiler.
+- `-march` through the C compiler.
 
 ## Known weaknesses
 

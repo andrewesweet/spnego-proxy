@@ -40,8 +40,14 @@ struct Hub {
     deaf:        bool,          // a loop has stopped to listen for want of a place
     retry_at:    i64,           // after a failed accept, 0 without one
     retry_after: i64,
+    pressed:     i64,           // until then no limit for slow clients holds an answer back
+    crowded:     i64,           // the same for clients that would soon be gone without it
     wake:        i32[MAX_LOOPS],
 }
+
+// A client that a loop has accepted for another one.
+struct Guest { fd: i32, served: bool, from: sys::Addr, since: i64 }
+const GUESTS = 32;
 
 enum Stage { Free, Asked, Ready, Left }
 
@@ -60,11 +66,15 @@ extern "libc.so.6" {
     fn put_hub(to: u64, from: const Hub&, n: u64) -> u64 = "memcpy";
     fn get_lookup(to: Lookup&, from: u64, n: u64) -> u64 = "memcpy";
     fn put_lookup(to: u64, from: const Lookup&, n: u64) -> u64 = "memcpy";
+    fn get_guest(to: Guest&, from: u64, n: u64) -> u64 = "memcpy";
+    fn put_guest(to: u64, from: const Guest&, n: u64) -> u64 = "memcpy";
 }
 
 let hub_size = size_of_hub();
 let lookup_size = size_of_lookup();
 fn size_of_hub() -> i64 { let one: Hub[>..] = [Hub { .. }]; return bytes_of(one).len; }
+let guest_size = size_of_guest();
+fn size_of_guest() -> i64 { let one: Guest[>..] = [Guest { .. }]; return bytes_of(one).len; }
 fn size_of_lookup() -> i64 { let one: Lookup[>..] = [Lookup { .. }]; return bytes_of(one).len; }
 
 // The address of the shared memory, set in main before any worker starts.
@@ -75,8 +85,12 @@ fn typed_at() -> u64 { value_at() + VALUE }
 fn why_at(id: i64) -> u64 { value_at() + (2 * VALUE + id % breaker::RING * TEXT) as u64 }
 fn lookup_at(k: i64) -> u64 { value_at() + (2 * VALUE + TEXTS + k * lookup_size) as u64 }
 
+// For each loop: its connections, its guests, and these.
+fn loop_at(k: i64) -> u64 { lookup_at(LOOKUPS) + (k * (8 + GUESTS * guest_size)) as u64 }
+fn guest_at(k: i64, g: i64) -> u64 { loop_at(k) + (8 + g * guest_size) as u64 }
+
 fn create() {
-    base = sys::shared_memory(HUB + hub_size + 2 * VALUE + TEXTS + LOOKUPS * lookup_size);
+    base = sys::shared_memory(HUB + hub_size + 2 * VALUE + TEXTS + LOOKUPS * lookup_size + MAX_LOOPS * (8 + GUESTS * guest_size));
     var attr: u8[16] = [0; 16];
     mutexattr_init(attr[0]);
     mutexattr_setrobust(attr[0], 1);
@@ -103,6 +117,40 @@ fn with<F>(h: Hub&) {
 }
 
 fn wake_all(h: const Hub&) { for k in h.loops { sys::wake(h.wake[k]); } }
+
+// ---- the connections of each loop. All of these need the mutex.
+
+fn count(k: i64, change: i32) { sys::poke_i32(loop_at(k), sys::peek_i32(loop_at(k)) + change); }
+
+// The loop that a new connection should go to. epoll wakes the same one of several sleeping
+// loops each time, so without this one loop can get them all. A difference of one is left,
+// because it costs a call to wake another loop.
+fn emptiest(h: const Hub&, me: i64) -> i64 {
+    let mine = sys::peek_i32(loop_at(me));
+    var best = me;
+    var least = mine - 1;
+    for k in h.loops {
+        let n = sys::peek_i32(loop_at(k));
+        if n < least { least = n; best = k; }
+    }
+    return best;
+}
+
+fn send_guest(h: const Hub&, k: i64, g: const Guest&) -> bool {
+    let n = sys::peek_i32(loop_at(k) + 4);
+    if n == GUESTS || h.stop_at != 0 { return false; }
+    put_guest(guest_at(k, n), g, guest_size as u64);
+    sys::poke_i32(loop_at(k) + 4, n + 1);
+    return true;
+}
+
+fn take_guest(k: i64, g: Guest&) -> bool {
+    let n = sys::peek_i32(loop_at(k) + 4);
+    if n == 0 { return false; }
+    get_guest(g, guest_at(k, n - 1), guest_size as u64);
+    sys::poke_i32(loop_at(k) + 4, n - 1);
+    return true;
+}
 
 // ---- the rejected password and the attempts. All but the tell functions need the mutex.
 

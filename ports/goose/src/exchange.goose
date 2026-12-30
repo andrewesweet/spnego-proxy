@@ -43,8 +43,9 @@ fn begins_well() -> bool {
     return starts_with(VERSION, piece);
 }
 
-// Reads until a whole response head is in request::text.
-fn listen() -> Heard {
+// Reads until a whole response head is in request::text. A plain request whose upload is
+// over may get an answer like the last one, which goes on at once and ends this stage.
+fn listen(plain: bool) -> Heard {
     loop {
         while conn::cur.seen < blob::len(conn::cur.back) {
             let n = min(blob::len(conn::cur.back) - conn::cur.seen, net::WIRE);
@@ -64,6 +65,7 @@ fn listen() -> Heard {
         let n = net::receive(conn::cur.server, pipe::GLANCE);
         if n == 0 { return Heard.Nothing; }
         if n < 0 { return Heard.End; }
+        if plain && blob::len(conn::cur.back) == 0 && recall(n) { return Heard.Head; }
         blob::append(conn::cur.back, net::wire[..n]);
         conn::cur.down_since = net::now;
         if !begins_well() { return Heard.Garbage; }
@@ -203,21 +205,49 @@ fn on_head() {
     begin(r, false);
 }
 
-// Passes the final head on and gets ready for the content.
-fn begin(r: const http::Response&, connect: bool) {
+// An answer that begins like the last one is passed on without the parser.
+fn recall(n: i64) -> bool {
+    if conn::cur.close || client::stop_at > 0 || uploading() { return false; }
+    var r = http::Response { .. };
+    let used = response::recall(net::wire[..n], r);
+    if used == 0 { return false; }
+    expect_head();
+    conn::cur.down_since = net::now;
+    conn::cur.known = !conn::cur.direct;
+    ready(r, r.body);
+    var at = used;
+    if conn::cur.stage == conn::Stage.Body && at < n {
+        gathers = true;
+        at += feed_down(net::wire[at..n]);
+        gathers = false;
+    }
+    blob::append(conn::cur.back, net::wire[at..n]);
+    net::give(conn::cur.client, request::out);
+    return true;
+}
+
+fn ready(r: const http::Response&, to: http::Framing) {
     conn::cur.down = r.body;
     conn::cur.down_left = max(r.length, 0);
     conn::cur.flows[1] = conn::Flow { pipe: -1, bulk: r.length > net::WIRE, .. };
     conn::cur.down_parts = http::Chunks { .. };
+    conn::cur.pauses = 0;
+    conn::cur.dry = 0;
     conn::cur.server_close = r.close;
+    conn::cur.down_to = to;
+    conn::cur.started = true;
+    conn::cur.stage = if r.body == http::Framing.None { conn::Stage.Done } else { conn::Stage.Body };
+}
+
+// Passes the final head on and gets ready for the content.
+fn begin(r: const http::Response&, connect: bool) {
     let to = if r.body == http::Framing.Chunked && conn::cur.minor == 0 { http::Framing.Close }
         else if r.body == http::Framing.Close && connect && conn::cur.minor > 0 { http::Framing.Chunked }
         else { r.body };
-    conn::cur.down_to = to;
+    ready(r, to);
     if to == http::Framing.Close || r.close || client::stop_at > 0 { conn::cur.close = true; }
     response::write(r, to, conn::cur.close, connect);
-    conn::cur.started = true;
-    conn::cur.stage = if r.body == http::Framing.None { conn::Stage.Done } else { conn::Stage.Body };
+    if !connect && !conn::cur.close && !r.both { response::keep(r); }
     let waiting = blob::len(conn::cur.back);
     if conn::cur.stage == conn::Stage.Body && waiting > 0 && waiting <= GATHERED {
         gathers = true;
@@ -273,7 +303,7 @@ fn feed_down(bytes: const u8[:]) -> i64 {
 fn relay_down() -> i64 {
     let sized = conn::cur.down == http::Framing.Length;
     if !sized && conn::cur.down_to != http::Framing.Close || conn::cur.down == http::Framing.Chunked { return 0; }
-    let n = pipe::relay(conn::cur.flows[1], conn::cur.server, conn::cur.client, if sized { conn::cur.down_left } else { pipe::SIZE });
+    let n = pipe::relay(conn::cur.flows[1], conn::cur.server, conn::cur.client, if sized { conn::cur.down_left } else { pipe::LARGE });
     if n == 0 { return 0; }
     conn::cur.down_since = net::now;
     if sized {
@@ -283,11 +313,29 @@ fn relay_down() -> i64 {
     return n;
 }
 
+const QUICK = 1048576;
+const NEAR = 5 * 1000000;
+
+// The server's side of the kernel holds little of a large answer until the client has
+// taken QUICK within a second. A server that lets the proxy wait twice is far away, and
+// it needs a buffer that can grow.
+fn pace() {
+    if conn::cur.quick || !conn::cur.flows[1].bulk { return; }
+    if conn::cur.paced == 0 || net::now > conn::cur.paced + conn::SECOND {
+        conn::cur.paced = net::now;
+        conn::cur.taken = conn::cur.client.passed;
+    }
+    if conn::cur.dry > 0 && net::now >= conn::cur.dry + NEAR { conn::cur.pauses += 1; }
+    conn::cur.dry = 0;
+    conn::cur.quick = conn::cur.pauses == 2 || conn::cur.client.passed >= conn::cur.taken + QUICK;
+    net::keep_still(conn::cur.server, !conn::cur.quick);
+}
+
 fn download() -> bool {
     if conn::cur.stage == conn::Stage.Head {
-        match listen() {
+        match listen(true) {
             Nothing => { return false; },
-            Head => { on_head(); return true; },
+            Head => { if conn::cur.stage == conn::Stage.Head { on_head(); } return true; },
             TooLong => { trouble = unparseable("response head too long"); return false; },
             Garbage => { trouble = unparseable("the answer does not begin like HTTP"); return false; },
             End => { trouble = lost(); return false; },
@@ -297,11 +345,12 @@ fn download() -> bool {
     if net::held(conn::cur.client) > 0 { return false; }
     let waiting = blob::len(conn::cur.back);
     if waiting > 0 { feed_waiting(min(waiting, net::WIRE)); return true; }
+    if conn::cur.server.readable { pace(); }
     let moved = relay_down();
     if moved > 0 { return true; }
     let n = net::receive(conn::cur.server, net::WIRE);
     if n >= pipe::GLANCE { conn::cur.flows[1].bulk = true; }
-    if n == 0 { return false; }
+    if n == 0 { if conn::cur.dry == 0 { conn::cur.dry = net::now; } return false; }
     if n < 0 {
         if conn::cur.down == http::Framing.Close && !conn::cur.server.gone { end_content(); } else { broken(); }
         return false;
@@ -333,6 +382,7 @@ fn answer_late() -> bool {
     if config::v.response == 0 { return false; }
     let until = max(conn::cur.down_since, conn::cur.server.part) + config::v.response;
     conn::cur.limit = conn::earlier(conn::cur.limit, until);
+    conn::hurry(until - config::v.response, until);
     return net::now >= until;
 }
 
@@ -474,9 +524,11 @@ fn settle() {
 coro fn connected() -> answer::Cause {
     conn::cur.serial = 0;
     if fits() {
-        send_head(false);
+        request::out.append("\r\n");
+        net::give(conn::cur.server, request::out);
         return answer::Cause.None;
     }
+    blob::set(conn::cur.head, request::out);
     conn::close_server();
     if !conn::cur.direct {
         let c = ticket::credential();
