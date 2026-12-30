@@ -1940,6 +1940,9 @@ machine, so the race decides.
 The hold comes and goes with the bound, so it never meets an upload or a client that may still send.
 A kernel before Linux 5.14 refuses the option, and the buffer grows as before.
 
+With the repair for a client that may still send, three runs each: 23.0 to 24.4 MiB, and 62.1 to 69.5
+without the hold.
+
 Eleven planted faults, among them never letting go, letting go at once, never holding again
 and the option on the wrong socket. At first four of them passed the tests. All fail
 one now.
