@@ -1853,3 +1853,60 @@ loop found that. While a bound stands, the loop now watches the client for readi
 Three tests were red before: one of the session, one of the event loop with real sockets, and the
 new check of the whole process, `early`. A client that closes its half of the connection
 after its request has no bound either.
+
+## The last exchange, 30 December 2026
+
+Two ideas get a race, each on its own branch with its own section: `hold`, the receive buffer of
+the server connection, and `setup`, fewer system calls for a tunnel. The counts are from the
+development machine.
+
+### Answers to the ideas of round six
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The bound for slow clients, and `SO_BUF_LOCK` on the side of the server | The bound is ours, `slow`. The lock is new, tried as `hold` | S6 peak 23.5 to 25.1 MiB, 63 to 76 without it |
+| The bound without the lock, with 64 KiB | Had it | This is the merged program |
+| A room of 32 KiB, and no larger reads | Not taken | Rust's S6 p99 rose by 13 % |
+| Ask the socket once after 256 KiB how much is unsent | Not taken | It chooses who gets the bound. Our room grows with what a client takes, so a quick one loses it by itself |
+| The key that proves the login also opens the reply | Had it | A whole start calls `SHA1_Transform` 16,386 times, which is one derivation of the key |
+| The key of the password with single steps of SHA-1, the pattern with gaps | Ours, `key` and `pattern` | |
+| Conventions as types | Adopted in round six | |
+| No look at an idle connection, loops first, fewer libraries | Ours, ruled out | |
+| `poll` before `accept` | Answered in round six | 20 of 341 calls found nobody |
+| Room that grows in larger steps, or late | Not taken | Rust's buffers grew more often with it |
+| Forget the room of a client after each body | Not taken | Rust's downloads needed 13 % more CPU |
+
+### Answers to the ideas of Goose's first round
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Head and content in one call, no receive that finds nothing | Had it | A request of S1 takes 3 `recvfrom`, 2 `sendto` and a wait. One of the three is the look at the idle connection |
+| Accepted sockets inherit their options, no call asks for what epoll has told, `close` ends the last direction | Tried in round three, dropped at S2 CPU 0.979 [0.967, 0.999]. Tried again as `setup` | We make 43.1 calls for a tunnel, Goose 33.0. Its race gave 0.962 and 0.950 |
+| `splice` for bodies, pipes opened on demand | Had it | |
+| Smaller slots, fewer globals for each thread | Had it | A slot has 448 bytes at most, and a test holds that |
+| The service ticket is prepared once, with its derived keys | Had it since round three, `token` | It saved 55,000 instructions for a tunnel then. A token takes 33,713 now, and none of them derives a key. The library seals the authenticator in 1.3 to 1.6 µs of the 187 µs of a tunnel |
+| The key of the password from OpenSSL | Ours, `key` | |
+| One pass over a field line, names as numbers, the date once a second | Had it | |
+| `TCP_NOTSENT_LOWAT` of 128 KiB for every client | Ours in another form, `slow` | Only a client that takes little gets it, and it goes with the answer |
+| `malloc_trim`, `TCP_WINDOW_CLAMP`, a smaller receive buffer | Not taken | Goose gave them up. We tried to give memory back in rounds three and four, without a gain |
+
+callgrind counts 155,748 instructions for a tunnel. About 50,000 of them are only the bytes of
+the list of events that each wait clears, which one instruction does, so the number is not
+comparable with Goose's.
+
+### The traps
+
+| Trap | Here |
+| --- | --- |
+| Only downloads take the bound, and none during an upload | Had the first. The repair above adds the second |
+| Take the bound off after the body | Had it, a test holds it |
+| A held buffer slows a server that is far away | `hold` lets go once the proxy has waited 1 ms for the server |
+| Little room must not end splicing | Cannot happen. A pipe is filled only for a room of 64 KiB or more that is empty |
+| The room belongs to the socket | Had it |
+| The key stays in memory when a later step fails | Repaired in round six |
+| A test of a short way counts that it was taken | Repaired in round six |
+| A receive believed to be the last hides the end of a connection | Had it. We look at the connection again before each use |
+| A refused CONNECT with a broken body in the same receive | Had it, "the bad body of a refused CONNECT brings no second answer" |
+| A KDC that names another realm | Had it. Such a reply is an error, so no key outlives a change of the name |
+| A key only for the first encryption type | Had it |
+| Who builds the authenticator checks the end of the ticket | Had it. Each token looks at the end first, also for a request that has waited |
