@@ -131,18 +131,21 @@ fn is_listed(h: Head, f: Field, names: Vec<str>) -> bool {
 const HOP_AND_FRAMING: u32 = CONNECTION | KEEP_ALIVE | PROXY_CONNECTION | TE | TRAILER | UPGRADE | TRANSFER_ENCODING | CONTENT_LENGTH
 const OWN: u32 = HOP_AND_FRAMING | VIA
 
-fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) {
+/// Gives the place of the value in `out` if the line went as it came, else 0.
+fn push_field(h: Head, f: Field, mut out: std.bytes.Bytes) -> u64 {
     let (from, colon) = (f.name.off.to_u64(), (f.name.off + f.name.len).to_u64())
     let (value, end) = (f.value.off.to_u64(), (f.value.off + f.value.len).to_u64())
     let raw = h.raw.view_of()
     if value == colon + 2 && raw[colon + 1] == ' ' && end + 1 < raw.len && raw[end] == '\r' && raw[end + 1] == '\n' {
+        let at = out.len() + value - from
         out.push_bytes(raw[from..end + 2])
-        return
+        return at
     }
     out.push_bytes(h.bytes(f.name))
     out.push_str(": ")
     out.push_bytes(h.bytes(f.value))
     out.push_str("\r\n")
+    0
 }
 
 fn push_joined(h: Head, name: str, own: str, listed: Vec<str>, mut out: std.bytes.Bytes) {
@@ -188,23 +191,31 @@ pub struct Onward {
     pub forwarding: Forwarding = Forwarding {}
 }
 
-pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) -> bool {
+@derive(Copy)
+pub struct Onwards { pub token: bool, path_end: u64 }
+
+/// Notes in each field where its value went, counted from the start of the head.
+pub fn write_request(mut h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) -> Onwards {
+    let start = out.len()
     let listed = listed_names(h)
     out.push_bytes(h.bytes(h.first))
     out.push_byte(' ')
     push_target(h, t, how.direct, mut out)
+    let path_end = out.len() - start
     out.push_str(" HTTP/1.1\r\nHost: ")
     out.push_str(t.host)
     out.push_str("\r\n")
     let hops = h.hops()
     let ours = how.forwarding.client_ip
-    for f in h.fields {
+    for i in 0..h.fields.len() {
+        let f = h.fields[i]
+        h.fields[i].sent = 0
         if f.known & (OWN | HOST | PROXY_AUTHORIZATION) != 0 { continue }
         if hops is .Left(_) && f.known == MAX_FORWARDS { continue }
         if !how.forwarding.forwarded_id.is_empty() && f.known == FORWARDED { continue }
         if !ours.is_empty() && (f.known == X_FORWARDED_FOR || h.named(f, "x-forwarded-proto") || h.named(f, "x-forwarded-host")) { continue }
         if is_listed(h, f, listed) { continue }
-        push_field(h, f, mut out)
+        h.fields[i].sent = place_from(start, push_field(h, f, mut out))
     }
     push_via(h, how.pseudonym, listed, mut out)
     if hops is .Left(n) { out.push_str("Max-Forwards: $n\r\n") }
@@ -220,8 +231,10 @@ pub fn write_request(h: Head, t: Target, how: Onward, mut out: std.bytes.Bytes) 
     if t.form != .Authority { push_framing(h, how.framing, mut out) }
     if how.close && t.form != .Authority { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
-    sent_token
+    Onwards { token: sent_token, path_end }
 }
+
+fn place_from(start: u64, at: u64) -> u32 { if at > start { (at - start).to_u32() } else { 0 } }
 
 fn push_target(h: Head, t: Target, direct: bool, mut out: std.bytes.Bytes) {
     match t.form {
@@ -295,12 +308,23 @@ fn push_http_date(at: std.time.Timestamp, mut out: std.bytes.Bytes) {
     out.push_str(" GMT")
 }
 
-pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
+/// Notes in each field where its value went, and gives the place of a new date or 0.
+pub fn write_response(mut h: Head, how: Homeward, mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
     push_status(h, mut out)
     let listed = listed_names(h)
-    push_response_fields(h, listed, mut out)
+    for i in 0..h.fields.len() {
+        let f = h.fields[i]
+        h.fields[i].sent = if f.known != VIA && keep_response_field(h, f, listed) { place_from(start, push_field(h, f, mut out)) } else { 0 }
+    }
     if how.refusal { out.push_str("Proxy-Status: spnego-proxy; received-status=${h.status}\r\n") }
-    if !how.received.is_empty() && lacks_date(h, listed) { out.push_str("Date: ${how.received}\r\n") }
+    let date: u64 = 0
+    if !how.received.is_empty() && lacks_date(h, listed) {
+        out.push_str("Date: ")
+        date = out.len() - start
+        out.push_str(how.received)
+        out.push_str("\r\n")
+    }
     push_via(h, how.pseudonym, listed, mut out)
     if !h.has(TRANSFER_ENCODING) && how.framing is .Empty && (how.to_head || h.status == 304) {
         if (h.content_length() ?? .None) is .Some(n) { push_length(n, mut out) }
@@ -314,6 +338,7 @@ pub fn write_response(h: Head, how: Homeward, mut out: std.bytes.Bytes) {
     }
     if how.close { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")
+    date
 }
 
 fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
@@ -324,7 +349,7 @@ fn push_trailer_names(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
         return
     }
     for f in h.fields {
-        if h.named(f, "trailer") { push_field(h, f, mut out) }
+        if h.named(f, "trailer") { let _ = push_field(h, f, mut out) }
     }
 }
 
@@ -333,6 +358,11 @@ fn lacks_date(h: Head, listed: Vec<str>) -> bool { !h.has(DATE) || listed.contai
 struct DateText { second: i64 = 0, text: str = "" }
 
 fn DateText.at(mut d: DateText, now: std.time.Timestamp) -> str {
+    d.turn_to(now)
+    d.text.clone()
+}
+
+fn DateText.turn_to(mut d: DateText, now: std.time.Timestamp) {
     let second = now.ns / SECOND.to_i64()
     if second != d.second || d.text.is_empty() {
         let b = std.bytes.Bytes.new()
@@ -340,7 +370,6 @@ fn DateText.at(mut d: DateText, now: std.time.Timestamp) -> str {
         d.text = std.bytes.Bytes.into_str_lossy(move b)
         d.second = second
     }
-    d.text.clone()
 }
 
 fn push_date(h: Head, listed: Vec<str>, at: std.time.Timestamp, mut out: std.bytes.Bytes) {
@@ -396,7 +425,7 @@ fn keep_response_field(h: Head, f: Field, listed: Vec<str>) -> bool {
 
 fn push_response_fields(h: Head, listed: Vec<str>, mut out: std.bytes.Bytes) {
     for f in h.fields {
-        if f.known != VIA && keep_response_field(h, f, listed) { push_field(h, f, mut out) }
+        if f.known != VIA && keep_response_field(h, f, listed) { let _ = push_field(h, f, mut out) }
     }
 }
 
@@ -412,6 +441,6 @@ pub fn write_trailers(h: Head, trailers: [u8], mut out: std.bytes.Bytes) fails {
     for f in t.fields {
         if !is_listed(t, f, announced) || is_listed(t, f, listed) { continue }
         if t.named(f, "proxy-authentication-info") || f.known & (OWN | PROXY_AUTHENTICATE | HOST) != 0 { continue }
-        push_field(t, f, mut out)
+        let _ = push_field(t, f, mut out)
     }
 }

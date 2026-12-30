@@ -1495,8 +1495,9 @@ upstream each wait for one more round. That is 1.1 s, the same for every client.
 turn. With few ready sockets it still takes one, so that other loops get their part of a
 burst. The review asked whether a busy loop now takes clients from an idle one. It can, if
 they come just before it reaches its listener. But each client wakes every loop, and an
-idle loop gets there first, because it has no turn to finish. In the trace of the new program seven clients came in at once and five a round
-later. All had their answer after about 1.4 s.
+idle loop gets there first, because it has no turn to finish. In the trace of the new
+program seven clients came in at once and five a round later. All had their answer after
+about 1.4 s.
 
 **Clients see it outside the lab too.** 600 downloads ran through one loop on one core of
 the VPS, and 40 clients sent a CONNECT at the same time, five times. The figures come from
@@ -1508,3 +1509,311 @@ a shared machine and show only the size of the effect:
 | Last client | 882 to 989 ms | 263 to 345 ms |
 
 One new client alone gains nothing: it waits about four rounds in both programs.
+
+## 29 December: the C shim is gone
+
+The rule for all ports is now: our own code is in the language of the port, calls to
+libraries included. `krb5_shim.c`, 808 lines of C, went out. No exception was needed.
+
+| File | What it holds |
+| --- | --- |
+| `mit.blood` | the functions of MIT Kerberos, the layouts of its structures and C memory |
+| `krb5.blood` | login, service ticket and what the library holds for each |
+| `contact.blood` | which KDC, its addresses, and the exchange before a deadline |
+| `lookup.blood`, `srv.blood` | lookups in the background, SRV answers and their order |
+| `token.blood` | the AP-REQ in the learned form and the SPNEGO frame |
+
+What Blood 0.0.25 asks for at this border:
+
+- A structure that C writes may hold a pointer only as a plain `u64`. A constant with an
+  `assert` checks the size of each structure when the program is compiled.
+  `tools/layouts.c` compares the places of all fields and the values of all constants with
+  the headers of the machine, and `tools/check_srv.sh` runs it first.
+- A service from C cannot be replaced in a test. So the four calls whose answer decides
+  about a ticket stand in a service of their own, `Krb5Grant`.
+- `std.Unsafe` is not needed. `memcpy`, declared once for each type, reads what a pointer
+  of the library names.
+- A thread that may be cancelled runs a Blood function, but that function must hold
+  nothing. The caller owns the memory and the state of the resolver.
+
+What changed for the user of the proxy: nothing that we know of. The names of a KDC come
+from `getaddrinfo_a` and no longer from a thread of our own. glibc allows 20 lookups at once,
+and a lookup that nobody has begun by its deadline is taken back. The DNS answer is read
+by `srv.blood` and no longer by `libresolv`. A long message of the library stands in the log in
+full and no longer ends after 511 bytes. The limit of 2,048 bytes for a repeated
+authenticator is gone, so users with very long names get cheap tokens too.
+
+**Faults of the first drafts, all repaired.** Blood stops the process where C would go on
+with a wrong value, so each number from outside needs a second look.
+
+- An error code from a KDC outside the known range stopped the process. This was the worst
+  one, because any machine that can answer for the KDC could send it. Such a code now counts
+  as a general error.
+- A ticket close to the limit of 64 KiB could have done the same, because nothing checked the
+  room before a repeated request.
+- A name of 256 bytes in a DNS answer passed. The limit is 255.
+- A reply that was complete only after its deadline counted as good. The review found it.
+- The state of the resolver was opened outside the thread with the deadline. The review
+  found that too.
+
+**The tests.** The cases of `kdc_srv_test.c` are now `kdc_tests.blood`, `srv_tests.blood` and
+`contact_tests.blood`. `mit_tests.blood` checks the place of each field. `check_srv.sh` gives
+the first a KDC, a name server and a file view of their own, so the resolver of glibc is real
+in them too. New is a relay that puts wrong bytes into the answers of the KDC: 1,500 logins
+through it end with an error or a ticket. With `--asan` the tests count leaks as well. Two
+small leaks belong to the library: the key of a password whose answer does not open, and 24
+bytes for an encryption type that it does not know.
+
+26 faults put into the code one by one: 25 failed a test. The one that lived skips the look at
+`SO_ERROR` after a slow connect. The next section has the test for it.
+
+**The price.** A request with a token takes 34,650 to 34,820 instructions in the release
+build, against 34,430 to 34,510 with the C code, about 1 % more. Callgrind counted 2,000
+requests of one client, twice for each program.
+
+`tools/profile.sh` now tries a scenario again that left no counts. The tunnels of S4 end
+together with the scenario, and the lab could kill the proxy before it had written them.
+
+## 29 December: what may come from outside
+
+The KDC error code that stopped the process asked for a second look at the whole program. A
+failed check in Blood ends the process and with it all tunnels, so no value from outside may
+reach one. This is the list. "Before" means a check that refuses the value.
+
+| From | Value | How it is bounded |
+| --- | --- | --- |
+| Client | request head | 1 MiB, else 431 or 414; places in it are `u32` |
+| Client | port, `Max-Forwards`, `Content-Length` | `decimal` stops before it passes 63 bits; a port is at most 65535 |
+| Client | target, `Host`, addresses in them | only printable ASCII goes on; a slice starts and ends at a byte that was found before |
+| Client | names and values that are not UTF-8 | become text for the log only, with replacement characters |
+| Client, upstream | chunk size | 16 hexadecimal digits, which is just what `u64` holds |
+| Client, upstream | chunk extension, trailers | 16 KiB, 64 KiB |
+| Client, upstream | bytes of a body | each step takes the smaller of what came and what is left |
+| Client, upstream | bytes that wait | 512 KiB, in a tunnel 1 MiB; what still fits is counted after the look for room |
+| Upstream | response head | 1 MiB; the status is three digits and at least 100 |
+| Upstream | folded lines, empty values | the places come from the parser, never from the message |
+| Upstream | TLS errors, alerts, versions | compared and never used as an index; an unknown one is a general TLS error |
+| KDC | length of a reply | 1 byte to 16 MiB before anything is read; memory grows with what comes |
+| KDC | error code | a code from 128 on counts as a general error |
+| KDC | times of a ticket | `u32` seconds in an `i64` of nanoseconds, with room for the renewal time |
+| KDC | keys, ticket, names in it | the library reads them; `learn` takes a request only if it can write the same bytes, else the library makes each token |
+| KDC | realm of a referral | must be UTF-8 without a zero byte, and with `_kerberos._tcp.` at most 254 bytes |
+| DNS | SRV answer | 65,535 bytes; `skip` looks at the end before each step, pointers may not form a ring |
+| DNS | weights | at most 3,640 records of 65,535 fit in a message, so the sum fits in `u32` |
+| DNS | addresses | only what `sockaddr_decode` takes; an empty list is a failed lookup |
+| Kernel | results of `read`, `splice`, `ioctl` | an error leaves before the number is used |
+
+The other subtractions are between times of one loop, whose clock never goes back, or stand
+behind a comparison. Durations of the command line end at 63 bits, so a sum with the present
+time fits in 64.
+
+**No new fault came out of it.** New tests hold it in place:
+
+- A session gets any bytes from both sides and ends, failed writes, long pauses, refused
+  tokens and refused dials in any order, 20,000 times. The pieces are requests, answers and
+  chunks at the edges of what is allowed, cut or with changed bytes.
+- A reply of a KDC with an impossible length, or cut short, is no answer.
+- Each time that a KDC can give a ticket has a time to renew it.
+
+**Two gaps of the last section are closed.** A connect that is refused late leaves the next
+address its turn, and a reply that is whole only after its deadline does not count. For the
+second one the test has a clock that jumps to the deadline once the last byte is read.
+
+## 29 December: a shorter start
+
+Two ideas for S8, from a trace of the start to the first 200 with one worker. The phases are
+medians on the VPS with `strace`, which stretches them, and show only where to look:
+
+| Phase | ms |
+| --- | --- |
+| Start to `listen` | 2 |
+| `listen` to the first read of the client that already waits | 3.4 |
+| First read to the first packet to the KDC | 0.6 |
+| First answer of the KDC to the request with the proof | 3.5 |
+| That request to the TGT | 1.6 |
+| The service ticket | 0.6 |
+
+**`key`: the program makes the key of the password itself.** 2.9 ms of the 3.5 are the 4,096
+rounds of PBKDF2 in libk5crypto, whose own SHA-1 does not use the instructions of the
+processor. `SHA1_Transform` of OpenSSL needs 0.7 ms for the same rounds. Round four tried this
+with the public functions of OpenSSL and measured 0.967. They start the whole library first,
+with its providers and its configuration file, and that took back most of the gain. The single
+steps `SHA1_Transform` and `AES_encrypt` start nothing. OpenSSL calls them deprecated since
+3.0, but all of 3.x has them.
+
+The library still does everything else. It gets the key in a key table in memory, which goes
+as soon as the login is over. The program makes the key only if the KDC names exactly one kind of
+key, AES with SHA-1, the usual number of rounds and a salt, and if that kind is the first that
+the library asked for. Else the library gets the password as before. Nothing is checked less:
+the library still checks each answer, and a wrong key fails like a wrong password.
+
+A test compares the keys with those of the library for random passwords and salts, and another
+one changes bytes in the KDC's error. `check_srv.sh` uses the short way in each
+login in which the KDC asks for a proof. Without one there is no error to read the kind of key from,
+and the library gets the password.
+
+| Start-up on the VPS, pairs in turns, with the lab | Old | New |
+| --- | --- | --- |
+| `key`, 10 pairs, faster in all of them | 10.6 ms | 6.8 ms |
+| `loops` on top of `key`, 24 pairs, faster in 12 | 6.43 ms | 6.45 ms |
+
+The laptop adds up to 5 ms for each `bind`, so its ratio will be nearer to 1. With 1,600
+tunnels (S5) the memory is the same: 7.86 to 8.22 MiB before and 7.83 to 8.20 after, five
+pairs. Round four's version had cost 3 %.
+
+**`loops`: the event loops start before the other tasks. Dropped.** The runtime starts its
+threads one after another in the order of the tasks, and the loops came last. The trace showed
+3.4 ms until a waiting client was read. But most of that was the trace itself, which makes each
+new thread slow. PROMISE-B6 forbids a login before a client asks, so nothing else can be done
+ahead.
+
+## 29 December: a pattern with gaps
+
+The answer to Rust's idea of round five. Of our 19,100 instructions for each request of S1max,
+5,900 read the two heads and 2,900 write them. Our own short way, `plain`, ended at the first
+field that changed. The new one takes its place.
+
+**What it does.** A session keeps its last request as it came and as it went on. If the next
+one differs in the path or in a value, those become gaps, up to four. From then on a head
+fits if its fixed parts are the same bytes. Only the values in the gaps are checked, by the
+rules of the parser, and the head that goes on is put together from pieces. No parser runs.
+The heads of answers get the same, which Rust's description does not have.
+
+**What never becomes a gap:** a field with a rule of its own, such as `Host`,
+`Content-Length`, `Connection` or `Via`, a field that did not go on as it came, an empty
+value. A request with a token makes no pattern, nor does one with a `Forwarded` identifier or
+at the level `debug`. A request that does not fit ends the old pattern. After eight that
+did not fit in a row the session stops making new ones, so a client that never repeats
+itself pays for eight.
+
+**For an answer** the pattern counts only if the connection stays open: nothing waits for the
+server, the upload is done and no shutdown runs. A 407 never becomes a pattern. A date that
+the proxy adds is written anew.
+
+**How it is tested.** Two sessions get the same bytes, and only one may use patterns. What
+they send must be the same, for all pairs of 7 request lines and 26 field sections, and for
+5,000 random rows of up to nine requests and answers with changed bytes. 29 faults were
+planted. Eleven of them passed at first, and one of those showed that the test of `HEAD` could
+not fail. Now all fail a test but one: it makes a pattern for a connection that is about to
+close, and that costs only time.
+
+| Instructions for each request, one at a time on one connection | Before | After |
+| --- | --- | --- |
+| Heads that are the same | 34,400 | 27,100, 21 % less |
+| A trace id that changes in each request | 37,900 | 27,500, 27 % less |
+
+What that means in time stands under "The races" below. An idle connection that has had some
+requests keeps 5.7 KiB in place of 3.3, which is 1.2 MiB for 500 of them.
+
+`tools/profile.sh` now trains with a changing field too. Without that the compiler takes the
+gaps for code that nobody runs.
+
+## Round six, 29 December 2026
+
+### Conventions that became types
+
+From group 3. Each has a commit of its own. The last two rows and `Timeout` are on the hot path,
+the others are not.
+
+| Rule | Type | What does not compile any more |
+| --- | --- | --- |
+| Every client that the hub counts is given back once, to the number it came from | `Place`, linear, owned by the slot | A slot that is dropped or overwritten with its client in it, a place given back twice or to the other number |
+| A tunnel moves to another loop without a lent pipe | `Parcel`, linear. Only `pack` makes one, and it takes the pipes away first | A letter with a slot as it stands |
+| Every login attempt has one result | `Admission`, linear, inside the attempt | An attempt that is dropped, a result without an attempt |
+| A late password answers no other request | Each request brings the channel for its answer | A look at an answer that belongs to an older request. The flag `pending` is gone |
+| A report gets no answer | `TokenAsk` is `First`, `Retry` or `Report`, and the last one names no session | An answer to a report, a retry without the token that was refused |
+| The last looks at a limit come in one order | `Lane.at_limit` returns `NotYet`, `Again` or `Over` | Nothing, but the order now stands in one function without side exits |
+| A timeout of zero sets no limit | `Timeout` in the configuration, and `after` gives the moment or `NEVER` | A plain number as a configured limit, a limit added to a moment without the look at zero |
+| An answer is judged while its request is still there | `verdict` gets the head and what counts of the request, changes nothing and returns a `Verdict` | An act before the whole decision. A table of 22 heads tests it |
+
+A linear value spreads to whatever holds it. So a loop, a letter and the list of attempts are
+now linear too, and each needed an end that says what becomes of the values in it. `forget`
+is that end where the hub itself is over.
+
+One thing changed at run time. While a read of the password file hangs, the first request
+after it waits its 250 ms and the later ones fail at once. Before, that first one failed at
+once too.
+
+Three rows of the plan stay as they are:
+
+- **The phase that carries its `Work`.** A tunnel that is open has no `Work`, and a look at it
+  there would stop the process. The type would put a `match` at 146 places, most of them on the
+  hot path. Such a look was planted, and 65 unit tests failed, so the tests hold this rule.
+- **The phase `Cut` that carries the time of its next look.** It was written, and it made each
+  tunnel 8 bytes larger, because the number needs a tag of the same width beside it. The test
+  that guards the size of an open tunnel refused it.
+- **The time of the round and the time of the clock.** `is_late` asks the clock by itself, so
+  nobody can give it the older time any more.
+
+`Lane.accept` keeps its second look at the counters. The model holds without it, but it is
+one line and no type replaces it.
+
+### Answers to the ideas of round five
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The last request as a pattern, with gaps for the values that change | Adopted as `pattern`, for the heads of answers too | S1max 1.092 [1.089, 1.097] with equal heads and 1.125 [1.114, 1.131] with a changing field |
+| The key of the password from OpenSSL, in a keytab in memory | Adopted as `key` | Round four's version gave 0.967. With single steps of SHA-1 that start nothing else, S8 on the VPS falls from 10.6 to 6.8 ms, 10 of 10 pairs, and S5 stays the same |
+| A bound for what waits for a slow client | Ours, `slow` | |
+| Field lines that are the same are not parsed again, the date once a second | Ours, `plain` | The pattern took its place |
+| The same, line by line | Ours, dropped | |
+| Wait 200 µs in the event loop after a request | Not for this language | The loop already sleeps in its own `epoll_wait`, with no runtime between them. A wait that spins would only add CPU |
+| A new connection wakes one loop | Ours, dropped | |
+| A plain first answer goes the short way too | Had it | There is one way for all answers of a connection |
+| `io_uring` with one call for each batch | Not taken | The toy in Rust won no more with it than on epoll |
+| Accepted sockets inherit their options from the listener | Tried in round three as part of `setup`, dropped | About 7 calls fewer for each tunnel, S2 CPU 0.979 [0.967, 0.999] |
+| Ask with `poll` before an `accept` that may find nobody | Had it in effect | A loop takes one client for each report of the listener, and one more only for each 64 ready sockets. For 320 tunnels, 16 at a time, one loop called `accept` 320 times and always found a client. Two loops called it 341 times, and 20 found nobody |
+| One `getrandom` for the subkey and the sequence number | Had it | `token.blood` asks for both in one call |
+
+The facts for everybody. A value from outside that stops the process: the section before this
+one. The bytes of the 2xx header section do not restart the idle clock.
+
+### Own ideas that a count ruled out
+
+| Idea | Count | Why not |
+| --- | --- | --- |
+| No look whether an idle server connection still lives before a request goes out on it | One of 5 system calls for each request besides the wait: 3 `recvfrom` and 2 `sendto` | An empty look takes 0.11 µs, 1.7 % of a request. Without it more requests would go out on a connection that has just closed |
+| The event loops start before the other tasks | 24 pairs of S8, faster in 12 | See the section on the start |
+| Fewer libraries at the start | The dynamic linker takes 0.1 ms | Nothing to gain |
+
+### The races
+
+On the laptop, 16 blocks each, no invalid run. A ratio is new against old, with its interval.
+No metric of any of the three was harmed.
+
+| Race | Metric | Result |
+| --- | --- | --- |
+| All up to `key`, without C, with the repair for busy tunnels, against round five | S8, start | 0.873 [0.860, 0.878], Holm p 0.00003 |
+| | S2 p99, two cores | 0.951 [0.877, 1.011] |
+| | S2 p99, one core | 0.988 [0.981, 1.041] |
+| | S1max | 0.994 [0.986, 0.998] |
+| | S5 memory | 1.014, from 7.61 to 7.73 MiB |
+| `pattern` against that | S1max, equal heads | 1.092 [1.089, 1.097], Holm p 0.00003, 151,600 to 165,900 requests a second |
+| | S1max, a changing field | 1.125 [1.114, 1.131], 145,900 to 164,300 requests a second |
+| | S1 CPU | 0.959 on one core, 0.962 on two, 0.921 over the network with a delay |
+| | S5 memory | 0.998 |
+| The types against that | S1max | 0.995 [0.990, 0.999] |
+| | All others | Within 1 % |
+
+S2 p99 had been open since the repair for busy tunnels, and is settled with this. The larger
+idle connection of `pattern` does not show in S5. The three small costs, S1max twice and S5 once,
+are far below the limit of 3 %.
+
+### The review of round six
+
+One review of the whole round against round five, eight findings. The meeting of `verdict` and
+the pattern in `read_answer` was new and had none.
+
+| Finding | Answer |
+| --- | --- |
+| The key of the password stays in memory if the key table or its copy cannot be made | Repaired. It is wiped on every way out |
+| A question for SRV records can start after its deadline, which the C code did not allow | Repaired. The thread looks at the clock before it asks |
+| A lookup of an address that ends too late stays in memory until the next one | True, and left. Each lookup frees all that have ended, so what stays is less than 1 KiB from the last attempt and does not grow |
+| The tests of the pattern counted heads that fit, not heads that took the short way. The one for the date passed without it | Repaired, and they count answers now too |
+| The test with any bytes answered a report, which the loop never does, and ran only at the level `debug`, where no request makes a pattern | Repaired. It runs at both levels, and half of the sessions have patterns when it begins |
+| No test showed that a login goes by the new key | A new one does, and it shows that a login without a proof goes by the password |
+| The test with spoiled answers of the KDC passed without any answer | Repaired. It asks for spoiled answers and for whole ones |
+| The check of the forced end could wait for ever | Repaired |
+
+Seven planted faults, among them no short way for answers, none for requests, no login by key and
+no relay. All fail a test now.

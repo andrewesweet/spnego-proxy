@@ -39,6 +39,8 @@ pub shareable extern service Sockets {
     fn splice(from: i32, from_at: u64, to: i32, to_at: u64, most: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
     fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn poll(mut one: Polled, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
     fn peer(fd: i32, @ptr mut addr: [u8], mut len: AddrLen) -> i32 = "getpeername";
     fn clock(id: i32, mut at: TimeSpec) -> i32 = "clock_gettime";
@@ -84,7 +86,7 @@ const EOPNOTSUPP: i32 = 95
 pub enum Mail {
     Token { slot: u64, serial: u64, result: Result<str, TokenError>, generation: u64, joined: bool, retry_at: u64 }
     Names { slot: u64, serial: u64, result: Result<Vec<str>, str> }
-    Tunnels { slots: Vec<Slot> }
+    Tunnels { parcels: Vec<Parcel> }
 }
 
 pub struct Mailbox {
@@ -101,25 +103,50 @@ struct Notice {
 }
 
 fn Mailbox.post(m: Mailbox, move mail: Mail) {
-    let _ = m.letters.send(mail)
+    match move m.letters.send(mail) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard_mail(item),
+    }
     m.waker.wake()
 }
 
-@derive(Copy)
-pub struct TokenAsk {
-    lane: u64
-    slot: u64
-    serial: u64
-    generation: u64 = 0
-    joined: bool = false
-    retry: bool = false
-    report: bool = false
+fn discard_mail(move mail: Mail) {
+    if move mail is .Tunnels { parcels } { parcels.drain_with { move p => forget(p.unpack()) } }
 }
+
+@derive(Copy)
+struct Asker { lane: u64, slot: u64, serial: u64 }
+
+/// What a session knows of a token that an upstream refused.
+@derive(Copy)
+struct Refused { generation: u64, joined: bool }
+
+/// A report gets no answer, so it names nobody who waits for one.
+@derive(Copy)
+enum TokenAsk {
+    First { from: Asker }
+    Retry { from: Asker, token: Refused }
+    Report { token: Refused }
+}
+
+@derive(Copy)
+struct Waiter { from: Asker, retry: bool }
 
 enum TokenEvent {
     Stop
     Ask(TokenAsk)
     Done { attempt: Attempt, result: Result<Ticket, TokenError> }
+}
+
+fn discard_event(move event: TokenEvent) {
+    if move event is .Done { attempt, .. } { attempt.abandon() }
+}
+
+fn Hub.tell_guard(h: Hub, move event: TokenEvent) {
+    match move h.tokens.send(event) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard_event(item),
+    }
 }
 
 pub struct NameAsk {
@@ -215,7 +242,7 @@ pub fn Hub.stop(h: Hub) {
 }
 
 pub fn Hub.dismiss(h: Hub) {
-    let _ = h.tokens.send(.Stop)
+    h.tell_guard(.Stop)
     h.names.close()
     h.upstream_names.close()
 }
@@ -226,7 +253,7 @@ pub fn Hub.free(move h: Hub) {
     let _ = std.sync.Mutex.into_inner(move notices)
     let _ = std.sync.Mutex.into_inner(move backoff)
     free_boxes(move boxes)
-    std.sync.Channel.release(move tokens)
+    std.sync.Channel.close_drain(move tokens) { move event => discard_event(event) }
     std.sync.Channel.release(move names)
     std.sync.Channel.release(move upstream_names)
     std.sync.Channel.release(move finished)
@@ -236,7 +263,7 @@ pub fn free_boxes(move boxes: Vec<Mailbox>) {
     boxes.drain_with { move b =>
         let Mailbox { letters, waker, home } = move b
         std.sync.Channel.release(move home)
-        std.sync.Channel.release(move letters)
+        std.sync.Channel.close_drain(move letters) { move mail => discard_mail(mail) }
         waker.release()
     }
 }
@@ -273,7 +300,7 @@ fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.
         let worker = fork {
             while (try work.recv()).ok() is .Some(job) {
                 let result = try job.run()
-                let _ = hub.tokens.send(.Done { attempt: job, result })
+                hub.tell_guard(.Done { attempt: job, result })
             }
         }
         let stopping = false
@@ -294,7 +321,7 @@ fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.
         work.close()
         std.tasks.Task.join_ok(move worker)
     }
-    std.sync.Channel.release(move work)
+    std.sync.Channel.close_drain(move work) { move job => job.abandon() }
     let closed = hub.guard.with { mut g => try g.close() }
     if closed is .Err(e) { Log.event(.Warn, "failed to close the authentication source", [attr("error", e.text)]) }
 }
@@ -302,11 +329,11 @@ fn serve_tokens(hub: Hub) needs { Kdc, Passwords, std.sys.Clock, Log, std.tasks.
 fn Guard.finish(mut g: Guard, hub: Hub, move attempt: Attempt, move result: Result<Ticket, TokenError>)
     needs { Kdc, std.sys.Clock, Log } {
     let failure = g.complete(attempt, result)
-    let joined = std.mem.take(mut g.joined)
-    for a in joined {
-        if failure is .Some(e) && !(a.retry && g.ready()) {
-            g.answer(hub, a, true, .Err(e.clone()))
-        } else { g.answer(hub, a, true, try g.issue()) }
+    let waiters = std.mem.take(mut g.waiters)
+    for w in waiters {
+        if failure is .Some(e) && !(w.retry && g.ready()) {
+            g.answer(hub, w.from, true, .Err(e.clone()))
+        } else { g.answer(hub, w.from, true, try g.issue()) }
     }
 }
 
@@ -328,38 +355,64 @@ fn Hub.lend_token(h: Hub) -> Option<Lent> needs { Kdc, std.sys.Clock } {
 
 struct Lent { token: str, generation: u64, retry_at: u64 }
 
-fn Guard.answer(g: Guard, hub: Hub, ask: TokenAsk, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
-    hub.boxes[ask.lane].post(.Token {
-        slot: ask.slot, serial: ask.serial, result, generation: g.generation, joined, retry_at: g.retry_at()
+fn Guard.answer(g: Guard, hub: Hub, to: Asker, joined: bool, move result: Result<str, TokenError>) needs { std.sys.Clock } {
+    hub.boxes[to.lane].post(.Token {
+        slot: to.slot, serial: to.serial, result, generation: g.generation, joined, retry_at: g.retry_at()
     })
 }
 
-fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, a: TokenAsk)
+fn Guard.start(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, move job: Attempt) needs { Kdc, std.sys.Clock, Log } {
+    match move work.send(job) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => g.finish(hub, item, .Err(.Unavailable)),
+    }
+}
+
+/// Sees to it that an attempt runs, or says why none may.
+fn Guard.begin(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, challenge: bool) -> Option<TokenError>
+    needs { Kdc, std.sys.Clock, Passwords, Log } {
+    if g.busy { return .None }
+    match move (try g.admit(challenge)) {
+        .Ok(job) => {
+            g.start(hub, work, job)
+            .None
+        },
+        .Err(e) => .Some(e),
+    }
+}
+
+/// Whether an upstream that refused this token says nothing about the ticket of now.
+fn Guard.is_past(g: Guard, t: Refused, ready: bool) -> bool { t.joined || (ready && t.generation != g.generation) }
+
+fn Guard.request(mut g: Guard, hub: Hub, work: std.sync.Channel<Attempt>, q: TokenAsk)
     needs { Kdc, std.sys.Clock, Passwords, Log } {
     let ready = g.ready()
-    let challenge = a.retry || a.report
-    if ready && !challenge {
-        g.answer(hub, a, false, try g.issue())
-        if !g.busy && std.sys.Clock.wall().ns >= g.source.refresh_at {
-            if (try g.admit(false)).ok() is .Some(job) { let _ = work.send(job) }
-        }
-        return
-    }
-    if challenge && (a.joined || (ready && a.generation != g.generation)) {
-        if a.retry { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(.Unavailable) }) }
-        return
-    }
-    if a.report && (!ready || g.busy) { return }
-    if !g.busy {
-        match move (try g.admit(challenge)) {
-            .Ok(job) => { let _ = work.send(job) },
-            .Err(e) => {
-                if !a.report { g.answer(hub, a, false, if ready { try g.issue() } else { .Err(e) }) }
+    match q {
+        .First { from } => {
+            if ready {
+                g.answer(hub, from, false, try g.issue())
+                if std.sys.Clock.wall().ns >= g.source.refresh_at { let _ = g.begin(hub, work, false) }
                 return
-            },
-        }
+            }
+            match g.begin(hub, work, false) {
+                .None => g.waiters.push(Waiter { from, retry: false }),
+                .Some(e) => g.answer(hub, from, false, .Err(e)),
+            }
+        },
+        .Retry { from, token } => {
+            if g.is_past(token, ready) {
+                g.answer(hub, from, false, if ready { try g.issue() } else { .Err(.Unavailable) })
+                return
+            }
+            match g.begin(hub, work, true) {
+                .None => g.waiters.push(Waiter { from, retry: true }),
+                .Some(e) => g.answer(hub, from, false, if ready { try g.issue() } else { .Err(e) }),
+            }
+        },
+        .Report { token } => {
+            if ready && !g.is_past(token, ready) { let _ = g.begin(hub, work, true) }
+        },
     }
-    if !a.report { g.joined.push(a) }
 }
 
 /// Resolves host names, which can block for as long as a name server likes.
@@ -407,11 +460,37 @@ fn Dialing.failed(mut d: Dialing, reply: Reply, text: str) {
     }
 }
 
+/// A client that the hub counts, either among those with a place or among those that wait for one.
+linear struct Place { queued: bool }
+
 struct Slot {
-    live: bool
+    place: Option<Place>
     session: Session
     queued: u64
 }
+
+/// A tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
+linear struct Parcel { place: Option<Place>, session: Session }
+
+fn Parcel.pack(move s: Slot, mut poller: std.sys.Poller, mut pipes: Pipes) -> Parcel needs { std.sys.Net, std.sys.Poll, Sockets } {
+    let Slot { place, session, .. } = move s
+    forget_wire(mut poller, mut pipes, mut session.client)
+    forget_wire(mut poller, mut pipes, mut session.server)
+    Parcel { place, session }
+}
+
+fn Parcel.unpack(move p: Parcel) -> Slot {
+    let Parcel { place, session } = move p
+    Slot { place, session, queued: NEVER }
+}
+
+/// Ends a slot whose client has left, or one whose hub ends with it.
+fn forget(move s: Slot) {
+    let Slot { place, .. } = move s
+    if move place is .Some(p) { let Place { .. } = move p }
+}
+
+fn Slot.is_live(s: Slot) -> bool { s.place is .Some(_) }
 
 @derive(Copy, Eq, Ord)
 struct Due {
@@ -575,10 +654,16 @@ pub fn run_lane(hub: Hub, id: u64)
             },
         }
     }
-    std.sys.Poll.close(mut l.poller) ?? ()
-    l.pipes.close()
+    l.end()
     let _ = hub.ended.fetch_add(1, .SeqCst)
     let _ = hub.finished.send(())
+}
+
+fn Lane.end(move l: Lane) needs { std.sys.Net, std.sys.Poll } {
+    let Lane { poller, pipes, slots, .. } = move l
+    std.sys.Poll.close(mut poller) ?? ()
+    pipes.close()
+    slots.drain_with { move s => forget(s) }
 }
 
 fn Lane.is_needed(l: Lane, hub: Hub) -> bool { !l.stopping || l.live > 0 || hub.expects_tunnels(l.id) }
@@ -632,12 +717,12 @@ fn Lane.leave_listener(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll,
 
 fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     for i in 0..l.slots.len() {
-        if l.slots[i].live { l.close(hub, i, !hub.force.load(.SeqCst)) }
+        if l.slots[i].is_live() { l.close(hub, i, !hub.force.load(.SeqCst)) }
     }
     if !l.stopping { l.leave_listener(hub) }
     while hub.expects_tunnels(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
-        if move mail is .Tunnels { slots } {
-            for i in l.settle(hub, slots) {
+        if move mail is .Tunnels { parcels } {
+            for i in l.settle(hub, parcels) {
                 l.close(hub, i, !hub.force.load(.SeqCst))
             }
         }
@@ -656,15 +741,15 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, st
         l.load.counting = true
         return
     }
-    flows.retain { f => l.slots[f.slot].live && l.slots[f.slot].session.client.serial == f.serial }
+    flows.retain { f => l.slots[f.slot].is_live() && l.slots[f.slot].session.client.serial == f.serial }
     let chosen = half_of(flows)
     if chosen.is_empty() { return }
     let .Some(id) = hub.sleeper(l.id, now) else { return }
-    let slots: Vec<Slot> = []
+    let parcels: Vec<Parcel> = []
     for i in chosen {
-        if l.slots[i].live && l.slots[i].session.phase is .Tunnel { slots.push(l.lift(i)) }
+        if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { parcels.push(l.lift(i)) }
     }
-    hub.boxes[id].post(.Tunnels { slots })
+    hub.boxes[id].post(.Tunnels { parcels })
 }
 
 fn Hub.sleeper(h: Hub, from: u64, now: u64) -> Option<u64> {
@@ -703,12 +788,15 @@ fn half_of(move flows: Vec<Flow>) -> Vec<u64> {
     chosen
 }
 
-fn Lane.lift(mut l: Lane, i: u64) -> Slot needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
-    forget_wire(mut l.poller, mut l.pipes, mut l.slots[i].session.client)
-    forget_wire(mut l.poller, mut l.pipes, mut l.slots[i].session.server)
+fn Lane.lift(mut l: Lane, i: u64) -> Parcel needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
+    let slot = l.vacate(i)
+    Parcel.pack(slot, mut l.poller, mut l.pipes)
+}
+
+fn Lane.vacate(mut l: Lane, i: u64) -> Slot {
     l.closed.push(i)
     l.live -= 1
-    std.mem.replace(mut l.slots[i], Slot { live: false, session: Session.ended(), queued: NEVER })
+    std.mem.replace(mut l.slots[i], Slot { place: .None, session: Session.ended(), queued: NEVER })
 }
 
 fn forget_wire(mut poller: std.sys.Poller, mut pipes: Pipes, mut w: Wire) needs { std.sys.Net, std.sys.Poll, Sockets } {
@@ -718,14 +806,14 @@ fn forget_wire(mut poller: std.sys.Poller, mut pipes: Pipes, mut w: Wire) needs 
     w.watched = 0
 }
 
-fn Lane.settle(mut l: Lane, hub: Hub, move slots: Vec<Slot>) -> Vec<u64> {
+fn Lane.settle(mut l: Lane, hub: Hub, move parcels: Vec<Parcel>) -> Vec<u64> {
     hub.notices.with { mut notices => notices[l.id].coming -= 1 }
     let places: Vec<u64> = []
-    for slot in move slots {
-        slot.queued = NEVER
+    for parcel in move parcels {
+        let slot = parcel.unpack()
         slot.session.client.serial = l.next_serial()
         slot.session.server.serial = l.next_serial()
-        places.push(l.place(slot))
+        places.push(l.seat(slot))
     }
     places
 }
@@ -745,12 +833,12 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
     if !l.stopping && hub.stopping.load(.SeqCst) {
         l.leave_listener(hub)
         for i in 0..l.slots.len() {
-            if l.slots[i].live { l.serve(hub, i, now) }
+            if l.slots[i].is_live() { l.serve(hub, i, now) }
         }
     }
     if !l.stopping && hub.extra.load(.SeqCst) > 0 {
         for i in 0..l.slots.len() {
-            if l.slots[i].live && l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { l.serve(hub, i, now) }
+            if l.slots[i].is_live() && l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { l.serve(hub, i, now) }
         }
     }
     let free = hub.config.max_conns == 0 || hub.active.load(.SeqCst) < hub.config.max_conns
@@ -777,9 +865,9 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 }
                 l.serve(hub, slot, now)
             },
-            .Tunnels { slots } => {
+            .Tunnels { parcels } => {
                 let arrived = std.sys.Clock.now()
-                for i in l.settle(hub, slots) {
+                for i in l.settle(hub, parcels) {
                     if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.serve(hub, i, arrived) }
                 }
             },
@@ -788,7 +876,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
 }
 
 fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
-    l.slots[slot].live && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
+    l.slots[slot].is_live() && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
 }
 
 /// Whether another client may wait.
@@ -802,36 +890,27 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         if hub.extra.load(.SeqCst) < QUEUE_PLACES || hub.active.load(.SeqCst) < max { l.watch_listener(hub, true) }
         return false
     }
-    let took = hub.take_place()
-    if !took && !reserve(hub.extra, QUEUE_PLACES) { return false }
+    let .Some(place) = hub.take_place() else { return false }
     let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
-    let more = outcome is .Client { .. }
-    if !more {
-        if took { l.give_back(hub) } else { hub.free_extra() }
+    if outcome is .Client(fd) {
+        l.admit(hub, fd, now, place)
+        return true
     }
+    hub.give_back(place)
     match outcome {
-        .Client(fd) => l.admit(hub, fd, now, !took),
-        .Nobody => (),
+        .Client(_) | .Nobody => (),
         .Wait(until) => l.pause_accepting(hub, until),
         .Failed { kind, delay } => {
             Log.event(.Error, "accept error", [attr("error", io_text(kind)), attr("retry_in", show_duration(delay.to_i64()))])
             l.pause_accepting(hub, now + delay)
         },
     }
-    more
+    false
 }
 
 fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {
     l.watch_listener(hub, false)
     l.accept_at = until
-}
-
-fn Lane.give_back(l: Lane, hub: Hub) {
-    let before = hub.active.fetch_sub(1, .SeqCst)
-    if hub.config.max_conns == 0 || before != hub.config.max_conns { return }
-    for b in hub.boxes {
-        b.waker.wake()
-    }
 }
 
 fn reserve(counter: Atomic<u64>, limit: u64) -> bool {
@@ -844,47 +923,48 @@ fn reserve(counter: Atomic<u64>, limit: u64) -> bool {
     false
 }
 
-fn Hub.take_place(h: Hub) -> bool { reserve(h.active, h.config.max_conns) }
+fn Hub.take_place(h: Hub) -> Option<Place> {
+    if reserve(h.active, h.config.max_conns) { return .Some(Place { queued: false }) }
+    if reserve(h.extra, QUEUE_PLACES) { .Some(Place { queued: true }) } else { .None }
+}
 
-fn Hub.free_extra(h: Hub) {
-    if h.extra.fetch_sub(1, .SeqCst) == QUEUE_PLACES {
-        for b in h.boxes {
-            b.waker.wake()
-        }
+fn Hub.give_back(h: Hub, move p: Place) {
+    let Place { queued } = move p
+    let before = if queued { h.extra.fetch_sub(1, .SeqCst) } else { h.active.fetch_sub(1, .SeqCst) }
+    if before != (if queued { QUEUE_PLACES } else { h.config.max_conns }) { return }
+    for b in h.boxes {
+        b.waker.wake()
     }
 }
 
 fn Lane.promote(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool {
-    if hub.stopping.load(.SeqCst) || !hub.take_place() { return false }
-    hub.free_extra()
-    l.slots[i].session.above = false
-    l.slots[i].session.phase = .Head
-    l.slots[i].session.mark = now
+    if hub.stopping.load(.SeqCst) || !reserve(hub.active, hub.config.max_conns) { return false }
+    if std.mem.replace(mut l.slots[i].place, .Some(Place { queued: false })) is .Some(old) { hub.give_back(old) }
+    l.slots[i].session.leave_queue(now)
     true
 }
 
-fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, above: bool)
+fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, move place: Place)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let peer = peer_of(fd)
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
     Log.event(.Debug, "new client", [attr("client_addr", peer.text())])
-    session.above = above
-    if above { session.phase = .Queue }
+    if place.queued { session.wait_in_queue() }
     if !hub.config.allowed.allows(ip) {
         Log.event(.Warn, "client IP not in allowlist", [attr("client_addr", peer.text())])
         session.refuse(.ClientDenied, now)
     }
-    let i = l.place(Slot { live: true, session, queued: NEVER })
+    let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
     l.serve(hub, i, now)
 }
 
-fn Lane.place(mut l: Lane, move slot: Slot) -> u64 {
+fn Lane.seat(mut l: Lane, move slot: Slot) -> u64 {
     l.live += 1
     match try l.free.pop() {
         .Ok(i) => {
-            l.slots[i] = slot
+            forget(std.mem.replace(mut l.slots[i], slot))
             i
         },
         .Err(_) => {
@@ -903,7 +983,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
-    if i >= l.slots.len() || !l.slots[i].live { return }
+    if i >= l.slots.len() || !l.slots[i].is_live() { return }
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
@@ -968,7 +1048,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let need = l.slots[i].session.drive(hub.config, stopping, now)
         let asked = !(need is .Nothing)
         l.meet(hub, i, move need, now)
-        if !l.slots[i].live { return }
+        if !l.slots[i].is_live() { return }
         l.close_retired(i)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()
@@ -1019,12 +1099,12 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
 
 fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let report = need is .Report
     match move need {
         .Nothing => (),
-        .Token | .Report => {
-            let plain = !report && !l.slots[i].session.retrying
-            let lent: Option<Lent> = if plain { hub.lend_token() } else { .None }
+        .Report => hub.tell_guard(.Ask(.Report { token: l.refused_token(i) })),
+        .Token => {
+            let retry = l.slots[i].session.retrying
+            let lent: Option<Lent> = if retry { .None } else { hub.lend_token() }
             if lent is .Some(lent) {
                 l.slots[i].session.work[0].generation = lent.generation
                 l.slots[i].session.joined = false
@@ -1035,11 +1115,8 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             }
             let serial = l.next_serial()
             l.slots[i].session.work[0].pending = serial
-            let _ = hub.tokens.send(.Ask(TokenAsk {
-                lane: l.id, slot: i, serial
-                generation: l.slots[i].session.work[0].generation, joined: l.slots[i].session.joined
-                retry: l.slots[i].session.retrying, report
-            }))
+            let from = Asker { lane: l.id, slot: i, serial }
+            hub.tell_guard(.Ask(if retry { .Retry { from, token: l.refused_token(i) } } else { .First { from } }))
         },
         .Dial(host) => {
             l.close_retired(i)
@@ -1054,6 +1131,10 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
     }
 }
 
+fn Lane.refused_token(l: Lane, i: u64) -> Refused {
+    Refused { generation: l.slots[i].session.work[0].generation, joined: l.slots[i].session.joined }
+}
+
 fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
     while (try l.slots[i].session.retired.pop()).ok() is .Some(w) {
         l.pipes.drop(mut w)
@@ -1064,35 +1145,32 @@ fn Lane.close_retired(mut l: Lane, i: u64) needs { std.sys.Net, OpenSsl } {
 fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, Sockets, OpenSsl, Log } {
     l.slots[i].session.retire_parked()
     l.close_retired(i)
-    let ended = Slot { live: false, session: Session.ended(), queued: NEVER }
-    let old = std.mem.replace(mut l.slots[i], ended)
-    if old.session.ending != .Completed && old.session.phase is .Tunnel | .Cut {
-        if old.session.ending is .Open { old.session.ending = .Shutdown }
-        old.session.client.reset()
-        old.session.server.reset()
-    } else if reset || (old.session.answered && (old.session.phase is .Exchange || old.session.client.waiting() > 0)
-        && !(old.session.cut_short() is .Close(false))) {
-        old.session.client.reset()
+    let Slot { place, session, .. } = l.vacate(i)
+    if session.ending != .Completed && session.phase is .Tunnel | .Cut {
+        if session.ending is .Open { session.ending = .Shutdown }
+        session.client.reset()
+        session.server.reset()
+    } else if reset || (session.answered && (session.phase is .Exchange || session.client.waiting() > 0)
+        && !(session.cut_short() is .Close(false))) {
+        session.client.reset()
     }
-    Log.event(.Debug, "stop processing request", [attr("client_addr", old.session.peer)])
-    l.pipes.drop(mut old.session.client)
-    l.pipes.drop(mut old.session.server)
-    let down = old.session.client.passed
-    let up = old.session.server.passed
-    close_wire(old.session.client)
-    close_wire(old.session.server)
-    if !(old.session.ending is .Open) {
+    Log.event(.Debug, "stop processing request", [attr("client_addr", session.peer)])
+    l.pipes.drop(mut session.client)
+    l.pipes.drop(mut session.server)
+    let down = session.client.passed
+    let up = session.server.passed
+    close_wire(session.client)
+    close_wire(session.server)
+    if !(session.ending is .Open) {
         let attrs: Vec<Attr> = [
-            attr("client_addr", old.session.peer), attr("target", old.session.target), attr("reason", old.session.ending.text())
+            attr("client_addr", session.peer), attr("target", session.target), attr("reason", session.ending.text())
             Attr { key: "bytes_up", value: .Number(up) }
-            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, old.session.before_tunnel)) }
+            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, session.before_tunnel)) }
         ]
-        if !old.session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
+        if !session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
         Log.event(.Info, "tunnel closed", attrs)
     }
-    l.closed.push(i)
-    l.live -= 1
-    if old.session.above { hub.free_extra() } else { l.give_back(hub) }
+    if move place is .Some(p) { hub.give_back(p) }
 }
 
 fn Wire.reset(mut w: Wire) needs { Sockets, OpenSsl } {
@@ -1151,9 +1229,8 @@ priv fn Pipes.finish_side(mut p: Pipes, mut w: Wire, discard: bool, expired: boo
 
 fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
-    let limit = hub.config.dial_timeout
     let d = Dialing.idle()
-    if limit > 0 { d.due = now + limit }
+    d.due = hub.config.dial_timeout.after(now)
     d.attempt_due = d.due
     let parts = split_host_port(target)
     let port: Option<u16> = match parts {
@@ -1376,7 +1453,7 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     while l.timers.peek_cloned() is .Some(top) && top.value.at <= now {
         let _ = l.timers.pop()
         let i = top.value.slot
-        if !l.slots[i].live || l.slots[i].queued != top.value.at { continue }
+        if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
         l.slots[i].queued = NEVER
         if l.due_of(hub, i) > now {
             l.arm(hub, i)
@@ -1386,40 +1463,48 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     }
 }
 
+@derive(Copy)
+enum Limit {
+    NotYet
+    Again
+    Over
+}
+
 fn Lane.overdue(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if l.slots[i].session.phase is .Queue && l.promote(hub, i, now) {
-        l.serve(hub, i, now)
-        return
+    match l.at_limit(hub, i, now) {
+        .NotYet => {
+            l.arm(hub, i)
+            return
+        },
+        .Again => (),
+        .Over => {
+            let need = l.slots[i].session.expire(hub.config, now)
+            l.meet(hub, i, move need, now)
+        },
     }
+    if l.slots[i].is_live() { l.serve(hub, i, now) }
+}
+
+/// The last looks before a limit ends the session, in their order.
+fn Lane.at_limit(mut l: Lane, hub: Hub, i: u64, now: u64) -> Limit
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if l.slots[i].session.phase is .Queue && l.promote(hub, i, now) { return .Again }
     if l.slots[i].session.phase is .Dial && l.slots[i].session.setup > now {
         if l.slots[i].session.work[0].dialing[0].next == 0 {
             l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
         } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
-    } else if l.slots[i].session.still_sending(now) {
-        l.arm(hub, i)
-        return
-    } else if l.hears(i, now) {
-        l.serve(hub, i, now)
-        return
-    } else if !l.slots[i].session.hang_up(hub.config, now) {
-        if l.slots[i].session.phase is .Tunnel {
-            // After the end of TLS 1.2 no more of the upload may go.
-            let need = l.slots[i].session.drive(hub.config, l.stopping, now)
-            l.meet(hub, i, move need, now)
-            if !l.slots[i].live { return }
-        }
-        if l.presses_on(i, now) {
-            l.serve(hub, i, now)
-            return
-        }
-        if l.due_of(hub, i) <= now {
-            let need = l.slots[i].session.expire(hub.config, now)
-            l.meet(hub, i, move need, now)
-            if !l.slots[i].live { return }
-        }
+        return .Again
     }
-    l.serve(hub, i, now)
+    if l.slots[i].session.still_sending(now) { return .NotYet }
+    if l.hears(i, now) || l.slots[i].session.hang_up(hub.config, now) { return .Again }
+    if l.slots[i].session.phase is .Tunnel {
+        // After the end of TLS 1.2 no more of the upload may go.
+        let need = l.slots[i].session.drive(hub.config, l.stopping, now)
+        l.meet(hub, i, move need, now)
+        if !l.slots[i].is_live() { return .Again }
+    }
+    if l.presses_on(i, now) || l.due_of(hub, i) > now { .Again } else { .Over }
 }
 
 fn Lane.hears(mut l: Lane, i: u64, now: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
