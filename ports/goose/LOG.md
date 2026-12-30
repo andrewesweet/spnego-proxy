@@ -235,7 +235,8 @@ The review of the Rust version gave two more cases:
 
 Six lists, [round one](../../docs/plans/port-comparison/ideas-round-one.md) to
 [round six](../../docs/plans/port-comparison/ideas-round-six.md). "Had it" names the commit or idea that had it already.
-Counts are from the development machine. "Adopted" means a candidate of this round. The race decides.
+Counts are from the development machine. Ratios are new over old with the interval of 95 %, from the race on the laptop:
+12 blocks against 93f0dfbe.
 
 | Idea | Answer |
 | --- | --- |
@@ -245,7 +246,7 @@ Counts are from the development machine. "Adopted" means a candidate of this rou
 | Epoll keeps a silent connection and reports changes, direct calls that cannot block | Had it since the baseline. Each socket is registered once |
 | A loop handles whole requests, a connection stays on its loop, each loop is a thread of its own, accept on the loop | Had it since the baseline |
 | With one core everything on the main thread | Had it in effect. The main thread sleeps in `sigwait`, and one loop does the work |
-| The last request as a pattern, and with gaps, for answers too | **Adopted** as `pattern`. 14,550 to 5,550 instructions for a request, 15,559 to 6,034 with a changing field |
+| The last request as a pattern, and with gaps, for answers too | **Adopted** as `pattern`. 14,550 to 5,550 instructions for a request, 15,559 to 6,034 with a changing field. S1max 1.105 [1.099, 1.121], and 1.120 [1.113, 1.134] with a changing field |
 | Field lines like those of the last request are not parsed again, or line by line | Not tried beside `pattern`, which leaves no line to parse when it fits. It would help only heads with more than six gaps |
 | A plain first answer of a connection goes the short way | `pattern` does that, because connections share their patterns |
 | One lazy timer for a connection | Had it since the baseline. A timer is only moved to an earlier moment, and one that comes too early is set again |
@@ -259,24 +260,24 @@ Counts are from the development machine. "Adopted" means a candidate of this rou
 | **Builds** | |
 | Link-time optimisation, one codegen unit | Had it in effect: the compiler writes one C file. With the runtime in that file too (`--standalone`) 2.7 % fewer instructions for a request, which is less than 1 % of S1max |
 | Optimisation level 3 | Tried, 5 % fewer instructions of 5,550, about 1 % of S1max. Not kept |
-| A build with a profile **Adopted** as `profile`. A request takes 13,439 instructions in place of 14,490, a tunnel 50,966 in place of 52,932 |
+| A build with a profile | **Adopted** as `profile`. A request takes 13,439 instructions in place of 14,490, a tunnel 50,966 in place of 52,932. S1max 1.030 [1.021, 1.040] |
 | **Bulk data** | |
 | `splice` for bodies and tunnels, a pipe only while data moves, a way back to copies | Had it, `pipes` of round one |
 | The first read takes 16 KiB | Had it, `pipe::GLANCE` |
 | The start of a body leaves with its head, and splicing begins at once | Had it, `request-calls` |
 | An upload splices at once from 16 KiB on | Had it for bodies above 64 KiB. Smaller ones need at most four receives. S3 has bodies of 1 MiB, so no scenario would show it |
-| Pipes of 512 KiB and 1 MiB | **Adopted** as `pipes`. S4: 9,220 to 4,255 `splice` calls for a GiB. S3: 8,279 to 4,895 |
+| Pipes of 512 KiB and 1 MiB | Tried as `pipes`, with half as many pipes. One core: S4 0.910 [0.884, 0.948], S3 0.944. Two cores: S4 takes 2.5 times the CPU, because one loop had most tunnels and too few pipes for them. Not kept |
 | A loop at its limit hands tunnels to one that sleeps | Not tried. It cost Blood 1.36 times the CPU, and a tunnel would change its slot, its clocks and its epoll instance |
 | Fewer wake-ups in S4, a pause before a wait, no send until the poller reports room | Not tried. The others gained nothing, and the last one broke TUNNEL-12 |
 | **Slow clients** | |
 | A bound on what waits for a client | Had it, `lowat`: 128 KiB, for downloads only, and lifted for much data in a tunnel |
 | The bound grows and shrinks with the client | Not adopted. The fixed bound of 128 KiB cost S3 nothing in round one, and the rest of S6 was on the other side of the proxy |
-| The receive buffer on the side of the server is held while the client is slow | **Adopted** as `hold`. S6: 63.5 to 23 MiB |
+| The receive buffer on the side of the server is held while the client is slow | **Adopted** as `hold`. Peak of S6 0.290 [0.288, 0.291], from 80 to 23 MiB |
 | Ask once after 256 KiB how much is unsent | Not adopted. The bound comes from the listener and needs no call |
 | A bound of 32 KiB, larger steps, forget the room after a body | Not tried, the others gave them up. `hold` first forgot the client after each body, and S3 then took 1.21 to 1.27 times the CPU here |
 | **Open tunnels** | |
 | No buffer in a silent tunnel, one for each thread, only descriptors, one loop for all tunnels, no task and no timer thread | Had it since the baseline |
-| State of rare steps only while they run, what only the exchange needs leaves the record, a table for tunnels that rest, a small task for each tunnel | **Adopted** as `desk`. A silent tunnel keeps 512 bytes in place of 1,232. S5: 8.70 to 8.10 MiB with 1,000 tunnels |
+| State of rare steps only while they run, what only the exchange needs leaves the record, a table for tunnels that rest, a small task for each tunnel | **Adopted** as `desk`. A silent tunnel keeps 512 bytes in place of 1,232. S5 0.924 [0.922, 0.925], from 8.70 to 8.10 MiB with 1,000 tunnels |
 | Give back the memory of a burst, empty buffer pools, give up the pages of the program file | Tried in round one: `malloc_trim` after a login brought nothing. A tunnel of a burst leaves no buffer |
 | **New tunnels** | |
 | Tokens from fixed parts, the AP-REQ from libkrb5 with our own SPNEGO, the token on the serving thread, a buffer that fits | Had it, the baseline and `token` |
@@ -285,7 +286,7 @@ Counts are from the development machine. "Adopted" means a candidate of this rou
 | A first read right after the accept | Had it since the baseline. A new socket counts as readable |
 | Log lines written in one place | Had it. A line is one `write` from the loop, and a tunnel has one |
 | Random bytes from the kernel, one `getrandom` for a token | Had it: 1.02 calls for a tunnel |
-| The last ACK of the handshake leaves with the first data | **Adopted** as `quickack`. No gain, one call more. It avoids a reset by the kernel |
+| The last ACK of the handshake leaves with the first data | Tried as `quickack`. No gain, one call more. Not kept |
 | Set up tunnels in the loop, a way for plain CONNECT without a general parser | Had it since the baseline. `pattern` leaves CONNECT to the parser, whose share of S2 is 4 % of the instructions, together with the writer |
 | **Start** | |
 | The key of the password from OpenSSL, single steps of SHA-1, in a keytab in memory | Had it, `key` |
@@ -327,7 +328,7 @@ What Goose lacks, compared with other languages:
 - The hub is copied in and out as a whole under its mutex. Most requests need three fields of it.
 - `SSL_MODE_RELEASE_BUFFERS` for idle tunnels over TLS.
 - Each step copies the connection and its frame, about 1.2 KB, in and out.
-- `-march` and profile-guided builds through the C compiler.
+- `-march` through the C compiler.
 
 ## Known weaknesses
 
