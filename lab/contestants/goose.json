@@ -2,7 +2,7 @@
   "name": "goose",
   "dir": "ports/goose",
   "build": {
-    "release": "\"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose",
+    "release": "CCC_OVERRIDE_OPTIONS=\"# +-fprofile-use=$PWD/goose.profdata +-mllvm +-static-func-full-module-prefix=false\" \"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose",
     "dev": "\"$HOME/.local/share/goose-toolchain/939062aa/bin/goose\" build --debug --cc /usr/bin/clang-20 --stack-reserve 16M -o \"$OUT\" src/main.goose"
   },
   "env": {
