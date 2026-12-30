@@ -71,6 +71,7 @@ func startServeForTest(t *testing.T, cfg Config, drainTimeout time.Duration) (ad
 	t.Cleanup(func() {
 		shutdown()
 		_ = ln.Close()
+		waitServe(t, servedCh, drainTimeout+rawIOTimeout) // its last lines must not reach the log of the next test
 	})
 	return ln.Addr().String(), shutdown, servedCh
 }
