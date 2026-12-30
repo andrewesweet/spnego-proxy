@@ -43,6 +43,8 @@ def slow_client(work, use):
     big = os.urandom(size)
 
     def get(c, head):
+        if head.startswith("POST"):
+            c.recv(200000, socket.MSG_WAITALL)
         c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + big)
 
     def most(c, enough=None):
@@ -71,6 +73,12 @@ def slow_client(work, use):
     # One piece of the last write may stand above the limit.
     assert 0 < response <= 131072 + 65536, f"for a response: {response}"
     assert whole(c)
+    c.sendall(b"POST http://far.test/ HTTP/1.1\r\nHost: x\r\nContent-Length: 200000\r\n\r\n")
+    time.sleep(0.1)
+    c.sendall(bytes(200000))
+    response = most(c)
+    assert 0 < response <= 131072 + 65536, f"for a response to an upload: {response}"
+    assert whole(c)
     # A tunnel on a fresh connection, and one after a large response.
     c.sendall(b"CONNECT far.test:443 HTTP/1.1\r\nHost: far.test:443\r\n\r\n")
     for name, t in [("fresh", p.connect()), ("kept", c)]:
@@ -80,6 +88,60 @@ def slow_client(work, use):
         t.close()
     p.stop()
     print(f"  waiting in the kernel: {response} bytes for a response, more than 400000 for a tunnel")
+
+
+def late_reader(work, use):
+    """The client reads nothing until a large request has left after the one before it."""
+    kdc = Kdc(work)
+    piece = os.urandom(32768)
+    post = b"POST http://far.test/last HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n"
+
+    def serve(c):
+        with c, c.makefile("rb") as sent:
+            while line := sent.readline():
+                size = 0
+                while (field := sent.readline()) != b"\r\n":
+                    if field.lower().startswith(b"content-length:"):
+                        size = int(field[15:])
+                while size:
+                    size -= len(sent.read(min(size, 1 << 20)))
+                if b"/last" in line:
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    continue
+                pieces = int(line.split()[1].split(b"/")[-1])
+                if b"/chunked/" in line:
+                    c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    for _ in range(pieces):
+                        c.sendall(b"8000\r\n" + piece + b"\r\n")
+                    c.sendall(b"0\r\n\r\n")
+                else:
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % (pieces * len(piece)))
+                    for _ in range(pieces):
+                        c.sendall(piece)
+
+    up = Upstream()
+    up.socket, up.port = lab.listener("127.0.0.1", 0, serve)
+    p = Proxy(use["plain"], kdc, up)
+    for form in ["sized", "chunked"]:
+        for size in [512, 1024, 2048]:
+            for body in [0, 200000]:
+                name = f"{size} KiB, {form}, after a body of {body} bytes"
+                url = b"http://far.test/%s/%d" % (form.encode(), size // 32)
+                first = b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % (url, body) + bytes(body)
+                c = p.client(3)
+                c.sendall(first if body else b"GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % url)
+                time.sleep(0.05)
+                try:
+                    c.sendall(post % (16 << 20) + bytes(16 << 20))
+                except TimeoutError:
+                    raise AssertionError(f"the client waits for the proxy, and the proxy for the client: {name}") from None
+                got = b""
+                while not got.endswith(b"\r\n\r\nok"):
+                    got += c.recv(1 << 20)
+                assert got.count(b"HTTP/1.1 200") == 2 and len(got) > size << 10, name
+                c.close()
+    p.stop()
+    print("  answers of 512 KiB to 2 MiB before an upload of 16 MiB that ends before the first read")
 
 
 # ---- STD-N1
@@ -1240,7 +1302,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
-    "slow-client": slow_client, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close,
+    "slow-client": slow_client, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
     "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "last-word": last_word, "calls": calls,
     "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,
