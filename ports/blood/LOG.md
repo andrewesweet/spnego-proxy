@@ -1817,3 +1817,39 @@ the pattern in `read_answer` was new and had none.
 
 Seven planted faults, among them no short way for answers, none for requests, no login by key and
 no relay. All fail a test now.
+
+## 30 December: a client that sends before it reads
+
+The review of the Go port found a fault that the bound for slow clients can bring, and Blood had
+it since round five. A client sends a request and then a large one on the same connection. It reads
+nothing until all of that has gone. Without the bound the first answer fits into the sockets. With
+it the proxy waited for the client, the client for the proxy, and no limit ended that.
+
+Each case has a `Content-Length` and a chunked answer, sent at once and with pauses. The client
+sends 16 MiB and reads after that. In the first two rows it does so at once or one second after its
+first request.
+
+| Case | Answer | Round four | Round six | Repaired |
+| --- | --- | --- | --- | --- |
+| GET, then a large POST | 512 KiB, 1 and 2 MiB | 24 of 24 | 0 of 24 | 24 of 24 |
+| POST of 1,000 bytes, then a large POST | the same | 24 of 24 | 0 of 24 | 24 of 24 |
+| Large POST, the server answers beside the body | the same | 12 of 12 | 12 of 12 | 12 of 12 |
+| Large POST, the server answers before it reads the body | 512 KiB to 5 MiB | 24 of 24 | 24 of 24 | 24 of 24 |
+| | 6 and 8 MiB | 8 of 8 | 4 of 8 | 8 of 8 |
+| The same after a long answer on the connection | 512 KiB to 8 MiB | 32 of 32 | 32 of 32 | 32 of 32 |
+
+So an answer to a request with a body was bounded too, and its client could hang as well, after the
+body as in the second row and beside it as in the fifth.
+
+The repair: a client that may still send has no bound on its answer. That is one with an unfinished
+body, with bytes that we have read and not used, or with bytes in its socket. The loop needs no
+timer for the last one. epoll reports such a client, and that lifts a bound that stands. The
+time in which the sockets take an answer without a bound does not count for the speed of the client.
+
+The first form of the repair passed all cases that send at once and none that send a second later.
+A client whose answer waits was watched for writing only, so nobody saw its bytes. The test of the event
+loop found that. While a bound stands, the loop now watches the client for reading too.
+
+Three tests were red before: one of the session, one of the event loop with real sockets, and the
+new check of the whole process, `early`. A client that closes its half of the connection
+after its request has no bound either.

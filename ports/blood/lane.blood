@@ -1390,7 +1390,8 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
 }
 
 fn Lane.watch(mut l: Lane, i: u64) -> bool needs { std.sys.Poll, Log } {
-    let reads_client = l.slots[i].session.reads_client()
+    // A client that sends while its answer has a bound ends that bound.
+    let reads_client = l.slots[i].session.reads_client() || l.slots[i].session.is_paced()
     let reads_server = l.slots[i].session.reads_server()
     let connecting = l.slots[i].session.phase is .Dial && l.slots[i].session.server.tls == 0
     let client = watch_wire(mut l.poller, i, mut l.slots[i].session.client, reads_client, false)

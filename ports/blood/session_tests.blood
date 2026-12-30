@@ -1763,3 +1763,38 @@ test "the verdict on an answer follows from its head and its request alone" {
         assert told_as(verdict(h, asked)) == want
     }
 }
+
+test "a client that may still send has no bound on its answer" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for early in ["nothing", "in the kernel", "read", "body", "body refused"] {
+            for from in [HEAD_READ, 2 * HEAD_READ] {
+                let uploads = early.starts_with("body")
+                let request = if uploads { "${UPLOAD_HEAD}Content-Length: 900000\r\n\r\n" } else { GET_ONE.clone() }
+                let s = sent(request, cfg, true)
+                s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+                assert s.drive(cfg, false, 0) is .Nothing
+                s.client.tx.clear()
+                // A slow client has the smallest room from its last answer.
+                if from > HEAD_READ { s.work[0].room = FIRST_ROOM }
+                match early {
+                    "in the kernel" => { s.client.nagged = true },
+                    "read" => s.client.rx.push_str("GET"),
+                    "body refused" => { s.work[0].upload.stopped = true },
+                    _ => (),
+                }
+                takes(mut s, from, 0)
+                assert (s.most_unsent() == 0) == (early != "nothing")
+                for step in 1..12 {
+                    takes(mut s, FIRST_ROOM, step * MS)
+                }
+                s.client.nagged = false
+                s.client.rx.clear()
+                s.work[0].upload.done = true
+                takes(mut s, HEAD_READ, SECOND)
+                // What the sockets took at once says nothing about the speed of the client.
+                if early != "nothing" { assert s.most_down() == FIRST_ROOM }
+            }
+        }
+    }
+}
