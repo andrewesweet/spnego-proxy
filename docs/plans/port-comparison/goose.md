@@ -90,5 +90,6 @@ with 12 blocks, and 0.0055 with 16. So 12 blocks could never show a win.
 2. The version is pinned and installed on the three hosts.
 3. The test above.
 4. Baseline against the contract: all wire demands, native checks and traces. Steps 1 to 4 are done.
-5. Private round, then the shared ideas, then the second round.
+5. Private round, then the shared ideas, then the second round. Finished on 30 December 2026: results of
+   [round one](results-goose-round-one.md) and [round two](results-last-exchange.md).
 6. Final race with four languages, then U7.

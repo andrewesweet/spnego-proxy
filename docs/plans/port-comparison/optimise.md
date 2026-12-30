@@ -5,7 +5,8 @@ threads, so ideas are shared between rounds and each thread goes on until its ga
 implementation for each language still cannot separate the two; the report speaks of these three proxies. The rules
 are the same for all three threads. Round two has a first part of its own, without a race: see
 [round-two.md](round-two.md). [Round six](round-six.md) was the last one for Go, Rust and Blood:
-[results](results-round-six.md), [ideas](ideas-round-six.md). Goose is in its first, see [goose.md](goose.md).
+[results](results-round-six.md), [ideas](ideas-round-six.md). The last exchange of these three and both rounds of
+Goose are finished too: [results](results-last-exchange.md). The final race follows.
 
 ## When a thread stops
 
@@ -90,12 +91,12 @@ kernel, and the layout of their data.
 - **An exception needs a decision of the operator,** case by case. The thread shows with a small program that the
   language cannot do it. An exception holds no protocol logic, and the report gives its lines and its reason.
 
-| Port | State on 29 December 2026 |
+| Port | State on 30 December 2026 |
 |---|---|
 | Go | No C on Linux. The macOS program has a small C file for Apple's Kerberos, and it does not race. |
 | Rust | No C. It declares the functions and structures of MIT Kerberos in Rust. |
-| Blood | `krb5_shim.c`, 791 lines, with KDC exchange, DNS lookup and token building. It moves to Blood after round five. |
-| Goose | Not started. Its standard library has no sockets, so it will need an exception; the go/no-go test shows which. |
+| Blood | No C since round six. It had 791 lines, with KDC exchange, DNS lookup and token building. |
+| Goose | No C. It binds the functions of the system and of the libraries by name. |
 
 ## Sharing one machine
 
