@@ -160,7 +160,8 @@ The copy path takes 64 KiB at a time and HTTP reads ahead by at most 16 KiB.
 For a slow client of a large answer the kernel holds little as well. The proxy starts with room for 128 KiB in the socket of the client
 (`TCP_NOTSENT_LOWAT`). The room doubles while the client takes it quickly, and above 256 KiB there is no bound. While the room is at its
 smallest, the receive buffer on the side of the server does not grow. That needs Linux 5.14 (`SO_BUF_LOCK`). On an older kernel it may grow to
-several MiB for each slow client. Bodies that are sent on in chunks, uploads and tunnels do not have this bound.
+several MiB for each slow client. Bodies that are sent on in chunks, uploads,
+tunnels and answers that begin before the request is complete do not have this bound.
 
 ### Timeouts and drain
 

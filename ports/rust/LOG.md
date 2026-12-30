@@ -1613,3 +1613,95 @@ These ideas stay out, because they make the code longer and rule out no real mis
 The facts for everybody: the floor, the changing field and the check of the 2xx header section come from this port or were tested here. One task
 accepts all waiting clients in step with the other tasks of its thread, and conform has a case with 600 busy tunnels, which passes with one and
 with two workers.
+
+## The last exchange, 30 December 2026
+
+Ideas of round six and of Goose's first round. One goes in, as a repair, and nothing is worth a race. S2 is first, because this port needed the most
+CPU there on two cores.
+
+### What a tunnel costs
+
+**Calls.** Counted in S2 with 300 tunnels a second on one core. Goose has 33 calls, and this port 44.4:
+
+| Calls | What for |
+| ---: | --- |
+| 8.0 `epoll_wait` | the wake-ups. Some of them only repeat what a read has already found |
+| 10.5 `recvfrom`, `recvmsg`, `sendto` | both heads, the agreement, 64 bytes each way and both ends. 0.5 of them find nothing |
+| 5 `socket`, `connect`, `epoll_ctl`, `getsockopt`, `setsockopt` | the connection to the upstream, its error, and no separate acknowledgement |
+| 5 `setsockopt` | no delay, three for keep-alive, and the count of unread bytes. A dialled socket has no listener to inherit them from |
+| 4 `setsockopt` | a tunnel that breaks ends with a reset and not like a complete one (`SO_LINGER`), on and off for both sockets |
+| 6 `shutdown`, `epoll_ctl`, `close` | the end of both sockets |
+| 3 `accept4`, `poll`, `epoll_ctl` | the client's connection, and whether anybody else waits |
+| 2 `getrandom` | subkey with sequence number, and the confounder of libkrb5 |
+| 1 `write` | the log record |
+
+On two cores there are three more `write`, which wake the other thread.
+
+**What less would bring.** Two rough programs, against the end of round six, in turns of 100 ms on the development machine:
+
+| Program | CPU for each tunnel |
+| --- | --- |
+| No `getsockopt` after `connect`, no `shutdown` for the last end, no read that finds nothing | 0.989 [0.983, 0.998] and 1.000 [0.977, 1.022] |
+| The same without the four calls for the reset | 0.976 [0.934, 0.999] |
+
+The second one breaks TUNNEL rules and is only a bound. Both are below the 3 % that a race asks for, so neither goes in.
+
+**Instructions.** 104,000 for a tunnel under callgrind. 16,400 of them are one `rep stosb` over 16 KiB, which callgrind counts for each byte. The token takes
+32,900, and 23,800 of these are the encryption in libkrb5. **The keys that Kerberos derives from the session key are kept with the ticket:** one
+`krb5_key` lives as long as the ticket, and to find the derived key in it takes 203 instructions. Only a sixth of the CPU of a tunnel is spent
+outside the kernel.
+
+### Answers to the ideas of Goose's first round
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Head and content in one call, and a receive that comes back short ends the reading | had it | 6.0 calls for a request of S1: 2 `recvfrom`, 2 `sendto`, 1.95 `epoll_wait`. One of the `recvfrom` is the look at a kept connection |
+| Accepted sockets inherit their options | had it | round five |
+| No call asks for what epoll has told, and the last end is left to `close` | tried without a gain | the first rough program above |
+| `splice` for bodies, through pipes that are opened on demand | had it | pipes of 1 MiB since round three |
+| Smaller slots for connections | had it, in another form | the resting table. 7.4 MiB with 1,600 tunnels, the least of the four |
+| The ticket is prepared once, with the derived keys | had it | above, and round two |
+| The key of the password from OpenSSL, in a keytab in memory | had it | aws-lc, round five |
+| One pass over a field line, field names as numbers, the date once a second | had it, in another form | the pattern with gaps compares the head as a whole |
+| `TCP_NOTSENT_LOWAT` for every client, and a tunnel with bulk data ends it | had it, in another form | round six. Every tunnel begins without it here |
+
+The traps of that list:
+
+- **The end of a connection behind a short receive.** The proxy looks at a kept connection before each request
+  (`an_upstream_that_closed_meanwhile_is_dialled_again`).
+- **A refused CONNECT whose body breaks.** It returns an error, and only an agreement opens a tunnel.
+- **A KDC that names another realm.** It cannot meet a key for the old name, because the login ends first: the second request counts as the proof.
+  A test KDC with `canonicalize = true` got two requests, and then the login failed with "additional password proof refused". So this port does not
+  follow a login to another realm. The contract leaves that free.
+- **The order of the encryption types.** The key is made only for the type that the request named first (`key::wanted`).
+- **The end of the ticket.** Each token asks for it first (`mint`), so a request that has waited gets no token from an expired ticket.
+
+### Answers to the ideas of round six
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Ask the socket once, after 256 KiB, how much is unsent (Go) | not adopted | the buffers are full by then. S6 is at 26 MiB here and at 87 there |
+| **No bound for an answer to a request whose body is still on its way (Go)** | **adopted** | below |
+| The key that proves the login also opens the reply (Go) | had it | it stays in the keytab until the login ends, and `key::answers` says if it fits |
+| The key of the password with single steps of SHA-1 (Blood) | had it | aws-lc |
+| The pattern with gaps, for requests and answers (Blood) | had it for requests | its answer is read in one pass on the short way |
+| No look at an idle connection, loops before other tasks, fewer libraries (Blood) | not adopted | ruled out by a count there. The look is what finds a closed connection |
+| `poll` before `accept` (Go) | had it | round five |
+| Wipe the key of the password on every way out | had it | the key and the password wipe themselves, and the keytab is closed by its `Drop`. A typed or piped password stays in memory anyway |
+| A test has to count that the short way was taken (Blood) | had it | without the pattern `a_request_that_went_out_in_part_is_finished_and_never_repeated` fails |
+| A linear value spreads to its holders (Blood) | not practical | Rust has no linear values |
+
+The other forms of the bound, the held buffer and its traps came from this port.
+
+**The answer that comes during the upload.** A server may answer before it has read the request, and a client may read nothing until it has sent all of
+it. Then the buffers on the way have to take the whole answer. The test sends 24 MiB up:
+
+| | Largest answer that passed |
+| --- | --- |
+| Without a proxy | 3 MiB |
+| Round five | 8 MiB, the largest that was tried |
+| Round six | 3 MiB |
+| Now | 8 MiB, the largest that was tried |
+
+So round six was no worse than no proxy, but it had taken something away. Now an answer has the bound only when the request is complete, and a bound from
+an earlier answer on the connection comes off (`an_answer_that_comes_during_the_upload_has_no_bound`).
