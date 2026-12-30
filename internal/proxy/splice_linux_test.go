@@ -81,11 +81,17 @@ func TestPipeWithBytesIsNoSparePipe(t *testing.T) {
 		}
 		defer out.Close() //nolint:errcheck // nobody reads it
 		defer in.Close()  //nolint:errcheck // nobody reads it
-		if _, err := in.WriteString("less room than a full pipe needs"); err != nil {
-			t.Fatal(err)
-		}
 		raw, err := in.SyscallConn()
 		if err != nil {
+			t.Fatal(err)
+		}
+		// Room for two pages, of which the first byte takes one.
+		if err := raw.Control(func(fd uintptr) {
+			_, _, _ = syscall.Syscall(syscall.SYS_FCNTL, fd, fSetPipeSize, uintptr(2*os.Getpagesize()))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := in.WriteString("x"); err != nil {
 			t.Fatal(err)
 		}
 		s := newSplicer(raw, raw)
