@@ -31,14 +31,7 @@ func relayResponse(conn net.Conn, resp *http.Response, server *responseConn) err
 	if armed {
 		_ = tc.SetLinger(0)
 	}
-	out := newResponseBuffer(conn)
-	server.beforeWait = out.flush
-	err := resp.Write(out)
-	server.beforeWait = nil
-	if ferr := out.flush(); err == nil {
-		err = ferr
-	}
-	out.release()
+	err := server.writeBuffered(conn, resp.Write)
 	if tcp && err != nil && endsWithConnection {
 		resetConn(tc)
 	} else if armed {
