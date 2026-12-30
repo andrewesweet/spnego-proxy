@@ -13,27 +13,27 @@ func TestLoopWaitDecision(t *testing.T) {
 	next := func(w *ownWait, waited bool, n int) bool {
 		return w.next(waited, n, new(time.Time))
 	}
-	if w := (&ownWait{useful: true}); !next(w, false, 1) || !next(w, true, 1) {
-		t.Error("no wait after a plain request")
+	if w := (&ownWait{}); !next(w, false, 1) || !next(w, true, 1) {
+		t.Error("no wait after an event")
 	}
-	if w := (&ownWait{}); next(w, false, 1) {
-		t.Error("a wait after an event of a tunnel")
+	if w := (&ownWait{newClient: true}); next(w, false, 1) || !next(w, false, 1) {
+		t.Error("a new client does not end the wait, or ends more than one")
 	}
-	if w := (&ownWait{useful: true, never: true}); next(w, false, 1) {
+	if w := (&ownWait{never: true}); next(w, false, 1) {
 		t.Error("a wait without the system call")
 	}
 	begun := time.Now().Add(-ownWaitTotal)
-	if w := (&ownWait{useful: true}); w.next(true, 1, &begun) {
+	if w := (&ownWait{}); w.next(true, 1, &begun) {
 		t.Error("the loop keeps its processor for too long")
 	}
 
 	goroutineClients.Add(1)
-	if w := (&ownWait{useful: true}); next(w, false, 1) {
+	if w := (&ownWait{}); next(w, false, 1) {
 		t.Error("a wait while a goroutine serves a client")
 	}
 	goroutineClients.Add(-1)
 
-	w := &ownWait{useful: true}
+	w := &ownWait{}
 	for _, want := range []int{1, 3, 7, 15, 31, 63, 63} {
 		if next(w, true, 0) {
 			t.Fatal("a second wait right after one in vain")
@@ -61,7 +61,6 @@ func TestLoopWaitsWithoutOthers(t *testing.T) {
 			t.Fatalf("%d loops, want %d", len(loops), n)
 		}
 		for _, l := range loops {
-			l.own.useful = true
 			if waits := l.own.next(false, 1, new(time.Time)); waits != (n == 1) {
 				t.Errorf("with %d loops, one waits: %v", n, waits)
 			}
@@ -138,5 +137,40 @@ func TestHandedBackClientIsCounted(t *testing.T) {
 		if time.Now().After(end) {
 			t.Fatalf("count %d after the client has gone, want 0", goroutineClients.Load())
 		}
+	}
+}
+
+func TestLoopHearsOfANewClient(t *testing.T) {
+	l := newHeldLoop(t)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close() //nolint:errcheck // the test is over
+	onSocketOf(t, listener.(*net.TCPListener), func(fd uintptr) { l.watchListener(int(fd)) })
+	if l.turn(0); l.own.newClient {
+		t.Fatal("a new client before any")
+	}
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close() //nolint:errcheck // the test is over
+	l.own.never = false
+	alone := goroutineClients.Swap(0)
+	defer goroutineClients.Add(alone)
+	if l.turn(0); l.own.missed > 0 {
+		t.Error("the loop waited although there was a new client")
+	}
+}
+
+func onSocketOf(t *testing.T, conn syscall.Conn, call func(fd uintptr)) {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err == nil {
+		err = raw.Control(call)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }

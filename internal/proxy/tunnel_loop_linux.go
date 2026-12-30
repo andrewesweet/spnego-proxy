@@ -341,6 +341,13 @@ func (l *tunnelLoop) control(op int, t *tunnel, side int, events uint32) error {
 	return os.NewSyscallError("epoll_ctl", syscall.EpollCtl(l.ep, op, int(t.loop.fds[side]), &ev))
 }
 
+// watchListener lets a new client end the wait of the loop in its own set. The
+// goroutine that accepts it hears of it from Go's poller.
+func (l *tunnelLoop) watchListener(fd int) {
+	ev := syscall.EpollEvent{Events: epollIn | epollEdge, Fd: -1}
+	_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_ADD, fd, &ev) // without it the client waits a little longer
+}
+
 func (l *loopRun) run() {
 	for {
 		// One call lasts until the deadline. Go's poller keeps an event that
@@ -361,7 +368,12 @@ func (l *loopRun) turn(uintptr) bool {
 		s := l.shared.lock()
 		joined := s.takeJoined()
 		for i := range n {
-			l.batch[i] = s.slots[l.events[i].Fd]
+			l.batch[i] = nil
+			if slot := l.events[i].Fd; slot >= 0 {
+				l.batch[i] = s.slots[slot]
+			} else {
+				l.own.newClient = true
+			}
 		}
 		l.shared.unlock()
 		l.admit(joined)
@@ -382,13 +394,10 @@ func (l *loopRun) turn(uintptr) bool {
 			}
 			switch phase := t.loop.phase.(type) {
 			case *loopSetup:
-				l.own.useful = false
 				l.setUp(t, phase, side, events)
 			case *loopRelay:
-				l.own.useful = true
 				l.serveRelay(t, phase)
 			default:
-				l.own.useful = false
 				l.advance(t)
 			}
 		}

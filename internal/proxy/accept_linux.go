@@ -41,6 +41,9 @@ func newDirectListener(l net.Listener, cfg *Config) *directListener {
 		return nil
 	}
 	_ = tcp.Close() // the socket goes on listening
+	if len(tunnelLoops.all) == 1 {
+		_ = d.raw.Control(func(fd uintptr) { tunnelLoops.all[0].watchListener(int(fd)) })
+	}
 	return d
 }
 

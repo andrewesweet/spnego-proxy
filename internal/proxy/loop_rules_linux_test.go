@@ -17,7 +17,7 @@ func newHeldLoop(t *testing.T) *loopRun {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.file.Close() })
-	return &loopRun{tunnelLoop: l}
+	return &loopRun{tunnelLoop: l, own: ownWait{never: true}}
 }
 
 func (l *loopRun) holdTunnel(t *testing.T, timeout time.Duration) (client, server net.Conn, tun *tunnel) {

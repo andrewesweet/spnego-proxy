@@ -35,7 +35,7 @@ func holdLoop(t *testing.T, cfg Config) *heldLoop {
 		t.Fatal(err)
 	}
 	_ = conn.Close()
-	h := &heldLoop{loopRun: &loopRun{tunnelLoop: l}, client: client, ended: make(chan struct{}, 2)}
+	h := &heldLoop{loopRun: &loopRun{tunnelLoop: l, own: ownWait{never: true}}, client: client, ended: make(chan struct{}, 2)}
 	h.ctx, h.signal = context.WithCancel(t.Context())
 	t.Cleanup(h.signal)
 	if !l.joinClient(h.ctx, socket, &cfg, nil, func() { h.ends++; h.ended <- struct{}{} }) {

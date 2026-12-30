@@ -8,12 +8,12 @@ import (
 
 // For each event below full load Go's poller makes three system calls: it waits
 // for the epoll set of the loop, the loop asks that set, and the poller looks once
-// more. Between plain requests the next event is near, so the loop waits for it in
-// its own set, with one call.
+// more. The next event is often near, so the loop waits for it in its own set, with
+// one call.
 //
 // Meanwhile it holds its processor, and nobody asks Go's poller. So only a loop
 // without others waits, not while a goroutine serves a client, and it goes back to
-// the poller after ownWaitTotal. A new client may wait for the sum of both times.
+// the poller for a new client or after ownWaitTotal.
 const (
 	ownWaitOnce  = 200 * time.Microsecond
 	ownWaitTotal = time.Millisecond
@@ -23,10 +23,10 @@ const (
 )
 
 type ownWait struct {
-	useful bool // the last event was one of a client with plain requests
-	never  bool
-	missed int
-	skip   int // waits to leave out after those in vain
+	newClient bool
+	never     bool
+	missed    int
+	skip      int // waits to leave out after those in vain
 }
 
 // next reports whether the loop waits in its own set after n events. begun is
@@ -40,7 +40,9 @@ func (w *ownWait) next(waited bool, n int, begun *time.Time) bool {
 	case waited:
 		w.missed = 0
 	}
-	if !w.useful || w.never || goroutineClients.Load() > 0 {
+	newClient := w.newClient
+	w.newClient = false
+	if newClient || w.never || goroutineClients.Load() > 0 {
 		return false
 	}
 	if w.skip > 0 {
