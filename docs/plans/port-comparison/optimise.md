@@ -4,8 +4,8 @@ Each language thread makes its own proxy faster and leaner. The exercise asks ab
 threads, so ideas are shared between rounds and each thread goes on until its gains run out. One
 implementation for each language still cannot separate the two; the report speaks of these three proxies. The rules
 are the same for all three threads. Round two has a first part of its own, without a race: see
-[round-two.md](round-two.md). Now: [round six](round-six.md), the last one. The newest results and ideas are those of round five:
-[results](results-round-five.md), [ideas](ideas-round-five.md).
+[round-two.md](round-two.md). [Round six](round-six.md) was the last one for Go, Rust and Blood:
+[results](results-round-six.md), [ideas](ideas-round-six.md). Goose is in its first, see [goose.md](goose.md).
 
 ## When a thread stops
 
@@ -14,7 +14,8 @@ are the same for all three threads. Round two has a first part of its own, witho
   choose ideas. They are never evidence of a gain, because somebody who tries 48 ideas finds some by luck.
 - At least two rounds, because sharing starts in the second. At most six; then the operator decides.
 - A stopped thread starts again when another thread publishes an idea that it has not answered.
-- When all three have stopped, one last exchange lets them adopt shared ideas. It takes no new ones.
+- When Go, Rust and Blood have stopped, one last exchange lets them adopt shared ideas. It takes no new ones. It starts when Goose's first
+  round is closed, and covers that round's ideas and those of round six.
 
 The report shows gain against rounds, ideas and time for each language, and standings after round two,
 when all three have had the same number of rounds.
