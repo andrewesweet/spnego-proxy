@@ -712,3 +712,37 @@ func TestLoopRelayNeedsNoGoroutine(t *testing.T) {
 	exchange(get())
 	waitInLoop(t, client.LocalAddr())
 }
+
+func TestLoopHandsOverAHalfSentRequest(t *testing.T) {
+	client, near := tcpPair(t)
+	server, upstream := tcpPair(t)
+	defer near.Close()     //nolint:errcheck // end of the test
+	defer upstream.Close() //nolint:errcheck // end of the test
+	go func() {
+		if _, err := http.ReadRequest(bufio.NewReader(upstream)); err == nil {
+			_, _ = io.WriteString(upstream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+		}
+	}()
+	s := newClientSession(t.Context(), near, Config{Pseudonym: testPseudonym})
+	s.proxyConn = newResponseConn(newDirectConn(server), 0)
+	r := &loopRelay{s: s}
+	head := []byte("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+	if !rewriteRequest(&s.cfg, head, &r.fast) {
+		t.Fatal("the loop does not take this request")
+	}
+	r.headLen = r.fast.headLen
+	out := *r.fast.out
+	_, _ = s.proxyConn.Write(out[:9])
+	r.toServer = out[9:]
+	if !r.finish() {
+		t.Error("the connection of the client ends")
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, err := io.ReadAll(resp.Body); string(body) != "ok" || err != nil {
+		t.Errorf("got %q, %v", body, err)
+	}
+	_ = resp.Body.Close()
+}

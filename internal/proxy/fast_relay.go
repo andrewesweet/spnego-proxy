@@ -25,8 +25,9 @@ type fastRequest struct {
 	isConnect bool
 }
 
+// Whatever still has to go out counts as a body, even the end of the head.
 func (fr *fastRequest) body(sent bool) *uploadBody {
-	if fr.bodyLen == 0 {
+	if fr.bodyLen == 0 && sent {
 		return nil
 	}
 	return &uploadBody{done: sent}
