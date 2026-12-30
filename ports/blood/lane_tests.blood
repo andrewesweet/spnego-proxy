@@ -477,7 +477,7 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
 
 fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
     needs { TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let (far, near) = tcp_pair() catch { _ => (Wire.new(), Wire.new()) }
+    let (far, near) = tcp_pair() catch { std.sys.IoError { .. } => (Wire.new(), Wire.new()) }
     assert far.is_open() && near.is_open()
     r.l.slots[i].session.server = near
     r.l.slots[i].session.server.serial = r.l.next_serial()
