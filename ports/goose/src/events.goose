@@ -27,12 +27,18 @@ struct Timer { at: i64, slot: i64 }
 extern "libc.so.6" {
     fn get_frame(to: serve::session&, from: u64, n: u64) -> u64 = "memcpy";
     fn put_frame(to: u64, from: const serve::session&, n: u64) -> u64 = "memcpy";
+    fn get_tunnel(to: tunnel::run&, from: u64, n: u64) -> u64 = "memcpy";
+    fn put_tunnel(to: u64, from: const tunnel::run&, n: u64) -> u64 = "memcpy";
 }
 
 let frame_size = size_of_frame();
 fn size_of_frame() -> i64 { let one: serve::session[>..] = [serve::session {}]; return bytes_of(one).len; }
 
+let tunnel_size = size_of_tunnel();
+fn size_of_tunnel() -> i64 { let one: tunnel::run[>..] = [tunnel::run {}]; return bytes_of(one).len; }
+
 var frame = serve::session {};
+var tunnel_frame = tunnel::run {};
 var hub = shared::Hub { .. };
 var timers:    Timer[>..<] = [];
 var free:      i64[>..<]   = [];
@@ -86,9 +92,6 @@ fn arm(k: i64) {
 
 // ---- connections
 
-fn load(k: i64) { conn::get_conn(conn::cur, conn::slot_at(k), conn::conn_size as u64); }
-fn store(k: i64) { conn::put_conn(conn::slot_at(k), conn::cur, conn::conn_size as u64); }
-
 fn run_marker(k: i64) {
     conn::header.running = k as! i32;
     conn::header.hot[conn::CLIENT] = conn::cur.client.fd;
@@ -111,13 +114,32 @@ fn step(k: i64) {
     conn::cur.again = false;
     net::flush(conn::cur.client);
     net::flush(conn::cur.server);
-    get_frame(frame, conn::frame_at(k), frame_size as u64);
-    let more = resume(frame);
+    let more = if conn::desk > 0 { go_on(k) } else { tunnel_on(k) };
     if more && net::relent(conn::cur.client) { conn::cur.again = true; }
-    if more { put_frame(conn::frame_at(k), frame, frame_size as u64); } else { bury(k); }
+    if !more { bury(k); }
     if more { follow_up(k); }
-    store(k);
+    conn::store(k);
     rest_marker();
+}
+
+// The session of a client, or false when it is over. One that ends with a tunnel gives its
+// desk back, and the tunnel goes on with a frame of its own.
+fn go_on(k: i64) -> bool {
+    get_frame(frame, conn::frame_at(k), frame_size as u64);
+    if resume(frame) { put_frame(conn::frame_at(k), frame, frame_size as u64); return true; }
+    if conn::cur.mode != conn::Mode.Tunnel { return false; }
+    tunnel_frame = tunnel::run {};
+    let more = resume(tunnel_frame);
+    conn::leave_desk(k);
+    if more { put_tunnel(conn::frame_at(k), tunnel_frame, tunnel_size as u64); }
+    return more;
+}
+
+fn tunnel_on(k: i64) -> bool {
+    get_tunnel(tunnel_frame, conn::frame_at(k), tunnel_size as u64);
+    let more = resume(tunnel_frame);
+    if more { put_tunnel(conn::frame_at(k), tunnel_frame, tunnel_size as u64); }
+    return more;
 }
 
 fn follow_up(k: i64) {
@@ -136,12 +158,8 @@ fn bury(k: i64) {
     pipe::give(conn::cur.flows[1]);
     conn::close_server();
     conn::close_client();
-    blob::drop(conn::cur.inbox);
-    blob::drop(conn::cur.back);
-    blob::drop(conn::cur.head);
-    blob::drop(conn::cur.route);
     blob::drop(conn::cur.host);
-    blob::drop(conn::cur.peer);
+    conn::leave_desk(k);
     release(conn::cur.place);
     conn::cur.place = conn::Place.None;
     free.push(k);
@@ -162,7 +180,7 @@ fn release(place: conn::Place) {
 fn dispatch(tag: u64, events: u32) {
     let k = (tag >> 32) as i64;
     if k >= conn::header.top { return; }
-    load(k);
+    conn::load(k);
     if conn::cur.place == conn::Place.None { return; }
     if tag == conn::cur.tags[conn::CLIENT] { net::mark(conn::cur.client, events); }
     else if tag == conn::cur.tags[conn::SERVER] { net::mark(conn::cur.server, events); }
@@ -175,7 +193,7 @@ fn dispatch(tag: u64, events: u32) {
 }
 
 fn visit(k: i64) {
-    load(k);
+    conn::load(k);
     if conn::cur.place != conn::Place.None { step(k); }
 }
 
@@ -239,7 +257,7 @@ fn refused(e: i32, room: Room) {
 fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     if hub.retry_after != 0 { shared::with(hub) { hub.retry_after = 0; hub.retry_at = 0; }; }
     let k = if free.len > 0 { free.pop() } else { conn::header.top as i64 };
-    load(k);
+    conn::load(k);
     let seq = conn::cur.seq;
     conn::cur = conn::fresh();
     conn::cur.seq = seq;
@@ -252,9 +270,10 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
     run_marker(k);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, fd, sys::EPOLL_CTL_ADD);
+    conn::take_desk(k);
     let start = serve::session {};
     put_frame(conn::frame_at(k), start, frame_size as u64);
-    store(k);
+    conn::store(k);
     step(k);
 }
 
@@ -278,7 +297,7 @@ fn woken() {
     }
     sleepers.clear();
     for k in batch {
-        load(k);
+        conn::load(k);
         conn::cur.listed = false;
         if conn::cur.place != conn::Place.None { step(k); }
     }
@@ -296,12 +315,12 @@ fn run_timers() {
     let now = clock_ns();
     while timers.len > 0 && timers[0].at <= now {
         let t = pop_timer();
-        load(t.slot);
+        conn::load(t.slot);
         if conn::cur.place == conn::Place.None || conn::cur.armed != t.at { continue; }
         conn::cur.armed = 0;
         if conn::cur.limit != 0 && conn::cur.limit <= now { step(t.slot); continue; }
         arm(t.slot);
-        store(t.slot);
+        conn::store(t.slot);
     }
     if relisten != 0 && relisten <= now && client::stop_at == 0 { relisten = 0; listen(true); }
 }
@@ -330,12 +349,12 @@ fn end_now() {
 
 fn end_all() {
     for k in conn::header.top {
-        load(k);
+        conn::load(k);
         if conn::cur.place == conn::Place.None { continue; }
         run_marker(k);
         end_now();
         bury(k);
-        store(k);
+        conn::store(k);
         rest_marker();
     }
 }
@@ -380,18 +399,21 @@ fn adopt() -> i64 {
     sys::check(conn::header.epoll >= 0, "epoll_create1");
     if lost >= 0 {
         for fd in conn::header.hot { if fd >= 0 { sys::close_with_reset(fd); } }
-        load(lost);
+        conn::load(lost);
         let place = conn::cur.place;
         let seq = conn::cur.seq;
         conn::cur = conn::fresh();
         conn::cur.seq = seq + 1024;
-        store(lost);
+        conn::store(lost);
+        conn::seat(lost, 0);
         if place != conn::Place.None { release(place); }
     }
     rest_marker();
-    var used: bool[conn::PIPES] = [false; conn::PIPES];
+    var used:  bool[conn::PIPES] = [false; conn::PIPES];
+    var taken: i64[>..]          = [];
     for k in conn::header.top {
-        load(k);
+        conn::load(k);
+        if conn::desk > 0 { taken.push(conn::desk); conn::desk_top = max(conn::desk_top, conn::desk); }
         if conn::cur.place == conn::Place.None { free.push(k); continue; }
         live += 1;
         for f in conn::cur.flows { if f.pipe >= 0 { used[f.pipe] = true; } }
@@ -399,8 +421,9 @@ fn adopt() -> i64 {
         conn::cur.armed = 0;
         watch_again(k);
         ready.push(k);
-        store(k);
+        conn::store(k);
     }
+    for d in conn::desk_top { if position(taken, d + 1) < 0 { conn::desks.push(d + 1); } }
     for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::free.push(p); } }
     return lost;
 }
@@ -410,7 +433,7 @@ fn begin(from: i32, memory: u64, wake: i32) {
     conn::memory = memory;
     net::make_room();
     conn::wake_fd = wake;
-    assert(frame_size <= conn::ROOM);
+    assert(frame_size <= conn::ROOM && tunnel_size <= conn::NOOK);
     conn::get_header(conn::header, memory, conn::header_size as u64);
     ticket::create();
     adopt();

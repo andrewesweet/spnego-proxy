@@ -340,7 +340,8 @@ coro fn connect() {
         client::linger(conn::DRAIN);
         return;
     }
-    if conn::cur.mode == conn::Mode.Plain { run(); return; }
+    // The tunnel itself does not need the desk.
+    if conn::cur.mode == conn::Mode.Plain { conn::cur.mode = conn::Mode.Tunnel; return; }
     // The body that came with the head may have broken the refusal already.
     if conn::cur.mode == conn::Mode.Refusal {
         conn::cur.marks[1] = conn::cur.client.passed;
