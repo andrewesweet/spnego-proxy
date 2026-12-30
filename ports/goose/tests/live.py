@@ -1115,8 +1115,9 @@ class Flood:
 
     def send(self):
         while not self.over:
-            self.c.sendall(self.block(self.sent))
+            # Counted first, or else the receiver may stop before the last block is back.
             self.sent += 1
+            self.c.sendall(self.block(self.sent - 1))
 
     def receive(self):
         rest = b""
