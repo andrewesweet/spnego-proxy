@@ -844,7 +844,7 @@ def early(tmp):
             if b"chunked" in path:
                 c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"%x\r\n" % size + bytes(size) + b"\r\n0\r\n\r\n")
             else:
-                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size + bytes(size))
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n%s\r\n" % (size, b"Connection: close\r\n" if b"place" in path else b"") + bytes(size))
             if b"first" in path:
                 read_exact(c, length)
 
@@ -859,16 +859,18 @@ def early(tmp):
             threading.Thread(target=serve_quietly, args=(ls.accept()[0],), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
-    port, hasty_port = free_port(), free_port()
-    p, hasty = [subprocess.Popen([binary, "-addr", f"127.0.0.1:{at_port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
+    port, hasty_port, narrow_port = free_port(), free_port(), free_port()
+    p, hasty, narrow = [subprocess.Popen([binary, "-addr", f"127.0.0.1:{at_port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
                                   "-config", tmp + "/krb5.conf", "-password-file", tmp + "/password", "-noproxy", "*",
-                                  "-response-timeout", limit], stderr=subprocess.PIPE)
-                for at_port, limit in [(port, "5m"), (hasty_port, "2s")]]
+                                  *more], stderr=subprocess.PIPE)
+                for at_port, more in [(port, []), (hasty_port, ["-response-timeout", "2s"]), (narrow_port, ["-max-conns", "1"])]]
 
     def read_line(s):
         line = b""
         while not line.endswith(b"\r\n"):
-            line += s.recv(1)
+            byte = s.recv(1)
+            assert byte, line
+            line += byte
         return line
 
     def request(path, body):
@@ -882,11 +884,12 @@ def early(tmp):
             read_exact(s, chunk + 2)
             got += chunk
         read_exact(s, 2 if b"chunked" in head else size)
-        assert got in (0, size), got
+        assert got == (size if b"chunked" in head else 0), got
 
     try:
         read_until(p.stderr.fileno(), b"listening")
         read_until(hasty.stderr.fileno(), b"listening")
+        read_until(narrow.stderr.fileno(), b"listening")
         for body, pause, urgent in [(0, 0, b""), (1000, 0, b""), (0, 0.5, b""), (1000, 0.5, b""), (0, 0.5, b"!")]:
             for path in ["plain", "chunked"]:
                 s = socket.create_connection(("127.0.0.1", port), 10)
@@ -907,12 +910,33 @@ def early(tmp):
                 waiting[-1].sendall(request("alone", 0))
                 time.sleep(0.5)
             answer(waiting[1], longest)
-            assert time.monotonic() - asked < 15
+            assert time.monotonic() - asked < 11
             answer(waiting[0], longest)
+        # The first client has the only place, and the second one waits for it for 3 s at most.
+        waiting = [socket.create_connection(("127.0.0.1", narrow_port), 20)]
+        waiting[0].sendall(request("place", 0))
+        time.sleep(0.5)
+        waiting.append(socket.create_connection(("127.0.0.1", narrow_port), 20))
+        waiting[1].sendall(request("place", 0))
+        answer(waiting[1])
+        answer(waiting[0])
+        # A proxy that stops owes both answers, and does not wait for a client to give up.
+        waiting = []
+        for _ in range(2):
+            waiting.append(socket.create_connection(("127.0.0.1", port), 20))
+            waiting[-1].sendall(request("alone", 0))
+            time.sleep(0.5)
+        stopped = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        answer(waiting[1], longest)
+        assert time.monotonic() - stopped < 4
+        answer(waiting[0], longest)
+        read_until(p.stderr.fileno(), b"all connections drained")
         print("PASS early: no client waits for a proxy that waits for the client")
     finally:
         p.kill()
         hasty.kill()
+        narrow.kill()
 
 
 def slow(tmp):

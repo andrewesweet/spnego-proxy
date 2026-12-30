@@ -477,12 +477,13 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
 
 fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
     needs { TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let (far, near) = socket_pair()
-    r.l.slots[i].session.server = wire_on(near)
+    let (far, near) = tcp_pair() catch { _ => (Wire.new(), Wire.new()) }
+    assert far.is_open() && near.is_open()
+    r.l.slots[i].session.server = near
     r.l.slots[i].session.server.serial = r.l.next_serial()
     r.l.slots[i].session.server_ready(r.hub.config, 0)
     r.l.serve(r.hub, i, 0)
-    wire_on(far)
+    far
 }
 
 test "a setup with an earlier limit that arrives while the loop sleeps ends at its own limit" {
@@ -1519,6 +1520,7 @@ test "both sockets of a long answer get their limits and lose them with the answ
         let far = r.meet_server(1)
         far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 600000\r\n\r\n")
         far.tx.push_bytes(pattern(600_000))
+        assert Sockets.set_int(far.fd, SOL_SOCKET, SO_SNDBUF, IntOption { value: 16_384 }, 4) == 0
         for _ in 0..RIG_TURNS {
             let _ = flush(mut far)
             r.soon()
@@ -1571,7 +1573,8 @@ test "a client gets the part of a refusal that finds room before the limit" {
             }
             let limit = r.l.due_of(r.hub, 0)
             assert limit == 5 * SECOND
-            assert read_wire(mut r.client)
+            // The kernel frees its room only in whole pieces.
+            for _ in 0..4 { assert read_wire(mut r.client) }
             std.sys.Clock.Test.advance(std.time.Duration { ns: limit.to_i64() })
             r.l.fire_timers(r.hub, limit)
             assert r.is_live() && r.l.slots[0].session.client.passed > before
@@ -1882,7 +1885,7 @@ test "only a request that is still on its way moves the response clock" {
 }
 
 test "the limit on an answer goes if its client sends the next request or takes nothing for ten seconds" {
-    for way in ["sends", "takes nothing"] {
+    for way in ["sends", "takes nothing", "others wait", "the proxy stops"] {
         provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
             let (client, guest) = tcp_pair()?
             let r = new_rig()?
@@ -1906,7 +1909,11 @@ test "the limit on an answer goes if its client sends the next request or takes 
             r.l.serve(r.hub, 1, 0)
             assert is_held(r.l.slots[1].session.server.fd)
             let before = far.waiting()
-            if way == "sends" { say(mut client, GET_TWO) } else {
+            if way == "sends" { say(mut client, GET_TWO) } else if way == "the proxy stops" {
+                r.hub.stop()
+                r.l.wake(r.hub, 0)
+            } else {
+                if way == "others wait" { let _ = r.hub.extra.fetch_add(1, .SeqCst) }
                 let looks: u64 = 0
                 while unsent_limit(fd) > 0 && looks < 10 {
                     looks += 1
@@ -1915,7 +1922,8 @@ test "the limit on an answer goes if its client sends the next request or takes 
                     if r.l.slots[1].session.work[0].quiet_looks == 2 { assert r.l.slots[1].session.work[0].client_look.left == (unacknowledged(fd) ?? 0) }
                 }
                 // The kernel may still move some bytes at first.
-                assert looks >= 6 && looks < 10
+                assert if way == "others wait" { looks == 1 } else { looks == 5 || looks == 6 }
+                if way == "others wait" { let _ = r.hub.extra.fetch_sub(1, .SeqCst) }
             }
             for _ in 0..RIG_TURNS {
                 r.soon()

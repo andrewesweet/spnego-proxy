@@ -1379,6 +1379,7 @@ test "the server's room stays small for a slow client and grows if the proxy wai
         s.client.tx.clear()
         assert s.new_hold() is .None
         s.wrote(nothing, 50 * MS)
+        s.wrote(nothing, 51 * MS - 1)
         s.server_sent(51 * MS)
         assert s.new_hold() is .Some(on) && !on
         s.wrote(nothing, 60 * MS)
@@ -1852,10 +1853,10 @@ test "the verdict on an answer follows from its head and its request alone" {
 test "a client that may still send has no bound on its answer" {
     let cfg = test_config("")
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
-        for early in ["nothing", "in the kernel", "read", "body", "body refused"] {
+        for early in ["nothing", "in the kernel", "read", "body", "body in chunks", "body refused"] {
             for from in [HEAD_READ, 2 * HEAD_READ] {
                 let uploads = early.starts_with("body")
-                let request = if uploads { "${UPLOAD_HEAD}Content-Length: 900000\r\n\r\n" } else { GET_ONE.clone() }
+                let request = if early == "body in chunks" { "${UPLOAD_HEAD}Transfer-Encoding: chunked\r\n\r\n5\r\nab" } else if uploads { "${UPLOAD_HEAD}Content-Length: 900000\r\n\r\n" } else { GET_ONE.clone() }
                 let s = sent(request, cfg, true)
                 s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
                 assert s.drive(cfg, false, 0) is .Nothing
@@ -1894,7 +1895,7 @@ test "a client that takes nothing for ten seconds loses the bound on this answer
         s.client.tx.clear()
         takes(mut s, HEAD_READ, 0)
         s.wrote(Taken { server: false, client: false }, 0)
-        assert s.is_paced() && s.deadline(cfg) == .Some(100 * SECOND) && s.client_look_due(cfg) == NEVER
+        assert s.is_paced() && s.deadline(cfg) == .Some(100 * SECOND) && s.client_look_due() == NEVER
         s.server.rx.resize(FIRST_ROOM, 'x')
         assert s.drive(cfg, false, 0) is .Nothing
         s.wrote(Taken { server: false, client: false }, 0)
@@ -1906,20 +1907,20 @@ test "a client that takes nothing for ten seconds loses the bound on this answer
         for step in 0..40 {
             now += CLIENT_LOOK
             assert s.deadline(cfg) == .Some(now)
-            s.looked_at_client(900_000 - step / 5, now)
+            s.looked_at_client(900_000 - step / 4, false, now)
             s.wrote(Taken { server: false, client: false }, now)
             assert s.is_paced()
         }
         // A write shows it as well.
         s.client.sent += 1
         s.wrote(Taken { server: false, client: true }, now)
-        assert !s.reads_server() && s.client_look_due(cfg) == NEVER
+        assert !s.reads_server() && s.client_look_due() == NEVER
         s.wrote(Taken { server: false, client: false }, now)
         // Then it takes nothing.
-        for _ in 0..6 {
+        for _ in 0..5 {
             assert s.is_paced() && !s.reads_server()
             now += CLIENT_LOOK
-            s.looked_at_client(1, now)
+            s.looked_at_client(1, false, now)
             s.wrote(Taken { server: false, client: false }, now)
         }
         assert now <= 40 * CLIENT_LOOK + 10 * SECOND
@@ -1949,30 +1950,95 @@ test "a client that takes nothing for ten seconds loses the bound on this answer
     }
 }
 
-test "the bound goes before another request to the same server is too late" {
-    let all: Vec<(u64, u64)> = [(SECOND, 0), (0, SECOND), (100 * SECOND, SECOND), (20 * SECOND, 100 * SECOND), (1, 0)]
-    for (answer, tunnel) in all {
+/// An answer whose client leaves no room, seen by the loop at 0.
+fn stalled(cfg: Config) -> Session needs { Log, std.sys.Random, std.sys.Clock } {
+    let s = sent(GET_ONE, cfg, true)
+    s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n")
+    assert s.drive(cfg, false, 0) is .Nothing
+    s.client.tx.clear()
+    takes(mut s, HEAD_READ, 0)
+    s.server.rx.resize(FIRST_ROOM, 'x')
+    assert s.drive(cfg, false, 0) is .Nothing
+    s.wrote(Taken { server: false, client: false }, 0)
+    s
+}
+
+test "no answer waits for a slow client if another could come too late or the proxy stops" {
+    let minute = 60 * SECOND
+    let all: Vec<(u64, u64, bool)> = [
+        (minute, 0, true)
+        (0, minute, true)
+        (0, 0, true)
+        (minute - 1, 0, false)
+        (0, minute - 1, false)
+        (minute, minute - 1, false)
+        (minute - 1, minute, false)
+    ]
+    for (answer, tunnel, waits) in all {
         let cfg = test_config("")
         cfg.response_timeout = Timeout.of(answer)
         cfg.tunnel_setup_timeout = Timeout.of(tunnel)
         provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
-            let s = sent(GET_ONE, cfg, true)
-            s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3000000\r\n\r\n")
-            assert s.drive(cfg, false, 0) is .Nothing
-            s.client.tx.clear()
-            takes(mut s, HEAD_READ, 0)
-            s.server.rx.resize(FIRST_ROOM, 'x')
-            assert s.drive(cfg, false, 0) is .Nothing
-            s.wrote(Taken { server: false, client: false }, 0)
-            let now: u64 = 0
-            let looks: u64 = 0
-            while s.is_paced() {
-                now = s.client_look_due(cfg)
-                looks += 1
-                s.looked_at_client(1, now)
-            }
-            let shortest = std.num.min(Timeout.of(answer).after(0), Timeout.of(tunnel).after(0))
-            assert looks == 6 && now <= shortest / 2
+            let s = stalled(cfg)
+            assert s.reads_server() == !waits && (s.most_unsent() == 0) == !waits
+            assert s.new_hold() is .Some(_) == waits && (s.client_look_due() == NEVER) == !waits
+            assert s.drive(cfg, true, SECOND) is .Nothing
+            s.wrote(Taken { server: false, client: false }, SECOND)
+            assert s.reads_server() && s.most_unsent() == 0 && s.client_look_due() == NEVER
+            assert s.new_hold() is .Some(_) == waits
         }
+    }
+}
+
+test "the body of a refused CONNECT has no bound" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(CONNECT_A, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 403 Forbidden\r\nContent-Length: 3000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        takes(mut s, HEAD_READ, 0)
+        assert s.phase is .Exchange && s.answered && !s.is_paced() && s.most_unsent() == 0
+    }
+}
+
+test "a look at a client that takes nothing ends its bound within ten seconds, or at once if others wait" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let nothing = Taken { server: false, client: false }
+        for writes in [false, true] {
+            let s = stalled(cfg)
+            let now = s.client_look_due()
+            s.looked_at_client(1, false, now)
+            // The last bytes that the client took may show only now.
+            s.wrote(Taken { server: false, client: writes }, now)
+            s.wrote(nothing, now)
+            while s.is_paced() {
+                now = s.client_look_due()
+                s.looked_at_client(1, false, now)
+                s.wrote(nothing, now)
+            }
+            assert now >= 5 * SECOND && now <= 10 * SECOND
+        }
+        let s = stalled(cfg)
+        s.looked_at_client(1, true, CLIENT_LOOK)
+        assert !s.is_paced() && s.reads_server()
+    }
+}
+
+test "the server gets its whole time again if a look finds room for the client" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = stalled(cfg)
+        let now: u64 = 0
+        for step in 0..300 {
+            now += CLIENT_LOOK
+            s.looked_at_client(900_000 - step, false, now)
+            s.wrote(Taken { server: false, client: false }, now)
+        }
+        let _ = drain(mut s.client)
+        s.wrote(Taken { server: false, client: true }, now)
+        assert s.is_paced() && s.reads_server() && now > 300 * SECOND
+        assert s.deadline(cfg) == .Some(now + 300 * SECOND)
     }
 }

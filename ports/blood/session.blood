@@ -9,7 +9,9 @@ const LONG_WAIT: u64 = 1_000_000
 const CLIENT_LOOK: u64 = 1_500_000_000
 /// A client that took nothing between so many looks may wait for something that the bound on its
 /// answer holds up, such as another answer of the same server.
-const MOST_QUIET_LOOKS: u8 = 5
+const MOST_QUIET_LOOKS: u8 = 4
+/// With a shorter limit another answer could come too late before the bound goes.
+const SHORTEST_LIMIT: u64 = 60 * SECOND
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -39,6 +41,11 @@ pub struct Config {
     pub secure: Secure = Secure {}
     pub forwarded: bool = false
     pub x_forwarded_for: bool = false
+}
+
+/// Whether the answers of this program may wait for a slow client.
+fn Config.has_time(cfg: Config) -> bool {
+    std.num.min(cfg.response_timeout.after(0), cfg.tunnel_setup_timeout.after(0)) >= SHORTEST_LIMIT
 }
 
 pub struct Wire {
@@ -240,6 +247,8 @@ pub struct Session {
     invited: bool = false
     keep: bool = false
     stopping: bool = false
+    /// No answer may wait for a slow client.
+    hurried: bool = false
     interim: bool = false
     above: bool = false
     connect_head: bool = false
@@ -283,6 +292,7 @@ enum Turn {
 
 pub fn Session.drive(mut s: Session, cfg: Config, stopping: bool, now: u64) -> Need needs { Log, std.sys.Clock } {
     s.stopping = stopping
+    s.hurried = stopping || !cfg.has_time()
     loop {
         let turn: Turn = match s.phase {
             .Head => s.on_head(cfg, stopping, now),
@@ -350,12 +360,13 @@ pub fn Session.most_down(s: Session) -> u64 {
     if s.is_paced() { s.work[0].room } else { s.most_up() }
 }
 
+/// A refused CONNECT has a short limit of its own instead.
 pub fn Session.is_paced(s: Session) -> bool {
     s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD &&
-        !s.work[0].unbound && !s.client_may_send()
+        !s.work[0].unbound && !s.hurried && !s.client_may_send() && !s.is_connect()
 }
 
-/// Such a client may read nothing before it has sent everything. A bound on its answer could then
+/// A client may read nothing before it has sent everything. A bound on its answer could then
 /// leave the client and the proxy waiting for each other.
 fn Session.client_may_send(s: Session) -> bool {
     s.client.nagged || !s.client.rx.is_empty() || !s.work[0].upload.done
@@ -425,31 +436,28 @@ fn Session.pace(mut s: Session, now: u64) {
 
 fn Session.note_stall(mut s: Session, moved: bool, now: u64) {
     if s.work.is_empty() { return }
-    // A refused CONNECT has a shorter limit of its own.
-    if moved || !s.is_paced() || s.client_has_room() || s.is_connect() { s.work[0].client_look = Look {} }
+    if moved || !s.is_paced() || s.client_has_room() { s.work[0].client_look = Look {} }
     else if s.work[0].client_look.mark == NEVER {
         s.work[0].client_look = Look { mark: now, left: NEVER }
         s.work[0].quiet_looks = 0
     }
 }
 
-pub fn Session.client_look_due(s: Session, cfg: Config) -> u64 {
-    if !(s.phase is .Exchange) || s.work[0].client_look.mark == NEVER { return NEVER }
-    // The other answer must come before its own limit, and the server has to send the rest of this
-    // one first. So six looks take less than half of the limit.
-    let shortest = std.num.min(cfg.response_timeout.after(0), cfg.tunnel_setup_timeout.after(0))
-    s.work[0].client_look.mark + std.num.min(CLIENT_LOOK, shortest / 16)
+pub fn Session.client_look_due(s: Session) -> u64 {
+    if !(s.phase is .Exchange) || s.work[0].client_look.mark == NEVER { NEVER } else { s.work[0].client_look.mark + CLIENT_LOOK }
 }
 
 /// `left` counts the bytes that the client has not acknowledged. The time of the last write would not
 /// do: the kernel takes more only after a large part has gone, which a slow client may need 30 s for.
-pub fn Session.looked_at_client(mut s: Session, left: u64, now: u64) {
+/// `crowded` tells that others wait for a place, which this client may hold back.
+pub fn Session.looked_at_client(mut s: Session, left: u64, crowded: bool, now: u64) {
+    // The server was not asked for anything until now.
+    s.mark = now
     s.work[0].quiet_looks = if left < s.work[0].client_look.left { 0 } else { s.work[0].quiet_looks + 1 }
     s.work[0].client_look = Look { mark: now, left }
-    if s.work[0].quiet_looks < MOST_QUIET_LOOKS { return }
+    if s.work[0].quiet_looks < MOST_QUIET_LOOKS && !crowded { return }
     s.work[0].client_look = Look {}
     s.work[0].unbound = true
-    s.mark = now
 }
 
 pub fn Session.piped_up(mut s: Session, n: u64) {
@@ -599,7 +607,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     }
     due = std.num.min(due, s.setup)
     if s.phase is .Exchange && s.client.stuck_since != NEVER { due = std.num.min(due, s.client.stuck_since + LINGER) }
-    if s.phase is .Exchange { due = std.num.min(due, std.num.min(s.hang_up_at(cfg), s.client_look_due(cfg))) }
+    if s.phase is .Exchange { due = std.num.min(due, std.num.min(s.hang_up_at(cfg), s.client_look_due())) }
     if due == NEVER { .None } else { .Some(due) }
 }
 

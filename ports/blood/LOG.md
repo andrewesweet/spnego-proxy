@@ -1869,24 +1869,21 @@ which leaves them out, is never asked for.
 
 For the two connections nothing on the first one tells why its client takes nothing. So there is a
 limit. While the client leaves no room, the loop looks every 1.5 s at the bytes that the client has not
-acknowledged. After five looks without a change the bound goes for the rest of this answer, and the hold of
-the receive buffer with it. That is 7.5 to 9 s after the last byte that the client took.
+acknowledged. After four looks without a change the bound goes for the rest of this answer, and the hold of
+the receive buffer with it. That is 6 to 7.5 s after the last byte that the client took, and 9 s at most.
 
 **The time since the last write is no measure for this.** That was the first form of the repair. The
 kernel reports room only after a large part of the socket has gone. For a client that takes 32 KiB/s, as in
 S6, up to 30 s passed between two writes, and 4 of 15 clients were above 10 s. They would have lost their
 bound. Their unacknowledged bytes changed at least every 1.8 s, in 48 clients.
 
-A refused CONNECT needs no looks, because its client has a limit of 5 s anyway.
-
 **A short `-response-timeout`.** Go found that the second answer is then a 504 before the bound goes. It
-was so here too: 0 of 4 with 1 s and 0 of 4 with 3 s, against 4 of 4 in round four. So the looks come
-every 1.5 s or every sixteenth of `-response-timeout` or `-tunnel-setup-timeout`, whichever is
-shortest. Six looks take less than half of the limit, because the server must still send the rest of A
-before B. An eighth was the first try. It left 0.5 s of 2 s, too little for a server that sends slowly. With
-the defaults of 5 and 10 minutes nothing changes. With a limit below about 6 s a slow client may lose
-its bound, which costs memory only. Repaired: 4 of 4 with each. Five planted faults, all
-fail a test.
+was so here too: 0 of 4 with 1 s and 0 of 4 with 3 s, against 4 of 4 in round four. The first repair took
+more looks for a shorter limit. The review showed a server that waits before it sends the body of A, so that
+B has used most of its time when A stops. No share of the limit is safe from that. So no answer has a
+bound if `-response-timeout` or `-tunnel-setup-timeout` is shorter than a minute. That costs memory, as in
+round four. With a limit of a minute or more, B can come too late only if it has waited for 51 s or more
+before A stops.
 
 A client that reads nothing still acknowledges up to 45 KiB, about 0.2 to 0.4 s after it stopped, when TCP
 asks its closed window. In 45 s nothing more came, on 48 connections. So this starts the count again
@@ -1896,6 +1893,36 @@ Tests that were red before: one of the session, the one of the event loop with r
 whole process, `early`. Eleven planted faults. Four of them passed the tests at first: a client
 that had room was looked at, a write did not count, the wrong socket was read, and what the sockets took
 without a bound counted for the speed of the client. All fail one now.
+
+### The review of the final version
+
+One review of all changes since round six, five findings and a remark, four of them
+reproduced. All were real.
+
+| Finding | Answer |
+| --- | --- |
+| A look can find room for the client and write. The server then still had the old mark, from before the wait, and `-response-timeout` cut a healthy answer at once | Repaired. A look starts the time of the server again |
+| With a limit of 2 s, B still becomes a 504 if the server waits before the body of A | Repaired, see above |
+| With `-max-conns 1`, A keeps the only place, and B gets a 503 after its 3 s in the queue | Repaired. While others wait for a place, the first look ends the bound. A full proxy with a queue holds as much as in round four |
+| A proxy that stops waits for the looks, and `-drain-timeout` may cut B before that | Repaired. A proxy that stops bounds no answer |
+| The limit could be 10.5 s, if the first look writes the last bytes and starts the count again | Repaired. Four looks instead of five, 9 s at most |
+| The body of a refused CONNECT has a bound but no looks | Repaired. It has no bound any more, because its client has a limit of 5 s |
+
+What it said about the tests:
+
+| Test | Answer |
+| --- | --- |
+| The server's room: a wait that starts anew with each write | Repaired |
+| A client that may send: only bodies with a length | Repaired, one in chunks too |
+| The ten seconds: the old mark | Repaired, a new test |
+| The shorter limit: `/12` passes, and no second request | The rule is gone. The new test holds the minute exactly |
+| The loop: a pair of Unix sockets as the server | Repaired. Each test of the loop meets its server by TCP now |
+| The loop: seven to nine looks pass | Repaired, 5 or 6. The test before it shows that the bound comes by itself |
+| `early`: a lost body in chunks passes, an early end spins, 15 s pass | Repaired. 11 s from the first request on, and new parts for the queue and for the stop |
+| A held connection that is parked stays held | True, and left. It is idle, and the hold goes before its next use |
+| The answer that overtakes its request: the end of the body may still wait in the proxy | True, and left. The client has sent all it has, so it waits for nothing but the answer |
+
+All were red before. Thirteen more planted faults, all fail a test.
 
 ## The last exchange, 30 December 2026
 
@@ -1943,8 +1970,8 @@ comparable with Goose's.
 | --- | --- |
 | Only downloads take the bound, and none during an upload | Had the first. The repair above adds the second |
 | Take the bound off after the body | Had it, a test holds it |
-| A held buffer slows a server that is far away | `hold` lets go once the proxy has waited 1 ms for the server |
-| Little room must not end splicing | Cannot happen. A pipe is filled only for a room of 64 KiB or more that is empty |
+| A held buffer slows a server that is far away | `hold` lets go at the first bytes that come after a wait of 1 ms |
+| Little room must not end splicing | Cannot happen. The smallest room has 64 KiB, and a pipe takes what is left of it |
 | The room belongs to the socket | Had it |
 | The key stays in memory when a later step fails | Repaired in round six |
 | A test of a short way counts that it was taken | Repaired in round six |
