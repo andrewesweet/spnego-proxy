@@ -237,9 +237,9 @@ func TestAnswersWithoutABound(t *testing.T) {
 				t.Fatal(err)
 			}
 			_ = near.SetWriteDeadline(time.Now().Add(rawIOTimeout))
-			answer := largeAnswer(bytes.NewReader(make([]byte, body)), body, nil)
+			answer := largeAnswer(bytes.NewReader(make([]byte, body)), body, nil) //nolint:bodyclose // it holds no connection
 			answer.Request = request
-			if err := relayResponse(near, answer, newResponseConn(nil, 0)); err != nil { //nolint:bodyclose // it holds no connection
+			if err := relayResponse(near, answer, newResponseConn(nil, 0)); err != nil {
 				t.Errorf("the answer waits for a client that does not read yet: %v", err)
 			}
 		})
