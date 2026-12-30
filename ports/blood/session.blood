@@ -5,6 +5,7 @@ pub const MOST_HELD: u64 = 524_288
 pub const MOST_TUNNELLED: u64 = 1_048_576
 const FIRST_ROOM: u64 = 65_536
 const TENTH: u64 = 100_000_000
+const LONG_WAIT: u64 = 1_000_000
 /// How long a closing connection waits for the client to finish, so that the
 /// kernel does not reset it and destroy the last reply.
 const LINGER: u64 = 5_000_000_000
@@ -59,6 +60,10 @@ pub struct Wire {
     pub read_waits: u8 = 0
     pub write_waits: u8 = 0
     pub bulky: bool = false
+    /// The receive buffer in the kernel stays as it is.
+    held: bool = false
+    /// The proxy waited for this server, so its buffer may grow until the client is slow again.
+    let_go: bool = false
     /// Bytes in the kernel that go out after `tx`. Nothing may be added to `tx`
     /// before they are gone. Only a tunnel keeps some from one event to the next.
     pub piped: u64 = 0
@@ -173,6 +178,7 @@ pub struct Work {
     paced_at: u64 = NEVER
     paced_from: u64 = 0
     unsent: u32 = 0
+    waits_from: u64 = NEVER
     look: Look = Look {}
     dialing: Vec<Dialing>
 }
@@ -353,11 +359,39 @@ pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
     .Some(s.work[0].unsent)
 }
 
+/// Whether the kernel may give the server more room to send than it has. A client that takes little
+/// would fill that room for nothing.
+fn Session.holds_server(s: Session) -> bool {
+    s.is_paced() && s.work[0].room == FIRST_ROOM && s.server.is_open() &&
+        (!s.server.let_go || !s.client_has_room())
+}
+
+pub fn Session.new_hold(mut s: Session) -> Option<bool> {
+    let holds = s.holds_server()
+    if s.server.held == holds { return .None }
+    s.server.held = holds
+    if holds {
+        s.server.let_go = false
+        s.work[0].waits_from = NEVER
+    }
+    .Some(holds)
+}
+
+/// A server that lets the proxy wait is far away or slow, and needs all the room it can get.
+pub fn Session.server_sent(mut s: Session, now: u64) {
+    if !s.server.held { return }
+    if s.work[0].waits_from != NEVER && now - s.work[0].waits_from >= LONG_WAIT { s.server.let_go = true }
+    s.work[0].waits_from = NEVER
+}
+
 fn Session.pace(mut s: Session, now: u64) {
+    if s.server.held && s.work[0].waits_from == NEVER && s.reads_server() { s.work[0].waits_from = now }
     if !(s.phase is .Exchange) || !s.answered { return }
     if s.work[0].paced_at == NEVER {
         if s.work[0].room == 0 {
             if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
+            // The client may read nothing before it has sent its body.
+            if !s.work[0].upload.done && !s.work[0].upload.stopped { return }
             s.work[0].room = FIRST_ROOM
         }
         s.work[0].paced_at = now
