@@ -838,9 +838,15 @@ def early(tmp):
             if b"first" in path:
                 read_exact(c, length)
 
+    def serve_quietly(c):
+        try:
+            serve(c)
+        except OSError:
+            pass
+
     def accept():
         while True:
-            threading.Thread(target=serve, args=(ls.accept()[0],), daemon=True).start()
+            threading.Thread(target=serve_quietly, args=(ls.accept()[0],), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
     port = free_port()
