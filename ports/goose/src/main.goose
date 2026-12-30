@@ -43,6 +43,7 @@ fn say_usage() {
 fn read_flags() {
     let argv = args();
     var why: u8[>..] = [];
+    blob::set(config::v.addr, "127.0.0.1:8080");
     let outcome = config::parse(argv[1..], why);
     if outcome == config::Outcome.Help {
         write_stderr(str(version::text(), "\n"));
@@ -64,7 +65,7 @@ fn read_flags() {
         say_usage();
         exit(1);
     }
-    if config::v.addr.len == 0 || config::v.proxy.len == 0 {
+    if blob::len(config::v.addr) == 0 || blob::len(config::v.proxy) == 0 {
         log::begin("ERROR", "-addr and -proxy are required");
         log::end();
         say_usage();
@@ -82,7 +83,8 @@ fn split(address: const u8[:]) -> const u8[:], i64 {
 }
 
 fn find_proxy() {
-    let host, port = split(config::v.proxy);
+    let proxy = blob::text(config::v.proxy);
+    let host, port = split(proxy);
     if host.len == 0 || host.len > 255 || port <= 0 { fail("invalid -proxy", "error", "want host:port"); }
     dial::proxy_host = host;
     dial::proxy_port = port;
@@ -90,37 +92,38 @@ fn find_proxy() {
 
 fn prepare_login() {
     let what = "failed to create token provider";
-    if config::v.user.len == 0 {
+    if blob::len(config::v.user) == 0 {
         fail(what, "error", "native GSS-API is only available on macOS; use -user, -realm, -config, and -password-file for password-based authentication");
     }
-    if config::v.config.len == 0 || config::v.realm.len == 0 { fail(what, "error", "-config and -realm are required"); }
+    if blob::len(config::v.config) == 0 || blob::len(config::v.realm) == 0 { fail(what, "error", "-config and -realm are required"); }
     let name = "KRB5_CONFIG\0";
-    let path = krb::z(config::v.config);
+    let path = krb::z(blob::text(config::v.config));
     sys::setenv(name[0], path[0], 1);
     var ctx: u64 = 0;
-    if !file_exists(config::v.config) || krb::krb5_init_context(ctx) != 0 {
+    if !file_exists(blob::text(config::v.config)) || krb::krb5_init_context(ctx) != 0 {
         fail(what, "error", "failed to load kerberos config: the file of -config is missing or invalid");
     }
     krb::krb5_free_context(ctx);
-    if config::v.spn.len == 0 {
-        config::v.spn = str("HTTP/", dial::proxy_host);
+    if blob::len(config::v.spn) == 0 {
+        blob::set(config::v.spn, str("HTTP/", dial::proxy_host));
         log::begin("INFO", "inferred service principal name");
-        log::text("spn", config::v.spn);
+        log::text("spn", blob::text(config::v.spn));
         log::end();
     } else {
-        config::v.spn = krb::normal(config::v.spn);
+        blob::set(config::v.spn, krb::normal(blob::text(config::v.spn)));
     }
     var value: u8[..4096] = [];
-    let problem = if config::v.password_file.len > 0 { password::current(10 * password::PIPE_WAIT, value) }
+    let problem = if blob::len(config::v.password_file) > 0 { password::current(10 * password::PIPE_WAIT, value) }
         else { password::ask(value) };
     // An empty file is a missing value, which may still come.
     if problem.len > 0 && problem != password::EMPTY { fail(what, "error", problem); }
-    if config::v.password_file.len == 0 { shared::keep_typed(value); }
+    if blob::len(config::v.password_file) == 0 { shared::keep_typed(value); }
     if value.len > 0 { sys::wipe(value[0], 4096); }
 }
 
 fn bind_listener() -> i32, sys::Addr {
-    let host, port = split(config::v.addr);
+    let addr = blob::text(config::v.addr);
+    let host, port = split(addr);
     var found: sys::Addr[>..] = [];
     var any = sys::Addr { .. };
     if port < 0 { refuse_address("want host:port"); }
@@ -159,7 +162,7 @@ fn bind_listener() -> i32, sys::Addr {
 
 fn refuse_address(why: const u8[:]) {
     log::begin("ERROR", "failed to listen");
-    log::text("addr", config::v.addr);
+    log::text("addr", blob::text(config::v.addr));
     log::text("error", why);
     log::end();
     exit(1);
@@ -181,7 +184,7 @@ fn read_lists() {
         log::text("source", if config::noproxy.len > 0 { "flag" } else { "env" });
         log::end();
     }
-    if !config::v.tls && !config::v.tls_insecure && config::v.upstream_ca.len == 0 { return; }
+    if !config::v.tls && !config::v.tls_insecure && blob::len(config::v.upstream_ca) == 0 { return; }
     let problem = tls::create();
     if problem.len > 0 { fail("failed to build upstream TLS config", "error", problem); }
     if config::v.tls_insecure { log::warn("upstream TLS certificate verification is disabled"); }
@@ -202,7 +205,7 @@ fn announce(bound: const sys::Addr&) {
     }
     log::begin("INFO", "listening");
     log::text("addr", sys::text(bound));
-    log::text("proxy", config::v.proxy);
+    log::text("proxy", blob::text(config::v.proxy));
     log::text("via_pseudonym", request::pseudonym);
     if config::v.max_conns > 0 { log::number("max_conns", config::v.max_conns); }
     log::end();

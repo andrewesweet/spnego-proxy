@@ -48,7 +48,7 @@ fn open() -> i64 {
 
 fn take(f: conn::Flow&) -> bool {
     if f.pipe >= 0 { return true; }
-    f.pipe = if free.len > 0 { free.pop() } else { open() };
+    f.pipe = (if free.len > 0 { free.pop() } else { open() }) as! i32;
     return f.pipe >= 0;
 }
 
@@ -67,7 +67,7 @@ fn put_back(p: i64) { if p < conn::header.pipes_large { free.push(p); } else { f
 fn renew(p: i64) {
     var left = sys::waiting(conn::header.pipes[p].r);
     while left > 0 {
-        let n = sys::read(conn::header.pipes[p].r, net::wire[0], min(left, net::WIRE) as u64);
+        let n = sys::read(conn::header.pipes[p].r, net::wire[0], min(left, net::wire.len) as u64);
         if n <= 0 { break; }
         left -= n;
     }
@@ -79,7 +79,7 @@ fn drain(f: conn::Flow&, to: net::Sock&) -> bool {
     if net::held(to) > 0 { return false; }
     while f.held > 0 && to.writable && !to.gone {
         let n = sys::splice(conn::header.pipes[f.pipe].r, 0, to.fd, 0, f.held as u64, SPLICE);
-        if n > 0 { f.held -= n; to.passed += n; continue; }
+        if n > 0 { f.held = (f.held - n) as! i32; to.passed += n; continue; }
         let e = sys::errno();
         if e == sys::EINTR { continue; }
         to.writable = false;
@@ -93,7 +93,7 @@ fn drain(f: conn::Flow&, to: net::Sock&) -> bool {
 // receive can say more: at an end, and at an urgent mark, where splice stops.
 fn fill(f: conn::Flow&, from: net::Sock&, room: i64) -> bool {
     let n = sys::splice(from.fd, 0, conn::header.pipes[f.pipe].w, 0, room as u64, SPLICE);
-    if n > 0 { f.held = n; from.got += n; return true; }
+    if n > 0 { f.held = n as! i32; from.got += n; return true; }
     let e = if n < 0 { sys::errno() } else { 0 };
     give(f);
     if e == sys::EAGAIN { from.readable = false; }
@@ -118,10 +118,11 @@ fn relay(f: conn::Flow&, from: net::Sock&, to: net::Sock&, room: i64) -> i64 {
 }
 
 fn take_out(f: conn::Flow&, to: net::Sock&) {
+    net::widen();
     while f.held > 0 && !to.gone {
         let n = sys::read(conn::header.pipes[f.pipe].r, net::wire[0], min(f.held, net::WIRE) as u64);
         assert(n > 0);
-        f.held -= n;
+        f.held = (f.held - n) as! i32;
         net::give(to, net::wire[..n]);
     }
     give(f);

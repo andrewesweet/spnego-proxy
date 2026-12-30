@@ -172,6 +172,7 @@ fn error_text(e: i32) -> u8[>..] { ffi::cstr(strerror(e)) }
 // For a structure that holds a pointer into Goose storage. The storage has to outlive its use.
 fn address_of(p: const u8&) -> u64 { move_none(p, 0, 0) }
 
+fn peek_u8(p: u64) -> u8 { var v: u8 = 0; copy_in(v, p, 1); return v; }
 fn peek_i32(p: u64) -> i32 { var v: i32 = 0; copy_in(v, p, 4); return v; }
 fn peek_u64(p: u64) -> u64 { var v: u64 = 0; copy_in(v, p, 8); return v; }
 fn poke_i32(p: u64, v: i32) { let x = v; copy_out(p, x, 4); }

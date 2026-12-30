@@ -48,7 +48,19 @@ fn pump(f: conn::Flow&, from: net::Sock&, to: net::Sock&) {
 
 // ---- the whole tunnel
 
-fn finish(why: const u8[:]) { if conn::cur.reason.len == 0 { conn::cur.reason = why; } }
+fn finish(why: conn::Reason) { if conn::cur.reason == conn::Reason.None { conn::cur.reason = why; } }
+
+fn shown(why: conn::Reason) -> const u8[:] {
+    match why {
+        None => "",
+        Completed => "completed",
+        Shutdown => "shutdown",
+        IdleTimeout => "idle_timeout",
+        WriteTimeout => "write_timeout",
+        ClientAborted => "client_aborted",
+        RemoteAborted => "remote_aborted",
+    }
+}
 
 fn received() -> i64 { conn::cur.client.got + conn::cur.server.got }
 // The totals stay as they were when the connection was closed.
@@ -66,7 +78,7 @@ fn count_bytes() { passed_up(); passed_down(); }
 fn open() {
     conn::cur.mode = conn::Mode.Tunnel;
     conn::cur.setup = 0;
-    conn::cur.reason = "";
+    conn::cur.reason = conn::Reason.None;
     conn::cur.idle = net::now;
     conn::cur.asked = true;
     conn::cur.marks[0] = conn::cur.server.passed;
@@ -108,8 +120,8 @@ fn late(moved: bool) -> bool {
     if conn::cur.asked { conn::hurry(idle - config::v.idle, idle); }
     let first = write_clock(conn::cur.flows[0], conn::cur.server);
     let second = write_clock(conn::cur.flows[1], conn::cur.client);
-    if net::now >= idle { finish("idle_timeout"); return true; }
-    if first || second { finish("write_timeout"); }
+    if net::now >= idle { finish(conn::Reason.IdleTimeout); return true; }
+    if first || second { finish(conn::Reason.WriteTimeout); }
     return first || second;
 }
 
@@ -132,14 +144,14 @@ fn step() -> bool {
     let part = holds(conn::cur.flows[0], conn::cur.server) && net::moved_out(conn::cur.server) != out;
     if received() != got { conn::cur.asked = conn::cur.client.got != asked; }
     let moved = part || received() != got || conn::cur.up_total != up || conn::cur.down_total != down;
-    if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
-    if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
+    if aborted(conn::cur.client, moved) { finish(conn::Reason.ClientAborted); return true; }
+    if aborted(conn::cur.server, moved) { finish(conn::Reason.RemoteAborted); return true; }
     if conn::cur.server.old_tls && conn::cur.server.ended { answer_old_end(); }
     if conn::cur.flows[1].ended && !holds(conn::cur.flows[1], conn::cur.client) { end_side(conn::cur.client, conn::cur.server); }
     if conn::cur.flows[0].ended && !holds(conn::cur.flows[0], conn::cur.server) && !conn::cur.server.old_tls {
         end_side(conn::cur.server, conn::cur.client);
     }
-    if conn::cur.client.shut && net::said_end(conn::cur.server) { finish("completed"); return true; }
+    if conn::cur.client.shut && net::said_end(conn::cur.server) { finish(conn::Reason.Completed); return true; }
     if late(moved) { return true; }
     if moved && (conn::cur.client.aborted || conn::cur.server.aborted) { conn::cur.again = true; }
     return false;
@@ -202,20 +214,20 @@ coro fn cut() {
 }
 
 fn log_end() {
-    if conn::cur.reason.len == 0 { return; }
+    if conn::cur.reason == conn::Reason.None { return; }
     log::begin("INFO", "tunnel closed");
     log::text("client_addr", conn::address());
     log::text("target", str(conn::host(), ":", conn::cur.port));
-    if !conn::cur.direct { log::text("upstream_addr", config::v.proxy); }
-    log::text("reason", conn::cur.reason);
+    if !conn::cur.direct { log::text("upstream_addr", blob::text(config::v.proxy)); }
+    log::text("reason", shown(conn::cur.reason));
     log::number("bytes_up", conn::cur.up_total);
     log::number("bytes_down", conn::cur.down_total);
     log::end();
-    conn::cur.reason = "";
+    conn::cur.reason = conn::Reason.None;
 }
 
 fn log_idle() {
-    if conn::cur.reason != "idle_timeout" || !log::verbose { return; }
+    if conn::cur.reason != conn::Reason.IdleTimeout || !log::verbose { return; }
     log::begin("DEBUG", "tunnel closed after idle timeout");
     log::text("from", conn::address());
     log::text("to", str(conn::host(), ":", conn::cur.port));
@@ -229,7 +241,7 @@ coro fn run() {
         yield;
     }
     count_bytes();
-    if conn::cur.reason == "completed" {
+    if conn::cur.reason == conn::Reason.Completed {
         let old = conn::cur.server.fd < 0;
         conn::cur.mode = conn::Mode.Ended;
         conn::close_server();
@@ -238,7 +250,7 @@ coro fn run() {
         log_end();
         return;
     }
-    let timeout = conn::cur.reason == "idle_timeout" || conn::cur.reason == "write_timeout";
+    let timeout = conn::cur.reason == conn::Reason.IdleTimeout || conn::cur.reason == conn::Reason.WriteTimeout;
     if timeout { discard_held(); log_idle(); }
     cut();
     log_end();

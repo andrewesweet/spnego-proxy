@@ -30,18 +30,21 @@ enum Stage { Head, Body, Done }
 
 enum Mode { Plain, Refusal, Tunnel, Cut, Ended }
 
+// Why a tunnel is over.
+enum Reason { None, Completed, Shutdown, IdleTimeout, WriteTimeout, ClientAborted, RemoteAborted }
+
 struct Try { fd: i32, tag: u64, events: u32 }
 
 // One direction of a tunnel, or the content of a message. pipe is an index, -1 while no
 // byte waits in one. bulk is true while so much comes that a splice costs less than a
 // copy. For content, small is true after a small piece, and slow once there was no room.
-struct Flow { pipe: i64, held: i64, since: i64, seen: i64, ended: bool, bulk: bool, small: bool, slow: bool }
+struct Flow { pipe: i32, held: i32, since: i64, seen: i64, ended: bool, bulk: bool, small: bool, slow: bool }
 
 // What a client that has no room has taken so far.
 struct Watch {
     next:  i64,                 // the time of the next look, 0 while the client has room
     taken: i64,                 // at the last look
-    looks: i32,                 // that found no more
+    looks: u8,                  // that found no more
 }
 
 struct Conn {
@@ -63,7 +66,7 @@ struct Conn {
     method:  http::Method,
     direct:  bool,
     host:    blob::Blob,        // the target, in small letters and without brackets
-    port:    i64,
+    port:    i32,
     up_done: bool,              // the upload
 
     // The tunnel. 0 leads to the server, 1 to the client.
@@ -71,7 +74,7 @@ struct Conn {
     marks:      i64[2],         // what had been passed on before the tunnel
     idle:       i64,
     asked:      bool,           // the client has spoken last
-    reason:     u8[..16],       // why it is over, empty before that and after the log line
+    reason:     Reason,         // None before the end, and after the log line
     up_total:   i64,
     down_total: i64,
 
@@ -161,8 +164,8 @@ const HEADER = 512;
 // A slot holds the number of a desk, the part of a connection before minor, and the frame
 // of a tunnel. A desk holds the other part and the frame of the session. Only the pages of
 // slots and desks that were ever in use take memory.
-const NUMBER = 8;
-const NOOK = 56;
+const NUMBER = 4;
+const NOOK = 44;
 const ROOM = 352;
 
 extern "libc.so.6" {
@@ -191,7 +194,7 @@ var desk:     i64       = 0;
 var desks:    i64[>..<] = [];
 var desk_top: i64       = 0;
 
-fn stride() -> i64 { (NUMBER + slot_part + NOOK + 15) / 16 * 16 }
+fn stride() -> i64 { (NUMBER + slot_part + NOOK + 7) / 8 * 8 }
 fn desk_stride() -> i64 { (conn_size - slot_part + ROOM + 15) / 16 * 16 }
 fn new_memory(slots: i64, pipes: i64, pipe_size: i64, large: i64) -> u64 {
     assert(header_size <= HEADER);

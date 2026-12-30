@@ -134,7 +134,7 @@ fn relents() -> bool {
         conn::cur.watch = conn::Watch { next: net::now + LOOK, taken: -1, looks: 0 };
     } else if net::now >= conn::cur.watch.next {
         let taken = conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd);
-        conn::cur.watch.looks = if taken == conn::cur.watch.taken { conn::cur.watch.looks + 1 } else { 0 };
+        conn::cur.watch.looks = if taken == conn::cur.watch.taken { (conn::cur.watch.looks + 1) as! u8 } else { 0 };
         conn::cur.watch.taken = taken;
         conn::cur.watch.next = net::now + LOOK;
         if conn::cur.watch.looks == LOOKS { net::ease(conn::cur.client); return true; }
@@ -438,7 +438,7 @@ fn patience() -> i32 {
 fn end_now() {
     net::flush(conn::cur.client);
     net::flush(conn::cur.server);
-    if conn::cur.mode == conn::Mode.Tunnel { tunnel::finish("shutdown"); }
+    if conn::cur.mode == conn::Mode.Tunnel { tunnel::finish(conn::Reason.Shutdown); }
     tunnel::count_bytes();
     // A reset is the only sign that a tunnel or an answer was cut.
     if conn::cur.mode == conn::Mode.Tunnel || conn::cur.mode == conn::Mode.Cut { conn::reset_client(); conn::reset_server(); }
