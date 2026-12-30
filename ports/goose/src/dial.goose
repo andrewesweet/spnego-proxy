@@ -127,6 +127,9 @@ fn start() -> answer::Cause {
     if fd < 0 { return cause_of(sys::errno()); }
     conn::note(conn::FIRST_TRY + k, fd);
     net::tune(fd);
+    // The last ACK of the handshake waits for the first data. If the two arrive one behind
+    // the other, two processors may handle them, and Linux then resets the connection.
+    sys::set_option(fd, sys::IPPROTO_TCP, sys::TCP_QUICKACK, 0);
     if sys::connect(fd, a.b[0], a.len) != 0 && sys::errno() != sys::EINPROGRESS {
         let cause = cause_of(sys::errno());
         conn::note(conn::FIRST_TRY + k, -1);
