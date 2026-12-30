@@ -1881,39 +1881,51 @@ test "only a request that is still on its way moves the response clock" {
     }
 }
 
-test "the limit on an answer goes as soon as its client sends the next request" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        let (client, guest) = tcp_pair()?
-        let r = new_rig()?
-        let _ = r.hub.active.fetch_add(1, .SeqCst)
-        r.l.admit(r.hub, guest.fd, 0, Place { queued: false })
-        say(mut client, GET_ONE)
-        for _ in 0..RIG_TURNS {
-            if r.l.slots[1].session.phase is .Token { break }
-            r.soon()
+test "the limit on an answer goes if its client sends the next request or takes nothing for ten seconds" {
+    for way in ["sends", "takes nothing"] {
+        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+            let (client, guest) = tcp_pair()?
+            let r = new_rig()?
+            let _ = r.hub.active.fetch_add(1, .SeqCst)
+            r.l.admit(r.hub, guest.fd, 0, Place { queued: false })
+            say(mut client, GET_ONE)
+            for _ in 0..RIG_TURNS {
+                if r.l.slots[1].session.phase is .Token { break }
+                r.soon()
+            }
+            let far = r.meet_server(1)
+            far.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n")
+            far.tx.push_bytes(pattern(20_000_000))
+            for _ in 0..RIG_TURNS {
+                let _ = flush(mut far)
+                r.soon()
+            }
+            let fd = r.l.slots[1].session.client.fd
+            assert unsent_limit(fd) == r.l.slots[1].session.most_down() && !r.l.slots[1].session.reads_server()
+            r.l.slots[1].session.work[0].room = FIRST_ROOM
+            r.l.serve(r.hub, 1, 0)
+            assert is_held(r.l.slots[1].session.server.fd)
+            let before = far.waiting()
+            if way == "sends" { say(mut client, GET_TWO) } else {
+                let looks: u64 = 0
+                while unsent_limit(fd) > 0 && looks < 10 {
+                    looks += 1
+                    std.sys.Clock.Test.advance(std.time.Duration { ns: 1500 * MS.to_i64() })
+                    r.turn()
+                    if r.l.slots[1].session.work[0].quiet_looks == 2 { assert r.l.slots[1].session.work[0].client_look.left == (unacknowledged(fd) ?? 0) }
+                }
+                // The kernel may still move some bytes at first.
+                assert looks >= 6 && looks < 10
+            }
+            for _ in 0..RIG_TURNS {
+                r.soon()
+                let _ = flush(mut far)
+            }
+            assert unsent_limit(fd) == 0 && r.l.slots[1].session.most_down() == MOST_HELD
+            assert far.waiting() < before && !is_held(r.l.slots[1].session.server.fd)
+            close_wire(client)
+            close_wire(far)
+            r.end()
         }
-        let far = r.meet_server(1)
-        far.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\n\r\n")
-        far.tx.push_bytes(pattern(20_000_000))
-        for _ in 0..RIG_TURNS {
-            let _ = flush(mut far)
-            r.soon()
-        }
-        let fd = r.l.slots[1].session.client.fd
-        assert unsent_limit(fd) == r.l.slots[1].session.most_down() && !r.l.slots[1].session.reads_server()
-        r.l.slots[1].session.work[0].room = FIRST_ROOM
-        r.l.serve(r.hub, 1, 0)
-        assert is_held(r.l.slots[1].session.server.fd)
-        let before = far.waiting()
-        say(mut client, GET_TWO)
-        for _ in 0..RIG_TURNS {
-            r.soon()
-            let _ = flush(mut far)
-        }
-        assert unsent_limit(fd) == 0 && r.l.slots[1].session.most_down() == MOST_HELD
-        assert far.waiting() < before && !is_held(r.l.slots[1].session.server.fd)
-        close_wire(client)
-        close_wire(far)
-        r.end()
     }
 }

@@ -1854,6 +1854,36 @@ Three tests were red before: one of the session, one of the event loop with real
 new check of the whole process, `early`. A client that closes its half of the connection
 after its request has no bound either.
 
+## 30 December: a client that waits for another answer
+
+The review of the Rust port found two more ways to hang with the bound for slow clients.
+
+| Case | Round four | Before | Repaired |
+| --- | --- | --- | --- |
+| The client asks for A and B on two connections and reads B first. The server has small send buffers and handles one request at a time. A has 6 MiB | 3 of 3 | 0 of 3 | 3 of 3 |
+| The same, 512 KiB to 4 MiB | 20 of 20 | 17 of 20 | 20 of 20 |
+| An urgent byte before the second request, at once or after a pause, or inside its body | | 48 of 48, and 0 of 48 before the repair above | 48 of 48 |
+
+The urgent byte was no problem here. epoll counts the bytes behind it too, and the number of waiting bytes,
+which leaves them out, is never asked for.
+
+For the two connections nothing on the first one tells why its client takes nothing. So there is a
+limit. While the client leaves no room, the loop looks every 1.5 s at the bytes that the client has not
+acknowledged. After five looks without a change the bound goes for the rest of this answer, and the hold of
+the receive buffer with it. That is 7.5 to 9 s after the last byte that the client took.
+
+**The time since the last write is no measure for this.** That was the first form of the repair. The
+kernel reports room only after a large part of the socket has gone. For a client that takes 32 KiB/s, as in
+S6, up to 30 s passed between two writes, and 4 of 15 clients were above 10 s. They would have lost their
+bound. Their unacknowledged bytes changed at least every 1.8 s, in 48 clients.
+
+A refused CONNECT needs no looks, because its client has a limit of 5 s anyway.
+
+Tests that were red before: one of the session, the one of the event loop with real sockets, and the check of the
+whole process, `early`. Eleven planted faults. Four of them passed the tests at first: a client
+that had room was looked at, a write did not count, the wrong socket was read, and what the sockets took
+without a bound counted for the speed of the client. All fail one now.
+
 ## The last exchange, 30 December 2026
 
 Two ideas get a race, each on its own branch with its own section: `hold`, the receive buffer of
