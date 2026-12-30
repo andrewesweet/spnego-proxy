@@ -342,8 +342,14 @@ pub fn Session.most_down(s: Session) -> u64 {
     if s.is_paced() { s.work[0].room } else { s.most_up() }
 }
 
-fn Session.is_paced(s: Session) -> bool {
-    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD
+pub fn Session.is_paced(s: Session) -> bool {
+    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD && !s.client_may_send()
+}
+
+/// Such a client may read nothing before it has sent everything. A bound on its answer could then
+/// leave the client and the proxy waiting for each other.
+fn Session.client_may_send(s: Session) -> bool {
+    s.client.nagged || !s.client.rx.is_empty() || !s.work[0].upload.done
 }
 
 fn Session.client_has_room(s: Session) -> bool {
@@ -359,7 +365,7 @@ pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
 }
 
 fn Session.pace(mut s: Session, now: u64) {
-    if !(s.phase is .Exchange) || !s.answered { return }
+    if !(s.phase is .Exchange) || !s.answered || s.client_may_send() { return }
     if s.work[0].paced_at == NEVER {
         if s.work[0].room == 0 {
             if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
