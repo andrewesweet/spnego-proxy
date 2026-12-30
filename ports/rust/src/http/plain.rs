@@ -141,13 +141,63 @@ fn value_end(rest: &[u8]) -> Option<usize> {
     (end > 0 && rest[0] != b' ' && rest[end - 1] != b' ').then_some(end)
 }
 
-pub fn answer(
-    received: &[u8],
-    pseudonym: &str,
-    date: impl FnOnce() -> [u8; 29],
-    out: &mut Vec<u8>,
-) -> bool {
-    write_answer(received, pseudonym, date, out).is_some()
+/// The head of the last plain answer, as it came and as it went on. Servers repeat it, so an equal one is not parsed
+/// again.
+#[derive(Debug, Default)]
+pub struct Answers {
+    received: Vec<u8>,
+    sent: Vec<u8>,
+    body: usize,
+    /// Where this proxy wrote the date.
+    date: Option<usize>,
+    pseudonym: String,
+}
+
+impl Answers {
+    pub fn pass(
+        &mut self,
+        received: &[u8],
+        pseudonym: &str,
+        date: impl FnOnce() -> [u8; 29],
+        out: &mut Vec<u8>,
+    ) -> bool {
+        let start = out.len();
+        if self.repeats(received, pseudonym) {
+            out.extend_from_slice(&self.sent);
+            if let Some(at) = self.date {
+                out[start + at..][..29].copy_from_slice(&date());
+            }
+            out.extend_from_slice(&received[self.received.len()..]);
+            return true;
+        }
+        let mut written = None;
+        let date = || {
+            let date = date();
+            written = Some(date);
+            date
+        };
+        let Some(body) = write_answer(received, pseudonym, date, out) else {
+            return false;
+        };
+        let (head, sent) = (received.len() - body, &out[start..out.len() - body]);
+        if head + sent.len() <= LONGEST {
+            self.received.clear();
+            self.received.extend_from_slice(&received[..head]);
+            self.sent.clear();
+            self.sent.extend_from_slice(sent);
+            self.body = body;
+            self.date = written.and_then(|date| memmem::rfind(sent, &date));
+            pseudonym.clone_into(&mut self.pseudonym);
+        }
+        true
+    }
+
+    fn repeats(&self, received: &[u8], pseudonym: &str) -> bool {
+        received.len() == self.received.len() + self.body
+            && !self.received.is_empty()
+            && received.starts_with(&self.received)
+            && pseudonym == self.pseudonym
+    }
 }
 
 fn write_answer(
@@ -155,7 +205,7 @@ fn write_answer(
     pseudonym: &str,
     date: impl FnOnce() -> [u8; 29],
     out: &mut Vec<u8>,
-) -> Option<()> {
+) -> Option<usize> {
     const DROPPED: u32 = name::KEEP_ALIVE.bit
         | name::PROXY_CONNECTION.bit
         | name::TE.bit
@@ -238,7 +288,7 @@ fn write_answer(
     for part in [b"Content-Length: ", length.as_bytes(), b"\r\n\r\n", body] {
         out.extend_from_slice(part);
     }
-    Some(())
+    Some(body.len())
 }
 
 #[cfg(test)]
@@ -247,6 +297,7 @@ mod tests {
     use proptest::prelude::*;
     use tokio_util::sync::CancellationToken;
 
+    use std::cell::RefCell;
     use std::sync::atomic::AtomicUsize;
 
     use super::*;
@@ -255,6 +306,7 @@ mod tests {
     use crate::http::head::{REQUEST_HOP_BY_HOP, parse_request, parse_response};
 
     const DATE: [u8; 29] = *b"Sun, 06 Nov 1994 08:49:37 GMT";
+    const LATER: [u8; 29] = *b"Sun, 06 Nov 1994 08:49:38 GMT";
 
     fn sent(request: &[u8]) -> Option<Vec<u8>> {
         let mut head = parse_request(&Bytes::copy_from_slice(request)).ok()?;
@@ -375,10 +427,31 @@ mod tests {
         ));
     }
 
+    thread_local! {
+        static KNOWN: RefCell<Answers> = RefCell::default();
+    }
+
     fn same_answer(received: &[u8]) -> bool {
-        let mut out = b"before".to_vec();
-        if !answer(received, "me", || DATE, &mut out) {
+        let pass = |answers: &mut Answers, name: &str, date| {
+            let mut out = b"before".to_vec();
+            answers
+                .pass(received, name, || date, &mut out)
+                .then_some(out)
+        };
+        let mut answers = Answers::default();
+        let first = pass(&mut answers, "me", DATE);
+        // One that knows the answers before this one writes the same.
+        assert_eq!(
+            first,
+            KNOWN.with_borrow_mut(|known| pass(known, "me", DATE))
+        );
+        let Some(mut out) = first else {
             return false;
+        };
+        assert!(answers.repeats(received, "me"));
+        for (name, date) in [("me", DATE), ("me", LATER), ("you", LATER)] {
+            let new = pass(&mut Answers::default(), name, date);
+            assert_eq!(pass(&mut answers, name, date), new);
         }
         let text = received.escape_ascii();
         let end = memchr::memmem::find(received, b"\r\n\r\n").unwrap() + 4;
@@ -426,6 +499,7 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nDate: x\r\nVia: 1.0 a\r\n\r\nhi",
             "HTTP/1.1 404 \r\nX: 1\r\nContent-Length: 0\r\nY: 2\r\nConnection: Keep-Alive\r\n\r\n",
             "HTTP/1.1 200 OK\r\nKeep-Alive: timeout=5\r\nX: 1\r\nContent-Length: 002\r\n\r\nhi",
+            "HTTP/1.1 200 OK\r\nExpires: Sun, 06 Nov 1994 08:49:37 GMT\r\nContent-Length: 2\r\n\r\nhi",
         ] {
             let received = received.as_bytes();
             assert!(same_answer(received));
