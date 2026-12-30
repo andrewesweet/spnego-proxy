@@ -4,7 +4,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use zeroize::Zeroizing;
 
-use super::der::{INTEGER, OCTETS, SEQUENCE, element, encode as der, whole};
+use super::der::{Backwards, INTEGER, OCTETS, SEQUENCE, element, encode as der, whole};
 use super::first_token;
 
 const TIME: u8 = 0x18;
@@ -74,29 +74,30 @@ impl Template {
             subkey_type: fresh.subkey_type,
             start: None,
         };
-        (*template.authenticator(&fresh) == *plain && template.request(cipher) == request)
+        (template.authenticator(&fresh).bytes() == *plain && template.request(cipher) == request)
             .then_some(template)
     }
 
-    pub fn authenticator(&self, fresh: &Fresh) -> Zeroizing<Vec<u8>> {
-        let subkey = Zeroizing::new(der(
-            SEQUENCE,
-            &[
-                &der(0xa0, &[&integer(fresh.subkey_type)]),
-                &Zeroizing::new(der(0xa1, &[&Zeroizing::new(der(OCTETS, &[fresh.subkey]))])),
-            ],
-        ));
-        let content = Zeroizing::new(der(
-            SEQUENCE,
-            &[
-                &self.authenticator,
-                &der(0xa4, &[&integer(fresh.micros)]),
-                &der(0xa5, &[&der(TIME, &[&calendar(fresh.second)])]),
-                &Zeroizing::new(der(0xa6, &[&subkey])),
-                &der(0xa7, &[&integer(fresh.sequence)]),
-            ],
-        ));
-        Zeroizing::new(der(AUTHENTICATOR, &[&content]))
+    pub fn authenticator(&self, fresh: &Fresh) -> Backwards {
+        let mut out = Backwards::new(self.authenticator.len() + fresh.subkey.len() + 96);
+        let end = out.start();
+        integer(&mut out, 0xa7, fresh.sequence);
+        let after = out.start();
+        out.put(fresh.subkey);
+        out.wrap(OCTETS, after);
+        out.wrap(0xa1, after);
+        integer(&mut out, 0xa0, fresh.subkey_type);
+        out.wrap(SEQUENCE, after);
+        out.wrap(0xa6, after);
+        let after = out.start();
+        out.put(&calendar(fresh.second));
+        out.wrap(TIME, after);
+        out.wrap(0xa5, after);
+        integer(&mut out, 0xa4, fresh.micros);
+        out.put(&self.authenticator);
+        out.wrap(SEQUENCE, end);
+        out.wrap(AUTHENTICATOR, end);
+        out
     }
 
     fn request(&self, cipher: &[u8]) -> Vec<u8> {
@@ -145,11 +146,14 @@ fn number_in(field: &[u8], tag: u8) -> Option<u32> {
     (digits.len() <= 4).then(|| digits.iter().fold(0, |n, &d| n << 8 | u32::from(d)))
 }
 
-fn integer(number: u32) -> Vec<u8> {
+fn integer(out: &mut Backwards, tag: u8, number: u32) {
+    let end = out.start();
     // The first bit is the sign, so a number may need a fifth octet.
     let digits = u64::from(number).to_be_bytes();
     let unused = (number.leading_zeros() as usize + 31) / 8;
-    der(INTEGER, &[&digits[unused..]])
+    out.put(&digits[unused..]);
+    out.wrap(INTEGER, end);
+    out.wrap(tag, end);
 }
 
 /// The seconds since 1970 as `YYYYMMDDHHMMSSZ`.
@@ -196,8 +200,10 @@ mod tests {
             (0x3fff_ffff, &[2, 4, 0x3f, 0xff, 0xff, 0xff]),
             (u32::MAX, &[2, 5, 0, 0xff, 0xff, 0xff, 0xff]),
         ] {
-            assert_eq!(integer(number), expected, "{number}");
-            assert_eq!(number_in(&der(0xa4, &[expected]), 0xa4), Some(number));
+            let mut out = Backwards::new(9);
+            integer(&mut out, 0xa4, number);
+            assert_eq!(out.bytes(), der(0xa4, &[expected]), "{number}");
+            assert_eq!(number_in(out.bytes(), 0xa4), Some(number));
         }
         assert_eq!(number_in(&der(0xa4, &[&[2, 5, 1, 0, 0, 0, 0]]), 0xa4), None);
     }

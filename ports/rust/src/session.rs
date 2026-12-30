@@ -545,8 +545,10 @@ impl Session<'_, '_> {
             None => match self.dial_upstream(&head, None, None).await {
                 Ok((conn, token, stamp)) => {
                     self.stamp = Some(stamp);
-                    head.fields
-                        .push(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
+                    head.fields.push_parts(
+                        name::PROXY_AUTHORIZATION,
+                        &[b"Negotiate ", token.as_bytes()],
+                    );
                     (conn, head.to_bytes(true), 0)
                 }
                 Err(error) => return self.answer(error, with_body).await,
@@ -763,8 +765,11 @@ impl Session<'_, '_> {
                 Err(error) => return self.answer(error, true).await,
             };
             conn.count();
-            head.fields
-                .set(name::PROXY_AUTHORIZATION, format_args!("Negotiate {token}"));
+            head.fields.remove(name::PROXY_AUTHORIZATION);
+            head.fields.push_parts(
+                name::PROXY_AUTHORIZATION,
+                &[b"Negotiate ", token.as_bytes()],
+            );
             match self.connect_upstream(&mut conn, &head, deadline).await {
                 Ok(Some(answer)) => return self.open_tunnel(conn, answer, &head),
                 Ok(None) => return Next::Close,
@@ -825,7 +830,7 @@ impl Session<'_, '_> {
                 Err(error) => return Err(setup_failed(error)),
             };
             if (200..300).contains(&response.status) {
-                let mut answer = Vec::new();
+                let mut answer = Vec::with_capacity(512);
                 response_head(response, None, false, &terms, &mut answer);
                 return Ok(Some(answer));
             }

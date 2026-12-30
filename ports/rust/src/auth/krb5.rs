@@ -1004,7 +1004,7 @@ impl Ticket {
             // As in the library: positive, and room to count on without passing 32 bits.
             sequence: (u32::from_ne_bytes(*sequence) & 0x3fff_ffff).max(1),
         });
-        Some(template.token(&key.encrypt(&plain)?))
+        Some(template.token(&key.encrypt(plain.bytes())?))
     }
 }
 
