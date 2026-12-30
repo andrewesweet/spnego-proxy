@@ -1879,6 +1879,19 @@ bound. Their unacknowledged bytes changed at least every 1.8 s, in 48 clients.
 
 A refused CONNECT needs no looks, because its client has a limit of 5 s anyway.
 
+**A short `-response-timeout`.** Go found that the second answer is then a 504 before the bound goes. It
+was so here too: 0 of 4 with 1 s and 0 of 4 with 3 s, against 4 of 4 in round four. So the looks come
+every 1.5 s or every sixteenth of `-response-timeout` or `-tunnel-setup-timeout`, whichever is
+shortest. Six looks take less than half of the limit, because the server must still send the rest of A
+before B. An eighth was the first try. It left 0.5 s of 2 s, too little for a server that sends slowly. With
+the defaults of 5 and 10 minutes nothing changes. With a limit below about 6 s a slow client may lose
+its bound, which costs memory only. Repaired: 4 of 4 with each. Five planted faults, all
+fail a test.
+
+A client that reads nothing still acknowledges up to 45 KiB, about 0.2 to 0.4 s after it stopped, when TCP
+asks its closed window. In 45 s nothing more came, on 48 connections. So this starts the count again
+once at most.
+
 Tests that were red before: one of the session, the one of the event loop with real sockets, and the check of the
 whole process, `early`. Eleven planted faults. Four of them passed the tests at first: a client
 that had room was looked at, a write did not count, the wrong socket was read, and what the sockets took
@@ -1886,9 +1899,9 @@ without a bound counted for the speed of the client. All fail one now.
 
 ## The last exchange, 30 December 2026
 
-Two ideas get a race, each on its own branch with its own section: `hold`, the receive buffer of
-the server connection, and `setup`, fewer system calls for a tunnel. The counts are from the
-development machine.
+Two ideas got a race: `hold`, the receive buffer of the server connection, and `setup`, fewer
+system calls for a tunnel. `hold` is in and `setup` is out. The counts are from the development
+machine, the races from the laptop.
 
 ### Answers to the ideas of round six
 
@@ -1911,7 +1924,7 @@ development machine.
 | Idea | Answer | Evidence |
 | --- | --- | --- |
 | Head and content in one call, no receive that finds nothing | Had it | A request of S1 takes 3 `recvfrom`, 2 `sendto` and a wait. One of the three is the look at the idle connection |
-| Accepted sockets inherit their options, no call asks for what epoll has told, `close` ends the last direction | Tried in round three, dropped at S2 CPU 0.979 [0.967, 0.999]. Tried again as `setup` | We make 43.1 calls for a tunnel, Goose 33.0. Its race gave 0.962 and 0.950 |
+| Accepted sockets inherit their options, no call asks for what epoll has told, `close` ends the last direction | Tried in round three, dropped at S2 CPU 0.979 [0.967, 0.999]. Tried again as `setup`, dropped again | We made 43.1 calls for a tunnel, Goose 33.0. Its race gave 0.962 and 0.950, ours 0.964 to 0.997 |
 | `splice` for bodies, pipes opened on demand | Had it | |
 | Smaller slots, fewer globals for each thread | Had it | A slot has 448 bytes at most, and a test holds that |
 | The service ticket is prepared once, with its derived keys | Had it since round three, `token` | It saved 55,000 instructions for a tunnel then. A token takes 33,713 now, and none of them derives a key. The library seals the authenticator in 1.3 to 1.6 µs of the 187 µs of a tunnel |
@@ -1941,6 +1954,22 @@ comparable with Goose's.
 | A key only for the first encryption type | Had it |
 | Who builds the authenticator checks the end of the ticket | Had it. Each token looks at the end first, also for a request that has waited |
 
+### The two races
+
+12 blocks against the merged program with both repairs, 506 rows, none invalid.
+
+| Idea | Metric | New against old | In |
+| --- | --- | --- | --- |
+| `hold` | S6 peak | 0.402 [0.346, 0.495], from 77 MiB | Yes |
+| | S3 upload, the largest cost with an interval that excludes 1 | 1.019 [1.011, 1.050] | |
+| `setup` | S2 CPU, one core | 0.997 [0.988, 1.002] | No, below 3 % |
+| | S2 CPU, two cores | 0.964 [0.905, 1.073] | |
+| | S2 CPU, over the network with a delay | 0.977 [0.965, 0.984] | |
+
+`setup` made about 35 calls for a tunnel instead of 43. The accepted socket took its options from the
+listener, `accept4` told the address, epoll told of a failed connect, and `close` sent the last end.
+These calls are the cheap ones. The waits, 6.4 to 7.1 for a tunnel, stayed.
+
 ## 30 December: the server's room for a slow client
 
 The idea is Rust's. `slow` bounds what the proxy holds for a slow client. What was left of S6 was
@@ -1965,7 +1994,7 @@ The chosen rule against the merged program, single downloads on new connections,
 | 10 ms, the old program against itself | 1.026 | 1.000 | 1.046 | 0.982 |
 
 At 0.5 ms this is 0.3 to 0.6 ms, once for each connection to a server. These are times from a shared
-machine, so the race decides.
+machine. In the race no metric got worse by more than 3 %.
 
 The hold comes and goes with the bound, so it never meets an upload or a client that may still send.
 A kernel before Linux 5.14 refuses the option, and the buffer grows as before.

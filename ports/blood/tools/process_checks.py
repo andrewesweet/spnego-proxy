@@ -825,6 +825,8 @@ def early(tmp):
     ls = socket.create_server(("127.0.0.1", 0))
     # The answer has to wait in the proxy and not in the server.
     ls.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+    # One segment of the loopback would fill that buffer, and each would wait 40 ms for its acknowledgment.
+    ls.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1448)
     at = f"127.0.0.1:{ls.getsockname()[1]}"
     turn = threading.Lock()
 
@@ -857,9 +859,11 @@ def early(tmp):
             threading.Thread(target=serve_quietly, args=(ls.accept()[0],), daemon=True).start()
 
     threading.Thread(target=accept, daemon=True).start()
-    port = free_port()
-    p = subprocess.Popen([binary, "-addr", f"127.0.0.1:{port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
-                          "-config", tmp + "/krb5.conf", "-password-file", tmp + "/password", "-noproxy", "*"], stderr=subprocess.PIPE)
+    port, hasty_port = free_port(), free_port()
+    p, hasty = [subprocess.Popen([binary, "-addr", f"127.0.0.1:{at_port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
+                                  "-config", tmp + "/krb5.conf", "-password-file", tmp + "/password", "-noproxy", "*",
+                                  "-response-timeout", limit], stderr=subprocess.PIPE)
+                for at_port, limit in [(port, "5m"), (hasty_port, "2s")]]
 
     def read_line(s):
         line = b""
@@ -882,6 +886,7 @@ def early(tmp):
 
     try:
         read_until(p.stderr.fileno(), b"listening")
+        read_until(hasty.stderr.fileno(), b"listening")
         for body, pause, urgent in [(0, 0, b""), (1000, 0, b""), (0, 0.5, b""), (1000, 0.5, b""), (0, 0.5, b"!")]:
             for path in ["plain", "chunked"]:
                 s = socket.create_connection(("127.0.0.1", port), 10)
@@ -895,17 +900,19 @@ def early(tmp):
         for path in ["plain", "first"]:
             s.sendall(request(path, upload))
             answer(s)
-        waiting, asked = [], time.monotonic()
-        for _ in range(2):
-            waiting.append(socket.create_connection(("127.0.0.1", port), 20))
-            waiting[-1].sendall(request("alone", 0))
-            time.sleep(0.5)
-        answer(waiting[1], longest)
-        assert time.monotonic() - asked < 15
-        answer(waiting[0], longest)
+        for at_port in [port, hasty_port]:
+            waiting, asked = [], time.monotonic()
+            for _ in range(2):
+                waiting.append(socket.create_connection(("127.0.0.1", at_port), 20))
+                waiting[-1].sendall(request("alone", 0))
+                time.sleep(0.5)
+            answer(waiting[1], longest)
+            assert time.monotonic() - asked < 15
+            answer(waiting[0], longest)
         print("PASS early: no client waits for a proxy that waits for the client")
     finally:
         p.kill()
+        hasty.kill()
 
 
 def slow(tmp):

@@ -433,8 +433,12 @@ fn Session.note_stall(mut s: Session, moved: bool, now: u64) {
     }
 }
 
-pub fn Session.client_look_due(s: Session) -> u64 {
-    if !(s.phase is .Exchange) || s.work[0].client_look.mark == NEVER { NEVER } else { s.work[0].client_look.mark + CLIENT_LOOK }
+pub fn Session.client_look_due(s: Session, cfg: Config) -> u64 {
+    if !(s.phase is .Exchange) || s.work[0].client_look.mark == NEVER { return NEVER }
+    // The other answer must come before its own limit, and the server has to send the rest of this
+    // one first. So six looks take less than half of the limit.
+    let shortest = std.num.min(cfg.response_timeout.after(0), cfg.tunnel_setup_timeout.after(0))
+    s.work[0].client_look.mark + std.num.min(CLIENT_LOOK, shortest / 16)
 }
 
 /// `left` counts the bytes that the client has not acknowledged. The time of the last write would not
@@ -595,7 +599,7 @@ pub fn Session.deadline(s: Session, cfg: Config) -> Option<u64> {
     }
     due = std.num.min(due, s.setup)
     if s.phase is .Exchange && s.client.stuck_since != NEVER { due = std.num.min(due, s.client.stuck_since + LINGER) }
-    if s.phase is .Exchange { due = std.num.min(due, std.num.min(s.hang_up_at(cfg), s.client_look_due())) }
+    if s.phase is .Exchange { due = std.num.min(due, std.num.min(s.hang_up_at(cfg), s.client_look_due(cfg))) }
     if due == NEVER { .None } else { .Some(due) }
 }
 

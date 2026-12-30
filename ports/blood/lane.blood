@@ -1502,7 +1502,7 @@ fn Lane.at_limit(mut l: Lane, hub: Hub, i: u64, now: u64) -> Limit
         } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
         return .Again
     }
-    if l.slots[i].session.client_look_due() <= now {
+    if l.slots[i].session.client_look_due(hub.config) <= now {
         let left = unacknowledged(l.slots[i].session.client.fd) ?? NEVER
         l.slots[i].session.looked_at_client(left, now)
         return .Again
