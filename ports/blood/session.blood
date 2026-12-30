@@ -1,8 +1,9 @@
 namespace proxy
 
 pub const HIGH_WATER: u64 = 262_144
-pub const MOST_HELD: u64 = 524_288
-pub const MOST_TUNNELLED: u64 = 1_048_576
+pub const MOST_HELD: u64 = 1_048_576
+/// A client that takes so much at once has no bound on its answer.
+const LAST_ROOM: u64 = 524_288
 const FIRST_ROOM: u64 = 65_536
 const TENTH: u64 = 100_000_000
 const LONG_WAIT: u64 = 1_000_000
@@ -354,15 +355,13 @@ pub fn Session.plain_down(s: Session) -> u64 {
     }
 }
 
-pub fn Session.most_up(s: Session) -> u64 { if s.phase is .Tunnel { MOST_TUNNELLED } else { MOST_HELD } }
-
 pub fn Session.most_down(s: Session) -> u64 {
-    if s.is_paced() { s.work[0].room } else { s.most_up() }
+    if s.is_paced() { s.work[0].room } else { MOST_HELD }
 }
 
 /// A refused CONNECT has a short limit of its own instead.
 pub fn Session.is_paced(s: Session) -> bool {
-    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < MOST_HELD &&
+    s.phase is .Exchange && s.answered && s.work[0].room > 0 && s.work[0].room < LAST_ROOM &&
         !s.work[0].unbound && !s.hurried && !s.client_may_send() && !s.is_connect()
 }
 
@@ -426,7 +425,7 @@ fn Session.pace(mut s: Session, now: u64) {
     let took = now - s.work[0].paced_at
     s.work[0].paced_at = now
     s.work[0].paced_from = s.client.passed
-    if took < TENTH && room < MOST_HELD {
+    if took < TENTH && room < LAST_ROOM {
         s.work[0].room = room * 2
         s.work[0].paced_from += room
     } else if took > 4 * TENTH && room > FIRST_ROOM {
@@ -700,7 +699,7 @@ fn Session.next_request(mut s: Session, now: u64) {
     s.work[0].paced_at = NEVER
     s.work[0].client_look = Look {}
     s.work[0].unbound = false
-    if s.work[0].room < MOST_HELD { s.work[0].room = 0 }
+    if s.work[0].room < LAST_ROOM { s.work[0].room = 0 }
     s.work[0].scanned = 0
     s.phase = .Head
     s.mark = now

@@ -632,7 +632,7 @@ test "a large pipe is as large as the system allows" {
         let own = Pipe { out: -1, into: -1 }
         assert Sockets.pipe(mut own, PIPE_FLAGS) == 0
         let usual = Sockets.control(own.into, F_GETPIPE_SZ, 0)
-        for size in [MOST_TUNNELLED, MOST_HELD] {
+        for size in [MOST_HELD, MOST_HELD / 2] {
             if Sockets.control(own.into, F_SETPIPE_SZ, size) >= 0 { break }
         }
         let allowed = Sockets.control(own.into, F_GETPIPE_SZ, 0)
@@ -646,27 +646,9 @@ test "a large pipe is as large as the system allows" {
     }
 }
 
-test "a tunnel may hold more than an answer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        let r = new_rig()?
-        let far = r.without_tls()
-        r.client.tx.push_bytes(pattern(100_000))
-        let _ = flush(mut r.client)
-        r.l.slots[0].session.server.tx.resize(MOST_HELD - 1000, 'y')
-        r.l.slots[0].session.client.bulky = true
-        assert r.l.read_client(0)
-        let got = r.l.slots[0].session.server.piped
-        assert r.l.pipes.refused || got > 1000
-        r.go_back(.Head)
-        assert r.l.slots[0].session.most_up() == MOST_HELD
-        close_wire(far)
-        r.end()
-    }
-}
-
 test "one transfer through a pipe fills the bound and never passes it" {
     provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
-        for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
+        for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_HELD / 2, 0u64), (MOST_HELD / 2, 200_000u64)] {
             let (far, near) = socket_pair()
             let grown = IntOption { value: 4 * 1024 * 1024 }
             // SO_SNDBUF: the peer has more on its way than the bound.

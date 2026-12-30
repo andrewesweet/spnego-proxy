@@ -1769,7 +1769,7 @@ fn survives(mut t: std.Tape) -> bool needs { Log, std.sys.Random, std.sys.Clock 
                 let room = s.most_down() - s.client.waiting()
                 s.piped_down(t.uint_span(0, std.num.min(s.plain_down(), room)))
             } else if s.reads_client() && s.client.rx.is_empty() && s.plain_up() > 0 {
-                let room = s.most_up() - s.server.waiting()
+                let room = MOST_HELD - s.server.waiting()
                 s.piped_up(t.uint_span(0, std.num.min(s.plain_up(), room)))
             },
             _ => {

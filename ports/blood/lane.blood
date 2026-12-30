@@ -551,8 +551,8 @@ fn Pipes.lend(mut p: Pipes) -> Option<Pipe> needs { Sockets } {
     if Sockets.pipe(mut ends, PIPE_FLAGS) != 0 { return .None }
     p.open += 1
     // A system may refuse the first size and still allow the second.
-    if p.open <= p.large && Sockets.control(ends.into, F_SETPIPE_SZ, MOST_TUNNELLED) < 0 {
-        let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD)
+    if p.open <= p.large && Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD) < 0 {
+        let _ = Sockets.control(ends.into, F_SETPIPE_SZ, MOST_HELD / 2)
     }
     .Some(ends)
 }
@@ -1016,7 +1016,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
     if l.slots[i].session.client.bulky {
         let most = l.slots[i].session.plain_up()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
-            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, l.slots[i].session.most_up())
+            let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, MOST_HELD)
             l.slots[i].session.piped_up(n)
             return n > 0
         }

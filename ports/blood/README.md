@@ -165,7 +165,7 @@ A negative duration fails start-up with status 1. This covers `-dial-timeout`,
 | S | `-tunnel-setup-timeout`, default `10m` | Admission of a valid CONNECT to its outcome. Zero disables it. |
 | R | `-response-timeout`, default `5m` | Wait for the next response byte. The time in which the kernel still sends the request does not count, but bytes in the server's own receive buffer are sent. The limit does not run while the proxy itself still holds a part of the request. Once the kernel holds the rest, a server that reads nothing is given up after twice this time at most. Zero disables it. |
 | T | `-idle-timeout`, default `5m` | Shared tunnel silence clock and each direction's blocked-write clock. Zero disables it. |
-| B | `524288` bytes | Bytes held for one direction of one exchange, including refusal data and excluding header sections. Fixed before the exchange starts. |
+| B | `1048576` bytes | Bytes held for one direction of one exchange, including refusal data and excluding header sections. Fixed before the exchange starts. |
 | F | `5s` | Final drain, and a client that takes nothing of a refusal. Fixed, no flag. |
 | Q | `64` | Client connections above K that may wait or be refused while holding a descriptor. Fixed, no flag. |
 | W | `3s` | Wait for a place in a full proxy before a 503. Fixed, no flag. |
@@ -223,8 +223,7 @@ write clock, and they add nothing to the tunnel byte counts.
 With T disabled, a silent tunnel can remain until D. Time spent waiting for a
 client place is covered by W, not by R, S or T.
 
-B is 512 KiB per direction of one exchange, and 1 MiB per direction of an open
-tunnel. The proxy stops reading at 256 KiB pending. One last transfer through a
+B is 1 MiB per direction of one exchange or of an open tunnel. The proxy stops reading at 256 KiB pending. One last transfer through a
 pipe may fill the rest of B. Header sections do not count. The bound is
 independent of traffic and duration.
 
