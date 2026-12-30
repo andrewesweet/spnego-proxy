@@ -79,7 +79,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 	s.configureKeepAlives(conn)
 
 	boundHost := req.Host
-	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)
+	targetConn := s.newServerConn(conn)
 
 	for iter := 0; ; iter++ {
 		if iter > 0 {

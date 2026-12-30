@@ -24,6 +24,7 @@ type ClientSession struct {
 
 	mu   sync.Mutex
 	idle bool
+	room *sendRoom // of the answer that is going out
 
 	reqReader *headReader
 

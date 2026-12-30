@@ -45,6 +45,7 @@ type Config struct {
 	force           context.Context
 	clientKeepAlive bool
 	loopAfter       int
+	places          sessionSlots
 	Upstream        string
 	Provider        TokenProvider
 	Pseudonym       string

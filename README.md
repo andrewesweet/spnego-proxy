@@ -437,7 +437,8 @@ Linux 5.14 the socket from the server holds little too, unless it has grown
 for an earlier answer. This does not cover tunnels, refusals of a tunnel,
 answers to requests with a body, clients that send while they get an answer or
 those that take nothing for 9 seconds, or for less with a `-response-timeout`
-below 24 seconds. A final drain lasts at most five
+below 24 seconds. Nor does it hold once clients take half of `-max-conns`, so
+that a slow one gives its place away sooner, or while the proxy shuts down. A final drain lasts at most five
 seconds. At that limit the receiver can lose both held bytes and bytes
 accepted by TCP but still unacknowledged.
 
@@ -445,7 +446,8 @@ accepted by TCP but still unacknowledged.
 
 `-drain-timeout` defaults to 30 seconds. When it expires the proxy cuts
 remaining connections, including tunnels in their final drain.
-**`-drain-timeout 0` ends the process at the signal.**
+**`-drain-timeout 0` ends the process at the signal.** The rest of a large answer to
+a slow client is then lost, even if the sockets had room for it.
 
 ### Response timeout
 

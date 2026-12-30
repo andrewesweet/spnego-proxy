@@ -328,7 +328,7 @@ func (r *loopRelay) resume(client, server *loopSocket) *tunnel {
 	s.mu.Unlock()
 	s.reqReader = newHeadReader(s.conn)
 	s.reqReader.src.pushed = r.fromClient
-	s.proxyConn = newResponseConn(newDirectConn(upstream), s.cfg.ResponseTimeout)
+	s.proxyConn = s.newServerConn(newDirectConn(upstream))
 	s.proxyConn.reader.src.pushed = r.fromServer
 	s.tunnel, s.first, s.plain = nil, 1, 0
 	if r.served >= loopAfterRequests*4 {

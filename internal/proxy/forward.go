@@ -321,6 +321,15 @@ func (s *ClientSession) beginShutdown() {
 	if s.idle {
 		_ = s.conn.Close()
 	}
+	if s.room != nil {
+		s.room.letGo()
+	}
+}
+
+func (s *ClientSession) newServerConn(conn net.Conn) *responseConn {
+	c := newResponseConn(conn, s.cfg.ResponseTimeout)
+	c.session = s
+	return c
 }
 
 func (s *ClientSession) readNextRequest(iter int, fast *fastRequest) *http.Request {
@@ -363,7 +372,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 		if conn == nil {
 			return false
 		}
-		s.proxyConn = newResponseConn(newDirectConn(conn), s.cfg.ResponseTimeout)
+		s.proxyConn = s.newServerConn(newDirectConn(conn))
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 

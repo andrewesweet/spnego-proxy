@@ -60,6 +60,8 @@ func (s sessionSlots) acquireNow() bool {
 	}
 }
 
+func (s sessionSlots) crowded() bool { return s != nil && 2*len(s) >= cap(s) }
+
 func (s sessionSlots) release() {
 	if s != nil {
 		<-s
@@ -106,6 +108,7 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 func acceptClients(ctx context.Context, l net.Listener, direct *directListener, cfg *Config) *sync.WaitGroup {
 	var wg sync.WaitGroup
 	slots := newSessionSlots(cfg.MaxConns)
+	cfg.places = slots
 	var waiting sessionSlots
 	if slots != nil {
 		waiting = newSessionSlots(maxWaitingClients)

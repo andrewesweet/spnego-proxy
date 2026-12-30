@@ -1322,3 +1322,19 @@ Astra found eight faults in this exchange. Each repair of the code has a test th
 One cost stays. A client that takes a little of the first answer again and again, but wants the second
 one first, waits for it until the first has gone through. Without a bound the sockets take up to a few MiB
 of the first at once. A larger answer had this cost before too.
+
+### Two more faults of the bound, found by a review of Blood
+
+Both were there in Go. The new tests were red on the last head, and round five passes the same tests.
+
+- **A place kept too long.** A client that reads slowly or not at all kept its place while its answer
+  waited for the bound. With `-max-conns` reached, the next client got a 503. Without a bound the answer
+  goes into the sockets, and the place is free after the final drain of 5 s. No answer has a bound now
+  while half of the places or more are taken, and one that stands ends within 0.5 s. Half, because the
+  final drain takes 5 s and a new client waits only 3 s, so the last free place would be too late.
+- **An answer cut at the end.** A stopping proxy cut an answer at `-drain-timeout` that the sockets would
+  have taken. The signal now ends each bound at once, and no answer gets one after it.
+
+Two costs stay. From half of `-max-conns` on, slow clients take as much memory as before round six. If the
+other half of the places fills within about 3 s, a new client can still get a 503. With `-drain-timeout 0`
+the process ends at the signal, so nothing can go into the sockets then.

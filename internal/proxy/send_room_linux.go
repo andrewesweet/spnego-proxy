@@ -30,6 +30,11 @@ const (
 // answer. So such a client has no bound. Nor has one that has stopped to read:
 // it may wait for another answer, which the server sends only once it has
 // written this one, and which has a time limit of its own.
+//
+// A bound also keeps the client's place longer, and a stopping proxy cuts what
+// has not reached the sockets. So there is none once half of the places are
+// taken, which leaves time for a final drain before the last one goes, and none
+// while the proxy stops.
 type sendRoom struct {
 	conn    *net.TCPConn
 	wroteAt time.Time
@@ -44,6 +49,7 @@ type sendRoom struct {
 	locks  int // of the source without the hold
 	bound  bool
 	never  bool
+	places sessionSlots
 	before int // the socket's own limit
 	look   *time.Timer
 	taken  uint64
@@ -60,13 +66,29 @@ func newSendRoom(client net.Conn, server *responseConn) *sendRoom {
 	if server.timeout > 0 {
 		r.patience = min(standsFor, server.timeout/3)
 	}
+	stops := false
+	if s := server.session; s != nil {
+		r.places = s.cfg.places
+		s.setRoom(r)
+		stops = s.ctx.Err() != nil // only after setRoom, or the end of ctx could pass between
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.change(false, conn != nil && !server.mayGrow)
+	r.never = r.never || stops
+	r.change(false, conn != nil && !server.mayGrow && !r.never && !r.places.crowded())
 	return r
 }
 
+func (s *ClientSession) setRoom(r *sendRoom) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.room = r
+}
+
 func (r *sendRoom) end() {
+	if s := r.server.session; s != nil {
+		s.setRoom(nil)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.change(false, false)
@@ -154,10 +176,17 @@ func (r *sendRoom) letGrow() {
 	r.change(false, false)
 }
 
+func (r *sendRoom) letGo() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.never = true
+	r.letGrow()
+}
+
 func (r *sendRoom) limit(bound bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if bound && !r.never && !hasSent(r.conn) {
+	if bound && !r.never && !r.places.crowded() && !hasSent(r.conn) {
 		r.change(true, true)
 	} else {
 		r.letGrow()
@@ -170,7 +199,7 @@ func (r *sendRoom) lookAtClient() {
 	if r.look == nil {
 		return
 	}
-	if hasSent(r.conn) || r.stands() {
+	if hasSent(r.conn) || r.places.crowded() || r.stands() {
 		r.never = true
 		r.letGrow()
 		return
