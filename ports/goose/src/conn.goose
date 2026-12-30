@@ -70,6 +70,7 @@ struct Conn {
     flows:      Flow[2],
     marks:      i64[2],         // what had been passed on before the tunnel
     idle:       i64,
+    asked:      bool,           // the client has spoken last
     reason:     u8[..16],       // why it is over, empty before that and after the log line
     up_total:   i64,
     down_total: i64,
@@ -284,6 +285,17 @@ fn drop_tries() {
         }
     }
 }
+
+// What a server sends here may have to wait until it is rid of an answer to another client,
+// or on another connection of this one. So after half of the time of a clock no answer is
+// held back by the limits for slow clients, in any loop, until that clock is over.
+var pressed: i64 = 0;
+fn hurry(since: i64, until: i64) {
+    let half = since + (until - since) / 2;
+    if net::now >= half { pressed = max(pressed, until); } else { cur.limit = earlier(cur.limit, half); }
+}
+// The same for the clients that keep a place only because of the limit.
+var crowded: i64 = 0;
 
 // The next step runs at the earlier of the two moments. 0 is never.
 fn earlier(a: i64, b: i64) -> i64 { if a == 0 { b } else if b == 0 { a } else { min(a, b) } }

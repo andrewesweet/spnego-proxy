@@ -19,6 +19,7 @@ import struct
 import subprocess
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import lab
@@ -253,7 +254,8 @@ def two_connections(work, use):
             c.recv(4096, socket.MSG_WAITALL)
         c.close()
 
-    clients = [threaded(client, k) for k in range(len(sizes))] + [threaded(sip)]
+    wrong = []
+    clients = [threaded(guard, wrong, client, k) for k in range(len(sizes))] + [threaded(guard, wrong, sip)]
     # One that only pauses keeps the limit.
     slow = p.client()
     slow.sendall(f"GET http://far.test/slow/{len(sizes)} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
@@ -270,6 +272,7 @@ def two_connections(work, use):
     stuck = took.count(None)
     assert not stuck, f"{stuck} of {len(sizes)} clients wait for an answer behind the one that they have not read"
     assert max(took) < 10, took
+    assert not wrong, wrong
     p.stop()
     print(f"  the last of {len(sizes)} second answers came after {max(took):.1f} s, and {waiting} bytes wait for a client that pauses")
 
@@ -277,24 +280,31 @@ def two_connections(work, use):
 # ---- several loops
 
 def stalled(work, use):
-    """What waits for a client that reads nothing has a limit. No shorter clock may run out
-    because of it, neither of this client nor of another one."""
+    """What waits for a client that reads little has a limit. No clock may run out because of
+    it, neither of this client nor of another one, and no byte may be lost."""
     kdc = Kdc(work)
-    size = 1 << 20
+    ca = lab.certificates(work)
 
     class Server(Upstream):
-        """/N is answered with N bytes. All else waits until the last such answer is written."""
+        """/N is answered with N KiB, after a delay. All else waits until that is written."""
 
-        def __init__(self):
+        def __init__(self, delay=0.0, tls=None):
             self.written = threading.Event()
-            super().__init__()
+            self.delay = delay
+            super().__init__(tls)
 
         def serve(self, c):
             c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+            self.contacts += 1
+            if self.tls:
+                if self.contacts > 2:
+                    self.written.wait(20)
+                c = self.tls.wrap_socket(c, server_side=True)
             while head := lab.head_of(c)[0]:
                 target = head.split()[1]
-                if head.startswith("GET") and not target.endswith("/2"):
-                    self.send(c, 200, int(target.split("/")[-1]))
+                if head.startswith("GET") and not target.endswith("/second"):
+                    time.sleep(self.delay)
+                    self.send(c, 200, int(target.split("/")[-1]) << 10)
                 elif target.endswith(".refused.test:443"):
                     self.send(c, 403, int(target.split(".")[0]) << 10)
                 elif target == "open.test:443":
@@ -306,7 +316,9 @@ def stalled(work, use):
                     self.send(c, 200 if head.startswith("GET") else 403, 2)
 
         def send(self, c, status, n):
-            c.sendall(b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n" % (status, n) + bytes(n))
+            c.sendall(b"HTTP/1.1 %d X\r\nContent-Length: %d\r\n\r\n" % (status, n))
+            for at in range(0, n, 16384):
+                c.sendall(bytes(min(n - at, 16384)))
             self.written.set()
 
     wrong = []
@@ -315,90 +327,163 @@ def stalled(work, use):
         if got != wanted:
             wrong.append(f"{what}: {got}, not {wanted}")
 
-    def first(p, fields=""):
-        c = p.client(15)
+    def ask(p, up, size, fields=""):
+        """Not the first request, which would also wait for the login."""
+        assert status(p, "GET http://far.test/0") == 200
+        up.written.clear()
+        before = up.contacts
+        c = p.connected(16384)
+        c.settimeout(15)
         c.sendall(f"GET http://far.test/{size} HTTP/1.1\r\nHost: x\r\n{fields}\r\n".encode())
-        time.sleep(0.3)
+        until("the request", lambda: up.contacts > before)
+        time.sleep(0.1)
         return c
 
-    def whole(what, c):
-        want(what, len(answer(c)[2]), size)
-
     def body(c):
+        """How many KiB of an answer come."""
         try:
             return len(answer(c)[2]) / 1024
-        except OSError:
-            return "reset"
+        except OSError as e:
+            return repr(e)
 
-    # The client reads the second answer first, and that comes only when the first one is written.
-    def response():
-        p = Proxy(use["plain"], kdc, Server(), "-response-timeout", "4s")
-        c = first(p)
-        want("a second answer within -response-timeout", p.get("http://far.test/2")[0], 200)
-        whole("the first answer", c)
-        p.stop()
-
-    def idle():
-        p = Proxy(use["plain"], kdc, Server(), "-idle-timeout", "4s")
-        t = p.connect("open.test:443")
-        c = first(p)
-        t.sendall(b"now")
-        want("a tunnel within -idle-timeout", body_of(t), b"now")
-        whole("the answer beside a tunnel", c)
-        p.stop()
-
-    def body_of(t):
+    def status(p, request):
         try:
+            return answer(p.ask(request + " HTTP/1.1\nHost: x\n\n"))[0]
+        except OSError as e:
+            return repr(e)
+
+    def echoed(t):
+        try:
+            t.sendall(b"now")
             return t.recv(3)
         except OSError as e:
-            return e
+            return repr(e)
 
-    def setup():
-        p = Proxy(use["plain"], kdc, Server(), "-tunnel-setup-timeout", "4s")
-        c = first(p)
-        want("a CONNECT within -tunnel-setup-timeout", answer(p.ask("CONNECT late.test:443 HTTP/1.1\nHost: late.test:443\n\n"))[0], 403)
-        whole("the answer beside a CONNECT", c)
+    # The client begins with the second answer, whose clock may run for long before the first
+    # one meets the limit. Or it takes the first one slowly at the same time.
+    def beside(flag, what, second, wanted, sips, tls=False, clock="2s"):
+        what = f"{what} within {flag} {clock}, {'the client sips' if sips else 'the first answer begins late'}"
+        up = Server(0 if sips or clock != "2s" else 1.2, lab.server_context(work, ssl.TLSVersion.TLSv1_3) if tls else None)
+        p = Proxy(use["plain"], kdc, up, flag, clock, *(["-upstream-tls", "-upstream-ca", str(ca)] if tls else []), loops=2)
+        t = p.connect("open.test:443") if what.startswith("a tunnel") else None
+        c = ask(p, up, 576)
+        got = []
+        waits = threaded(lambda: got.append(second(p, t)))
+        taken = 0
+        while waits.is_alive() and sips:
+            time.sleep(0.15)
+            taken += len(c.recv(4096))
+        waits.join(20)
+        want(what, got, [wanted])
+        if not sips:
+            want("the first answer beside " + what, body(c), 576)
+        c.close()
         p.stop()
 
-    # This client has asked for its last answer, and another one waits for the place.
-    def place():
-        p = Proxy(use["plain"], kdc, Server(), "-max-conns", "1")
-        c = first(p, "Connection: close\r\n")
-        c.shutdown(socket.SHUT_WR)
-        want("the next client at -max-conns", p.get("http://far.test/2")[0], 200)
-        whole("the answer at -max-conns", c)
+    get = lambda p, t: status(p, "GET http://far.test/second")
+    connect = lambda p, t: status(p, "CONNECT late.test:443")
+    parts = [(beside, *case, sips) for sips in (False, True) for case in [
+        ("-response-timeout", "an answer", get, 200),
+        ("-idle-timeout", "a tunnel", lambda p, t: echoed(t), b"now"),
+        ("-tunnel-setup-timeout", "a CONNECT", connect, 403)]]
+    parts += [(beside, "-dial-timeout", "a handshake", get, 200, sips, True) for sips in (False, True)]
+    # No look at the client of the first answer comes in this time.
+    parts += [(beside, "-response-timeout", "an answer", get, 200, False, False, "700ms")]
+
+    # Another client waits for the place of this one, which has asked for its last answer, or
+    # which would soon be sent away.
+    def place(name, fields, half, *flags):
+        up = Server()
+        p = Proxy(use["plain"], kdc, up, "-max-conns", "1", *flags, loops=2)
+        c = ask(p, up, 512, fields)
+        if half:
+            c.shutdown(socket.SHUT_WR)
+        want(f"the next client at -max-conns, {name}", status(p, "GET http://far.test/second"), 200)
+        want(f"the answer at -max-conns, {name}", body(c), 512)
         p.stop()
 
-    def drain():
-        p = Proxy(use["plain"], kdc, Server(), "-drain-timeout", "1s")
-        c = first(p)
-        p.signal()
-        want("the exit status", p.end(), 0)
-        whole("an answer at -drain-timeout", c)
+    parts += [(place, "the last answer", "Connection: close\r\n", True), (place, "a half-closed client", "", True),
+              (place, "a short -read-timeout", "", False, "-read-timeout", "500ms")]
 
-    # The last stage of a connection lasts 5 s. Whether the end of an answer still waits in the
-    # proxy then depends on the size.
-    def last():
-        p = Proxy(use["plain"], kdc, Server())
-        sizes = range(128, 1025, 32)
-        plain = [p.ask(f"GET http://far.test/{n << 10} HTTP/1.1\nHost: x\nConnection: close\n\n") for n in sizes]
-        refused = [p.ask(f"CONNECT {n}.refused.test:443 HTTP/1.1\nHost: x\n\n") for n in sizes]
-        time.sleep(6)
-        want("last answers in KiB", [body(c) for c in plain], [float(n) for n in sizes])
-        want("refusals in KiB", [body(c) for c in refused], [float(n) for n in sizes])
-        p.stop()
+    # The end of an answer may still wait in the proxy when the connection ends. Whether it
+    # does depends on the size.
+    def ends(what, request, end, *flags):
+        p = Proxy(use["plain"], kdc, Server(), "-drain-timeout", "1s", *flags)
+        sizes = range(96, 513, 16)
+        clients = []
+        for n in sizes:
+            c = p.connected(16384)
+            c.settimeout(15)
+            c.sendall(request.format(n).replace("\n", "\r\n").encode())
+            clients.append(c)
+        time.sleep(end)
+        if "drain" in what:
+            p.signal()
+            want("the exit status", p.end(), 0)
+        want(what, [body(c) for c in clients], [float(n) for n in sizes])
+        p.p.kill()
 
-    for t in [threaded(guard, wrong, part) for part in (response, idle, setup, place, drain, last)]:
+    plain = "GET http://far.test/{} HTTP/1.1\nHost: x\n"
+    parts += [(ends, "last answers in KiB", plain + "Connection: close\n\n", 6),
+              (ends, "refusals in KiB", "CONNECT {}.refused.test:443 HTTP/1.1\nHost: x\n\n", 6),
+              (ends, "kept answers in KiB at -read-timeout", plain + "\n", 6, "-read-timeout", "500ms"),
+              (ends, "kept answers in KiB in the drain", plain + "\n", 0.5)]
+
+    for t in [threaded(guard, wrong, *part) for part in parts]:
         t.join(60)
     assert not wrong, "; ".join(wrong)
-    print("  the limit for a client that reads nothing ended before each shorter clock")
+    print(f"  {len(parts)} clocks and ends are not disturbed by a client that reads little")
 
 
-def guard(wrong, part):
+def guard(wrong, part, *args):
+    """A thread cannot fail a case by itself."""
     try:
-        part()
+        part(*args)
     except Exception as e:
-        wrong.append(f"{part.__name__}: {e!r}")
+        where = [line.lineno for line in traceback.extract_tb(e.__traceback__)]
+        wrong.append(f"{part.__name__}{args[:2]}, lines {where}: {e!r}")
+
+
+def guests(work, use):
+    """Each client is handed to the other loop, which is late once, or fails once with it."""
+    kdc, up = Kdc(work), Upstream()
+    trigger = work / "trigger"
+    env = {"PLANT": str(trigger)}
+
+    p = Proxy(use["guest-late"], kdc, up, "-max-conns", "1", loops=2, env=env)
+    kept = p.client()
+    assert p.get(c=kept)[0] == 200
+    trigger.touch()
+    begin = time.monotonic()
+    status = answer(p.client())[0]
+    took = time.monotonic() - begin
+    assert not trigger.exists() and status == 503 and 2.9 < took < 3.5, f"a guest waits for a place for {took:.1f} s: {status}"
+    kept.close()
+    p.stop()
+
+    p = Proxy(use["guest-late"], kdc, up, "-drain-timeout", "3s", loops=2, env=env)
+    trigger.touch()
+    c = p.client()
+    until("the guest", lambda: not trigger.exists())
+    p.signal()
+    until("the drain", lambda: p.said("shutting down, draining connections..."))
+    before = len(up.heads)
+    c.sendall(b"GET http://far.test/ HTTP/1.1\r\nHost: x\r\n\r\n")
+    got = ending(c)[0]
+    assert got == b"" and len(up.heads) == before, f"a guest is served after the signal: {got}"
+    assert p.end() == 0 and p.said("all connections drained")
+
+    p = Proxy(use["guest-lost"], kdc, up, "-max-conns", "2", loops=2, env=env)
+    trigger.touch()
+    assert ending(p.client())[1] == "reset"
+    until("a lost loop", lambda: len(p.said(LOST)) == 1)
+    kept = [p.client() for _ in range(2)]
+    seen = [p.get(c=c)[0] for c in kept]
+    assert seen == [200] * 2, f"a place is lost with a guest: {seen}"
+    for c in kept:
+        c.close()
+    p.stop()
+    print(f"  a late loop refuses its guest after {took:.1f} s, serves none after the signal, and a lost one gives the place back")
 
 
 def spread(work, use):
@@ -454,11 +539,12 @@ def spread(work, use):
         with contextlib.suppress(ConnectionError):
             ends.append(p.get()[0])
 
-    clients = [threaded(arrive) for _ in range(24)]
+    wrong = []
+    clients = [threaded(guard, wrong, arrive) for _ in range(24)]
     p.signal()
     for t in clients:
         t.join(5)
-    assert not any(t.is_alive() for t in clients) and set(ends) <= {200, 503, 0}, ends
+    assert not any(t.is_alive() for t in clients) and set(ends) <= {200, 503, 0} and not wrong, (ends, wrong)
     for c in tunnels:
         c.close()
     begin = time.monotonic()
@@ -1642,7 +1728,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
-    "slow-client": slow_client, "stalled": stalled, "spread": spread, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal,
+    "slow-client": slow_client, "stalled": stalled, "guests": guests, "spread": spread, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal,
     "quick-close": quick_close, "slow-answer": slow_answer, "two-connections": two_connections,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close,
     "grant": grant, "discovery": discovery, "idle": idle, "half-close": half_close, "record": record,

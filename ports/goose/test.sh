@@ -66,6 +66,7 @@ planted() {
 	adoption | adoption-in-drain | spread) echo loop ;;
 	adoption-of-login) echo login login-locked ;;
 	refusal) echo login ;;
+	guests) echo guest-late guest-lost ;;
 	quick-close) echo pause ;;
 	esac
 }
@@ -149,11 +150,18 @@ patient       live two-connections clients wait for an answer behind the one tha
 hold-on       live two-connections clients wait for an answer behind the one that they have not read
 impatient     live two-connections for a client that pauses:
 last-write    live two-connections for a client that sips:
-late-answer   live stalled a second answer within -response-timeout: 504
-late-tunnel   live stalled a tunnel within -idle-timeout:
-late-connect  live stalled a CONNECT within -tunnel-setup-timeout: 504
-sits-on       live stalled the next client at -max-conns: 503
-cut-drain     live stalled drain:
+late-answer   live stalled an answer within -response-timeout 2s,
+late-tunnel   live stalled a tunnel within -idle-timeout 2s,
+late-connect  live stalled a CONNECT within -tunnel-setup-timeout 2s,
+late-shake    live stalled a handshake within -dial-timeout 2s,
+unheard       live stalled an answer within -response-timeout 700ms,
+sits-on       live stalled the next client at -max-conns, a half-closed client: 503
+sits-on-read  live stalled the next client at -max-conns, a short -read-timeout: 503
+cut-drain     live stalled kept answers in KiB in the drain:
+cut-next      live stalled kept answers in KiB at -read-timeout:
+guest-anew    live guests a guest waits for a place for 4.0 s: 503
+guest-admitted live guests a guest is served after the signal:
+guest-unseen  live guests a place is lost with a guest: [200, 503]
 cut-last      live stalled last answers in KiB:
 cut-refusal   live stalled refusals in KiB:
 relenting     live slow-client for a response to an upload:

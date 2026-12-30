@@ -61,6 +61,8 @@ coro fn admitted() -> bool {
         }
         conn::cur.sleep = conn::Sleep.Place;
         conn::cur.limit = conn::cur.since + conn::PLACE_WAIT;
+        let crowds = conn::cur.since + conn::PLACE_WAIT / 3;
+        if net::now >= crowds { conn::crowded = conn::cur.limit; } else { conn::cur.limit = crowds; }
         yield;
     }
     return true;

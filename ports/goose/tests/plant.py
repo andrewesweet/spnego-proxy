@@ -18,6 +18,9 @@ fn planted() -> bool {
 }
 """
 
+# Hands each client to the other loop.
+HANDED = ("shared.goose", "    let mine = sys::peek_i32(loop_at(me));\n", "    if h.loops > 1 { return (me + 1) % h.loops; }\n    let mine = sys::peek_i32(loop_at(me));\n")
+
 PLANTS = {
     # ---- failed checks
     # In the step of a connection, when a tunnel to burst.test has got 5000 bytes.
@@ -32,6 +35,11 @@ PLANTS = {
     # The same while the thread holds the mutex of the shared state.
     "login-locked": [("attempt.goose", "// Asks for the service ticket with the held TGT.\nfn service(h: shared::Hub&) -> Got {\n",
                       TRIGGER + "fn service(h: shared::Hub&) -> Got {\n    if planted() { shared::with(h) { h.state.count = 77; assert(false); }; }\n")],
+
+    # The loop that gets a client is late with it, or fails before it has registered it.
+    "guest-late": [HANDED, ("events.goose", "fn woken() {\n", TRIGGER + "fn woken() {\n    if planted() { sleep_ms(1000); net::now = clock_ns(); }\n")],
+    "guest-lost": [HANDED, ("events.goose", "fn welcome(", TRIGGER + "fn welcome("),
+                   ("events.goose", "    conn::cur.tags[conn::CLIENT] = conn::watch(", "    assert(!planted());\n    conn::cur.tags[conn::CLIENT] = conn::watch(")],
 
     # ---- each event of a server waits before it is handled
     "pause": [("events.goose", "    step(k);\n}\n\nfn visit", "    if tag == conn::cur.tags[conn::SERVER] { sleep_ms(60); }\n    step(k);\n}\n\nfn visit")],
@@ -83,11 +91,19 @@ PLANTS = {
     "impatient": [("events.goose", "conn::cur.watch.looks == LOOKS", "conn::cur.watch.looks == 0")],
     "patient": [("events.goose", "conn::cur.watch.looks == LOOKS", "conn::cur.watch.looks == 100")],
     "last-write": [("events.goose", "conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd)", "conn::cur.client.passed")],
-    "late-answer": [("events.goose", "[config::v.response, config::v.idle, ", "[config::v.idle, ")],
-    "late-tunnel": [("events.goose", "[config::v.response, config::v.idle, ", "[config::v.response, ")],
-    "late-connect": [("events.goose", "config::v.idle, config::v.setup] {", "config::v.idle] {")],
-    "sits-on": [("events.goose", "conn::cur.watch.looks > 0 && keeps_place()", "false")],
-    "cut-drain": [("events.goose", "    if client::stop_at > 0 && conn::cur.client.sparing && ", "    if false && ")],
+    "late-answer": [("exchange.goose", "    conn::hurry(until - config::v.response, until);\n", "")],
+    "late-tunnel": [("tunnel.goose", "    if conn::cur.asked { conn::hurry(idle - config::v.idle, idle); }\n", "")],
+    "late-connect": [("tunnel.goose", "    if conn::cur.setup > 0 { conn::hurry(conn::cur.setup - config::v.setup, conn::cur.setup); }\n", "")],
+    "late-shake": [("dial.goose", "        if deadline() > 0 { conn::hurry(conn::cur.dialled, deadline()); }\n", "")],
+    "unheard": [("events.goose", "    if news { ease_all(); }\n", "")],
+    "sits-on": [("events.goose", " || (hub.crowded > net::now && ends_soon())", "")],
+    "sits-on-read": [("events.goose", "        || (config::v.read > 0 && config::v.read <= conn::PLACE_WAIT / 2);", ";")],
+    "cut-drain": [("events.goose", "    if client::stop_at > 0 || hub.pressed", "    if hub.pressed"),
+                  ("client.goose", "    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }\n", "")],
+    "cut-next": [("serve.goose", "if net::held(conn::cur.client) > 0 && !conn::client_gone() { client::linger(conn::DRAIN); }", "")],
+    "guest-anew": [("events.goose", "    conn::cur.since = since;\n", "    conn::cur.since = net::now;\n")],
+    "guest-admitted": [("events.goose", "    // Nothing that this client sends after the signal is served.\n    client::stop_at = hub.stop_at;\n", "")],
+    "guest-unseen": [("events.goose", "    conn::store(k);\n    run_marker(k);\n", "    run_marker(k);\n")],
     "cut-last": [("client.goose", "    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }\n", "")],
     "cut-refusal": [("tunnel.goose", "        net::ease(conn::cur.client);\n", "")],
     "hold-on": [("events.goose", "        conn::cur.quick = true;\n        net::keep_still(conn::cur.server, false);\n        net::make_wide(conn::cur.server);\n", "")],
@@ -120,7 +136,7 @@ PLANTS = {
     "old-name": [("attempt.goose", "if known && !moved {", "if known {"),
                  ("attempt.goose", "                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }\n", "")],
     "trust-short": [("exchange.goose", "    net::doubt(conn::cur.server);\n", "")],
-    "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { run(); return; }", "if conn::cur.mode != conn::Mode.Refusal { run(); return; }")],
+    "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { conn::cur.mode", "if conn::cur.mode != conn::Mode.Refusal { conn::cur.mode")],
     "blank-gap": [("pattern.goose", "http::is_blank(s[from]) || http::is_blank(s[i - 1])", "http::is_blank(s[from])")],
     "any-octet": [("pattern.goose", "    while i < s.len && http::TEXT[s[i]] {", "    while i < s.len && s[i] != '\\r' {")],
     "zero-length": [("pattern.goose", " || s[from] == '0'", "")],

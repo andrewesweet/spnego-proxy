@@ -27,8 +27,8 @@ These belong to the design. They were not chosen by measurement of the finished 
 ## Foreign functions
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
-The sources declare 164 functions in six libraries: libc 84, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
-They call them at 284 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+The sources declare 169 functions in six libraries: libc 89, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
+They call them at 267 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
 result and the parameters of each function with the headers, by size and as a number or a pointer.
 
@@ -99,7 +99,7 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 47 faults, one at a time. First every check has to pass without a fault. Then
+**Planted faults.** `test.sh faults` plants 80 faults, one at a time. First every check has to pass without a fault. Then
 the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the
@@ -202,6 +202,37 @@ Medians of the baseline on that laptop, 16 blocks, one core:
 
 ## Round two of the optimisation
 
+The race: 12 paired blocks on the laptop, 789 rows, none invalid. The base is 93f0dfbe, round one with its first repair.
+`profile` and the three before it were raced one by one first. `spread` is compared with the four, `pipes2` with `spread`.
+
+| Idea | Technique | Ratio on its target | Lines of `src` |
+| --- | --- | --- | --- |
+| `pattern` | A head like an earlier one goes on without the parser | S1max 1.105 [1.099, 1.121], changing field 1.120 [1.113, 1.134] | +363 -27 |
+| `hold` | The receive buffer on the side of the server stays small while the client is slow | S6 peak 0.290 [0.288, 0.291] | +46 -1 |
+| `desk` | An open tunnel gives back what only its setup needed | S5 0.924 [0.922, 0.925] | +128 -48 |
+| `profile` | clang gets a profile of the published scenarios | S1max 1.030 [1.021, 1.040] | 0 |
+| `spread` | A loop hands a new client to a loop that has at least two fewer | S4 on two cores, time 0.745 [0.700, 0.766] | +83 -6 |
+| `pipes2` | 1 MiB for the pipes that the budget leaves over | S4 CPU on one core 0.926, S3 0.954 down and 0.968 up | +33 -18 |
+
+`quickack` and `pipes` were tried and not kept. So the round used seven of its eight ideas, with `pipes2` as the second form of `pipes`.
+
+| All together against the base | Ratio |
+| --- | --- |
+| S1max, changing field, two cores | 1.124 [1.118, 1.131], 1.123 [1.119, 1.138], 1.110 [1.094, 1.177] |
+| S1 CPU with the delay of a LAN | 0.847 [0.831, 0.863] |
+| S6 peak | 0.294 [0.293, 0.298], 80 to 23.5 MiB |
+| S5 | 0.929 [0.927, 0.931] |
+| S3 CPU, down and up | 0.935, 0.955 |
+| S4 CPU on one core | 0.918 [0.908, 0.942] |
+| S4 on two cores, time | 0.722 [0.712, 0.774], 5.2 to 3.75 s |
+| S4 on two cores, CPU for a GiB | 1.270 [1.105, 1.277] |
+| S2 p99 on one core | 1.039 [0.984, 1.220] |
+
+`spread` costs CPU in S4 on two cores, because it uses both of them now. The repairs of shorter clocks and the review came after this race.
+
+Calls into libraries, all counted by one script: 151 functions at 233 places in the baseline, 164 at 258 after round one, 169
+at 267 now. The 249 and 284 of round one were counted in another way. The five new functions are of libc.
+
 ### A client that sends all before it reads
 
 `lowat` of round one could hang. A client sends a GET and then a large POST on one connection, and reads nothing until the
@@ -225,22 +256,43 @@ The review of the Rust version gave two more cases:
 - **Two connections: Goose hung too.** The client asks for A on one and for B on another, and reads B first. The server sends B
   only when A is written. In `live two-connections` the baseline takes an A of 4 MiB, and round one hung with some of 1.5 MiB
   and more. Nothing on A shows it, so the limit now also ends for a client that has taken nothing for 6 to 8 s, now 6 to 7 s. The loop looks every
-  2 s, and only while the client has no room. A client that pauses for 3.5 s keeps the limit, and so did eight clients like
+  second, and only while the client has no room. A client that pauses for 3.5 s keeps the limit, and so did eight clients like
   those of S6 for 25 s. S6 stays at 71 and 73 MiB.
 - **An urgent byte: Goose did not hang.** It looks at the next byte and does not ask for a number of waiting ones, and that
   look steps over the mark. `live late-reader` sends one now. Ten forms passed: before and in a head, in the content, alone,
   and one for each 64 KiB.
 
 Reviews of the same idea in Go and Blood found shorter clocks that such a limit can outlast. Commit 08c27c80 has all but the
-last of these faults, and the baseline has none. `live stalled` has a part for each, and `test.sh` a planted fault.
+last of these faults, and the baseline has none.
 
 | Fault | Repair |
 | --- | --- |
-| A server sends B only when A is written, and the client reads B first. With `-response-timeout 4s` B became a 504. `-tunnel-setup-timeout` gave a 504 for a CONNECT, and `-idle-timeout` cut a tunnel | The limit ends before half of the shortest of the three |
-| At `-max-conns` a client that reads nothing kept its place with its last answer. Others got a 503 after 3 s | If somebody waits for a place, the limit ends after 2 s for a client on its last answer |
+| A server sends B only when A is written, and the client reads B first. With `-response-timeout 4s` B became a 504. `-tunnel-setup-timeout` gave a 504 for a CONNECT, and `-idle-timeout` cut a tunnel | The first repair looked at the client of A more often. The review showed that it was too late, see there |
+| At `-max-conns` a client that reads nothing kept its place with its last answer. Others got a 503 after 3 s | When a client has waited 1 s for a place, the limit ends for those that would soon be gone |
 | A drain of 1 s cut an answer that would have fitted into the sockets | The stop signal ends the limit for all |
 | Our own find: the last stage of a connection lasts 5 s. When the client read nothing in that time, the end of its last answer was lost, 21 of 288 KiB. The same for a refused CONNECT | No limit there. These bytes are in the memory of the proxy anyway |
 | The time since the last write as the measure of a slow client | Not here. The proxy asks for the bytes that the client has not acknowledged. `live two-connections` has a client that takes 8 KiB a second and keeps the limit |
+
+### The review of round two
+
+Astra reviewed commit 19292bb1 against ebf25212 once, with a run for each finding. All eight were confirmed.
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| The clock of B may be half over before A meets the limit, and a client that takes A slowly never ends it. B still became a 504, and only since `hold` | A connection that has waited for half of its clock tells all loops. Until that clock ends no answer is held back. The handshake with a server has the same clock now | `live stalled` |
+| A kept connection ended with the end of an answer still in the proxy, at the stop signal and at `-read-timeout`. Older than this round | It gets the last stage like every other end | `live stalled` |
+| A client that was in the queue of another loop when the signal came was served | The loop looks at the signal before it takes the client | `live guests` |
+| A failure while a client is registered lost its place for good. Older than this round | The place is written down first | `live guests` |
+| The wait for a place began when the other loop took the client. A 503 came after 4.6 s in place of 3 | The time of the accept goes along | `live guests` |
+| A kept connection held its place too, although a short `-read-timeout` would have ended it. Older than this round | It counts as soon gone | `live stalled` |
+| `live two-connections` passed although each check of a first answer failed: they ran in threads | The threads give their failures to the case | - |
+| The fault `refusal-as-tunnel` could not be planted since `desk` | It can. The whole list of faults ran again | `test.sh faults` |
+
+The review found no difference between `pattern` and the parser, no use of a desk or a pipe after it was given back, and no
+client that was served twice.
+
+What this costs: a server that takes longer than half of a clock, 2.5 minutes by default, lets slow clients of the whole proxy
+have as much memory in the kernel as before round one, until it answers.
 
 ### Answers to the ideas of the other three
 

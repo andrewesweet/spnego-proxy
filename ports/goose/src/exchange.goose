@@ -382,6 +382,7 @@ fn answer_late() -> bool {
     if config::v.response == 0 { return false; }
     let until = max(conn::cur.down_since, conn::cur.server.part) + config::v.response;
     conn::cur.limit = conn::earlier(conn::cur.limit, until);
+    conn::hurry(until - config::v.response, until);
     return net::now >= until;
 }
 

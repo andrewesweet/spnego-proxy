@@ -5,6 +5,7 @@ Everything runs in network, mount and process namespaces of its own, so nothing
 here reaches the machine.
 """
 import contextlib
+import itertools
 import json
 import os
 import re
@@ -250,11 +251,11 @@ def server_context(work, version):
 
 class Proxy:
     all = []
+    # Below the range from which the kernel takes the port of a connection.
+    ports = itertools.count(20000)
 
     def __init__(self, binary, kdc, upstream, *flags, env=None, conf=None, before=(), password=True, loops=1, user="alice"):
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
+        self.port = next(self.ports)
         command = [*before, binary, "-addr", f"127.0.0.1:{self.port}", "-proxy", f"localhost:{upstream.port if upstream else 1}",
                    "-user", user, "-realm", "TEST.LOCAL", "-config", conf or kdc.conf, "-debug", *flags]
         if password:

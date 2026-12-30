@@ -14,7 +14,11 @@ coro fn session() {
     if !client::admitted() { return; }
     loop {
         let c = client::head();
-        if c == answer::Cause.ClientGone { return; }
+        if c == answer::Cause.ClientGone {
+            // The end of the last answer may still wait here.
+            if net::held(conn::cur.client) > 0 && !conn::client_gone() { client::linger(conn::DRAIN); }
+            return;
+        }
         if c != answer::Cause.None {
             request::log_unread(answer::text(c).message);
             client::refuse(c);

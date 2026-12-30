@@ -68,6 +68,7 @@ fn open() {
     conn::cur.setup = 0;
     conn::cur.reason = "";
     conn::cur.idle = net::now;
+    conn::cur.asked = true;
     conn::cur.marks[0] = conn::cur.server.passed;
     conn::cur.up_total = 0;
     conn::cur.down_total = 0;
@@ -93,6 +94,7 @@ fn write_clock(f: conn::Flow&, to: const net::Sock&) -> bool {
     if !holds(f, to) { f.since = 0; return false; }
     if f.since == 0 || moved { f.since = net::now; }
     conn::cur.limit = conn::earlier(conn::cur.limit, f.since + config::v.idle);
+    conn::hurry(f.since, f.since + config::v.idle);
     return net::now >= f.since + config::v.idle;
 }
 
@@ -102,6 +104,8 @@ fn late(moved: bool) -> bool {
     if moved { conn::cur.idle = net::now; }
     let idle = max(conn::cur.idle, conn::cur.server.part) + config::v.idle;
     conn::cur.limit = conn::earlier(conn::cur.limit, idle);
+    // A tunnel is often silent after a word of the server, and then nobody waits.
+    if conn::cur.asked { conn::hurry(idle - config::v.idle, idle); }
     let first = write_clock(conn::cur.flows[0], conn::cur.server);
     let second = write_clock(conn::cur.flows[1], conn::cur.client);
     if net::now >= idle { finish("idle_timeout"); return true; }
@@ -119,12 +123,14 @@ fn step() -> bool {
     let up = conn::cur.up_total;
     let down = conn::cur.down_total;
     let got = received();
+    let asked = conn::cur.client.got;
     let out = net::moved_out(conn::cur.server);
     pump(conn::cur.flows[0], conn::cur.client, conn::cur.server);
     pump(conn::cur.flows[1], conn::cur.server, conn::cur.client);
     count_bytes();
     // Without anything that waits, TLS has sent a message of its own.
     let part = holds(conn::cur.flows[0], conn::cur.server) && net::moved_out(conn::cur.server) != out;
+    if received() != got { conn::cur.asked = conn::cur.client.got != asked; }
     let moved = part || received() != got || conn::cur.up_total != up || conn::cur.down_total != down;
     if aborted(conn::cur.client, moved) { finish("client_aborted"); return true; }
     if aborted(conn::cur.server, moved) { finish("remote_aborted"); return true; }
@@ -242,6 +248,7 @@ coro fn run() {
 
 fn setup_late() -> bool {
     conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.setup);
+    if conn::cur.setup > 0 { conn::hurry(conn::cur.setup - config::v.setup, conn::cur.setup); }
     return conn::cur.setup > 0 && net::now >= conn::cur.setup;
 }
 

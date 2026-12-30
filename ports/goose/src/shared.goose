@@ -40,11 +40,13 @@ struct Hub {
     deaf:        bool,          // a loop has stopped to listen for want of a place
     retry_at:    i64,           // after a failed accept, 0 without one
     retry_after: i64,
+    pressed:     i64,           // until then no limit for slow clients holds an answer back
+    crowded:     i64,           // the same for clients that would soon be gone without it
     wake:        i32[MAX_LOOPS],
 }
 
 // A client that a loop has accepted for another one.
-struct Guest { fd: i32, served: bool, from: sys::Addr }
+struct Guest { fd: i32, served: bool, from: sys::Addr, since: i64 }
 const GUESTS = 32;
 
 enum Stage { Free, Asked, Ready, Left }

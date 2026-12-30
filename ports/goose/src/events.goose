@@ -106,24 +106,13 @@ fn rest_marker() {
     conn::save_header();
 }
 
+const LOOK = conn::SECOND;
 const LOOKS = 6;
 
-// What another connection waits for may come only when the limit has ended here, so the
-// looks are over before half of any clock that could run out there.
-fn look_time() -> i64 {
-    var time = conn::SECOND;
-    for clock in [config::v.response, config::v.idle, config::v.setup] {
-        if clock > 0 { time = min(time, clock / (2 * LOOKS + 2)); }
-    }
-    return time;
-}
-
-// Whether the place of a client that takes nothing would soon be free without the limit,
-// and somebody waits for a place. That one is refused after PLACE_WAIT.
-fn keeps_place() -> bool {
-    if config::v.max_conns <= 0 || !(conn::cur.close || conn::cur.client.ended || conn::cur.client.leaving) { return false; }
-    shared::with(hub) {};
-    return hub.above > 0;
+// Whether this client gives its place back soon after its answer.
+fn ends_soon() -> bool {
+    return conn::cur.close || conn::cur.client.ended || conn::cur.client.leaving
+        || (config::v.read > 0 && config::v.read <= conn::PLACE_WAIT / 2);
 }
 
 // Whether the limit on what waits in the kernel for the client has just ended. The client
@@ -132,23 +121,23 @@ fn keeps_place() -> bool {
 // ends when the client has acknowledged nothing for some looks. After the stop signal only
 // what the kernel has can still reach a client that is slower than the drain.
 fn relents() -> bool {
-    if client::stop_at > 0 && conn::cur.client.sparing && !conn::cur.client.gone {
-        net::ease(conn::cur.client);
-        return true;
-    }
     if !conn::cur.client.sparing || conn::cur.client.writable || conn::cur.client.gone {
         conn::cur.watch.next = 0;
         return false;
     }
+    if client::stop_at > 0 || hub.pressed > net::now || (hub.crowded > net::now && ends_soon()) {
+        net::ease(conn::cur.client);
+        return true;
+    }
     if net::relent(conn::cur.client) { return true; }
     if conn::cur.watch.next == 0 {
-        conn::cur.watch = conn::Watch { next: net::now + look_time(), taken: -1, looks: 0 };
+        conn::cur.watch = conn::Watch { next: net::now + LOOK, taken: -1, looks: 0 };
     } else if net::now >= conn::cur.watch.next {
         let taken = conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd);
         conn::cur.watch.looks = if taken == conn::cur.watch.taken { conn::cur.watch.looks + 1 } else { 0 };
         conn::cur.watch.taken = taken;
-        conn::cur.watch.next = net::now + look_time();
-        if conn::cur.watch.looks == LOOKS || (conn::cur.watch.looks > 0 && keeps_place()) { net::ease(conn::cur.client); return true; }
+        conn::cur.watch.next = net::now + LOOK;
+        if conn::cur.watch.looks == LOOKS { net::ease(conn::cur.client); return true; }
     }
     conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.watch.next);
     return false;
@@ -170,10 +159,25 @@ fn step(k: i64) {
         net::keep_still(conn::cur.server, false);
         net::make_wide(conn::cur.server);
     }
+    if conn::pressed > 0 || conn::crowded > 0 { press(); }
     if !more { bury(k); }
     if more { follow_up(k); }
     conn::store(k);
     rest_marker();
+}
+
+// Tells all loops of a clock that is half over.
+fn press() {
+    let pressed = conn::pressed;
+    let crowded = conn::crowded;
+    conn::pressed = 0;
+    conn::crowded = 0;
+    if hub.pressed >= pressed && hub.crowded >= crowded { return; }
+    shared::with(hub) {
+        hub.pressed = max(hub.pressed, pressed);
+        hub.crowded = max(hub.crowded, crowded);
+    };
+    shared::wake_all(hub);
 }
 
 // The session of a client, or false when it is over. One that ends with a tunnel gives its
@@ -292,14 +296,14 @@ fn accept_one() -> bool {
     let e = sys::errno();
     if host != me && !pass_on(host, fd, from, room) { host = me; }
     if fd < 0 { refused(e, room); return false; }
-    if host == me { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }); }
+    if host == me { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, net::now); }
     return true;
 }
 
 // Gives a new client to another loop. False, and counted here, if that has to stay here.
 fn pass_on(host: i64, fd: i32, from: const sys::Addr&, room: Room) -> bool {
     var passed = false;
-    let guest = shared::Guest { fd: fd, served: room == Room.Served, from: from };
+    let guest = shared::Guest { fd: fd, served: room == Room.Served, from: from, since: net::now };
     shared::with(hub) {
         passed = fd >= 0 && shared::send_guest(hub, host, guest);
         if !passed { shared::count(host, -1); shared::count(me, 1); }
@@ -329,7 +333,9 @@ fn refused(e: i32, room: Room) {
     log::end();
 }
 
-fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
+fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place, since: i64) {
+    // Nothing that this client sends after the signal is served.
+    client::stop_at = hub.stop_at;
     if hub.retry_after != 0 { shared::with(hub) { hub.retry_after = 0; hub.retry_at = 0; }; }
     let k = if free.len > 0 { free.pop() } else { conn::header.top as i64 };
     conn::load(k);
@@ -340,19 +346,32 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
     conn::cur.client.sparing = true;
     conn::cur.from = from;
     conn::cur.place = place;
-    conn::cur.since = net::now;
+    conn::cur.since = since;
     live += 1;
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
+    // Whoever takes over after a failure finds the place in the slot.
+    conn::store(k);
     run_marker(k);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, fd, sys::EPOLL_CTL_ADD);
     conn::take_desk(k);
     let start = serve::session {};
     put_frame(conn::frame_at(k), start, frame_size as u64);
-    conn::store(k);
     step(k);
 }
 
 // ---- messages from other threads
+
+var stopping: bool = false;
+var pressed:  i64  = 0;     // as far as this loop has heard
+var crowded:  i64  = 0;
+
+// Ends the limits that hold an answer back now. Later ones end in relents().
+fn ease_all() {
+    for k in conn::header.top {
+        conn::load(k);
+        if conn::cur.place != conn::Place.None && conn::cur.client.sparing && !conn::cur.client.writable { step(k); }
+    }
+}
 
 fn woken() {
     var n: u8[8] = [0; 8];
@@ -363,10 +382,11 @@ fn woken() {
         // One at a time, so that the loss of this worker costs only one.
         shared::with(hub) { came = shared::take_guest(me, guest); };
         if !came { break; }
-        welcome(guest.fd, guest.from, if guest.served { conn::Place.Served } else { conn::Place.Waiting });
+        welcome(guest.fd, guest.from, if guest.served { conn::Place.Served } else { conn::Place.Waiting }, guest.since);
     }
     batch.clear();
-    if hub.stop_at != 0 && client::stop_at == 0 {
+    if hub.stop_at != 0 && !stopping {
+        stopping = true;
         client::stop_at = hub.stop_at;
         if !conn::header.told { shared::with(hub) { hub.told += 1; }; }
         conn::header.told = true;
@@ -383,6 +403,10 @@ fn woken() {
         conn::cur.listed = false;
         if conn::cur.place != conn::Place.None { step(k); }
     }
+    let news = (hub.pressed > pressed && pressed <= net::now) || (hub.crowded > crowded && crowded <= net::now);
+    pressed = hub.pressed;
+    crowded = hub.crowded;
+    if news { ease_all(); }
 }
 
 fn run_ready() {
@@ -547,7 +571,7 @@ thread_fn worker(from: i32, memory: u64, wake: i32) {
         }
         run_timers();
         run_ready();
-        if client::stop_at == 0 { continue; }
+        if !stopping { continue; }
         if live > 0 && clock_ns() >= client::stop_at + config::v.drain {
             shared::with(hub) { hub.forced = true; };
             end_all();
