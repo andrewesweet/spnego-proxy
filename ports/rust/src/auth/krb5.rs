@@ -19,10 +19,12 @@ use super::{Lent, Mint};
 mod der;
 mod discovery;
 mod key;
+mod seal;
 mod stamp;
 mod template;
 use der::encode as der;
 use discovery::Kdcs;
+use seal::Seal;
 use stamp::Clock;
 use template::{Fresh, Template};
 
@@ -70,6 +72,16 @@ mod ffi {
         pub kind: i32,
         pub length: u32,
         pub contents: *mut u8,
+    }
+
+    impl KeyBlock {
+        pub fn bytes(&self) -> &[u8] {
+            if self.contents.is_null() {
+                return &[];
+            }
+            // SAFETY: whoever set `contents` keeps `length` bytes there as long as `self` lives.
+            unsafe { std::slice::from_raw_parts(self.contents, self.length as usize) }
+        }
     }
 
     /// `krb5_keytab_entry`.
@@ -978,7 +990,7 @@ impl Ticket {
     }
 
     fn learn(&mut self, request: &[u8]) {
-        let key = Key::new(&self.creds);
+        let key = Key::new(&self.creds.1, &self.creds.0.key);
         self.shared = key
             .and_then(|key| Some((Template::learn(request, |cipher| key.decrypt(cipher))?, key)));
     }
@@ -992,9 +1004,10 @@ impl Ticket {
             18 | 20 | 26 => (32, None),
             other => (0, Some(Subkey::new(&key.1, other)?)),
         };
-        let mut random = Zeroizing::new([0; 4 + 32]);
-        let random = &mut random[..4 + length];
+        let mut random = Zeroizing::new([0; 16 + 4 + 32]);
+        let random = &mut random[..16 + 4 + length];
         crate::random::fill(random);
+        let (first, random) = random.split_first_chunk()?;
         let (sequence, subkey) = random.split_first_chunk()?;
         let plain = template.authenticator(&Fresh {
             second,
@@ -1004,21 +1017,36 @@ impl Ticket {
             // As in the library: positive, and room to count on without passing 32 bits.
             sequence: (u32::from_ne_bytes(*sequence) & 0x3fff_ffff).max(1),
         });
-        Some(template.token(&key.encrypt(&plain)?))
+        let cipher = match &key.3 {
+            Some(seal) => seal.encrypt(first, &plain),
+            None => key.encrypt(&plain),
+        };
+        Some(template.token(&cipher?))
     }
 }
 
 /// The session key and the keys derived from it. Used by one thread at a time.
-struct Key(ffi::Key, Rc<Context>, i32);
+struct Key(ffi::Key, Rc<Context>, i32, Option<Seal>);
 
 impl Key {
-    fn new(creds: &Creds) -> Option<Self> {
-        let context = Rc::clone(&creds.1);
+    fn new(context: &Rc<Context>, block: &ffi::KeyBlock) -> Option<Self> {
         let mut raw = ptr::null_mut();
         // SAFETY: context and key are live; the call copies the key, and raw can hold the result.
-        let code =
-            unsafe { ffi::krb5_k_create_key(context.0, &raw const creds.0.key, &raw mut raw) };
-        (code == 0).then_some(Self(raw, context, creds.0.key.kind))
+        let code = unsafe { ffi::krb5_k_create_key(context.0, block, &raw mut raw) };
+        if code != 0 {
+            return None;
+        }
+        let mut key = Self(raw, Rc::clone(context), block.kind, None);
+        // The library has to be able to read what the other one writes.
+        let probe = *b"some twenty octets..";
+        key.3 = key::Kind::of(key.2)
+            .and_then(|kind| Seal::new(kind, block.bytes()))
+            .filter(|seal| {
+                let text = seal.encrypt(&[7; 16], &probe);
+                text.and_then(|text| key.decrypt(&text))
+                    .is_some_and(|plain| *plain == probe)
+            });
+        Some(key)
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
@@ -1113,8 +1141,7 @@ impl<'a> Subkey<'a> {
     }
 
     fn bytes(&self) -> &[u8] {
-        // SAFETY: the library set `contents` to `length` bytes that live as long as `self`.
-        unsafe { std::slice::from_raw_parts(self.0.contents, self.0.length as usize) }
+        self.0.bytes()
     }
 }
 
@@ -1338,6 +1365,34 @@ impl Tickets for KerberosTickets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn libkrb5_reads_what_the_seal_writes() {
+        let context = Rc::new(Context::new().unwrap());
+        for (kind, length) in [(17, 16), (18, 32), (19, 16), (20, 32), (25, 16), (26, 32)] {
+            let mut contents: Vec<u8> = (100..100 + length).collect();
+            let block = ffi::KeyBlock {
+                magic: 0,
+                kind,
+                length: length.into(),
+                contents: contents.as_mut_ptr(),
+            };
+            let key = Key::new(&context, &block).unwrap();
+            assert_eq!(key.3.is_some(), kind <= 20, "type {kind}");
+            let text: Vec<u8> = (0..100).collect();
+            for plain in (0..text.len()).map(|end| &text[..end]) {
+                let theirs = key.encrypt(plain).unwrap();
+                assert_eq!(*key.decrypt(&theirs).unwrap(), plain);
+                let Some(seal) = &key.3 else { continue };
+                let mut ours = seal.encrypt(&[3; 16], plain).unwrap();
+                assert_eq!(ours.len(), theirs.len(), "type {kind}");
+                assert_eq!(*key.decrypt(&ours).unwrap(), plain, "type {kind}");
+                assert_ne!(ours, seal.encrypt(&[4; 16], plain).unwrap());
+                ours[17 * plain.len() / 100] ^= 1;
+                assert!(key.decrypt(&ours).is_none(), "type {kind}");
+            }
+        }
+    }
 
     #[test]
     fn ticket_start_uses_local_time_in_both_directions() {
