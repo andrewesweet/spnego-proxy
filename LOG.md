@@ -1249,3 +1249,28 @@ serves the ciphers other than AES with SHA-1. A token takes 1.5 µs and 7 alloca
 - `TestHTTP14PipelinedReuseAfterDialFailure` and five other places dialled a port that they had just
   freed. All use port 1 now, which only root can listen on. `startup_signal_test.go` still frees a port
   first, because there the proxy has to listen on it.
+
+### Two repairs, found by the release thread
+
+**A chunk and its length are one system call again.** `net.Buffers` sends its parts with one `writev`
+only if the connection is one of package `net`. The release thread saw in its own branch that the
+wrapper for slow clients hides that. Here the wrapper for direct system calls hid it earlier, so round
+six did not make it worse. The count is from strace, for 100 chunks that came one after the other:
+
+| | System calls that write to the client, for each chunk |
+| --- | --- |
+| Round five | 3 |
+| Round six | 3 |
+| Now | 2 |
+
+Both wrappers now pass the parts on to the socket. The end of a chunk is still a call of its own,
+because it must not wait for the next chunk. A test counts the segments. No scenario of the lab sends
+answers in chunks.
+
+**The refusal of a tunnel has no bound any more.** The proxy closes a refused tunnel if the client
+takes nothing for 5 s. With the bound, a refusal of 512 KiB waited for a client that does not read yet.
+Before round six the socket took all of it, and it does so again.
+
+`master` also has no bound for an answer on the short path if the request had a body. Go keeps that
+one. It takes the short path only once the client has sent its whole body, so the client has no reason
+left not to read.
