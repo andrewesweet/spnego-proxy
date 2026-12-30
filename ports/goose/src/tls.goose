@@ -80,12 +80,12 @@ fn create() -> u8[>..] {
     X509_VERIFY_PARAM_set_hostflags(param, NO_PARTIAL_WILDCARDS_NEVER_SUBJECT);
     // An issuing CA that is listed alone is an anchor (LIBRARY-2).
     X509_VERIFY_PARAM_set_flags(param, PARTIAL_CHAIN);
-    if config::v.upstream_ca.len == 0 { SSL_CTX_set_default_verify_paths(ctx); return []; }
+    if blob::len(config::v.upstream_ca) == 0 { SSL_CTX_set_default_verify_paths(ctx); return []; }
     var path: u8[>..] = [];
-    path.append(config::v.upstream_ca);
+    path.append(blob::text(config::v.upstream_ca));
     path.push(0);
     if SSL_CTX_load_verify_file(ctx, path[0]) != 1 {
-        return str("no CA certificate in ", config::v.upstream_ca, ": ", queued());
+        return str("no CA certificate in ", blob::text(config::v.upstream_ca), ": ", queued());
     }
     return [];
 }

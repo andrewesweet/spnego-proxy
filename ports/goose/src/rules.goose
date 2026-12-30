@@ -13,7 +13,8 @@ struct Bypass { kind: Kind, net: Net, name: u8[..256], entry: u8[..256] }
 
 var allowed:  Net[>..]    = [];
 var bypasses: Bypass[>..] = [];
-var ports:    u64[1024]   = [0; 1024];  // a bit for each
+var ports:    u64         = 0;          // where the bits of all ports are
+const PORTS = 65536;
 
 fn net_of(a: const sys::Addr&) -> Net {
     var n = Net { .. };
@@ -80,16 +81,20 @@ fn admits(a: const sys::Addr&) -> bool {
     return allowed.len == 0 || any(allowed) { contains(it, n) };
 }
 
-fn open_port(n: i64) { ports[n / 64] |= (1 as u64) << (n % 64); }
-fn may_connect(n: i64) -> bool { ((ports[n / 64] >> (n % 64)) & 1) != 0 }
+fn open_port(n: i64) {
+    let at = ports + (n / 8) as u64;
+    sys::poke_u8(at, sys::peek_u8(at) | (1 as u8) << (n % 8));
+}
+fn may_connect(n: i64) -> bool { n >= 0 && n < PORTS && ((sys::peek_u8(ports + (n / 8) as u64) >> (n % 8)) & 1) != 0 }
 
 fn read_ports(list: const u8[:]) -> u8[>..] {
     var wrong: u8[>..] = [];
+    ports = sys::shared_memory(PORTS / 8);
     each_split(list, ',') {
         let entry = trim(it);
         let n, ok = parse_int(entry);
-        if entry == "*" { for p in 65536 { open_port(p); } }
-        else if ok && n > 0 && n < 65536 { open_port(n); }
+        if entry == "*" { for p in PORTS { open_port(p); } }
+        else if ok && n > 0 && n < PORTS { open_port(n); }
         else if entry.len > 0 && wrong.len == 0 { wrong.append(entry); }
     };
     return wrong;

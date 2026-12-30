@@ -219,7 +219,7 @@ fn tell(c: breaker::Change) {
 
 fn tell_rejected() {
     log::begin("WARN", "KDC rejected the configured password; refusing Kerberos logins until the password changes");
-    log::text("password_source", if config::v.password_file.len > 0 { "password file" } else { "terminal input at start-up" });
+    log::text("password_source", if blob::len(config::v.password_file) > 0 { "password file" } else { "terminal input at start-up" });
     log::text("recheck_interval", "5m0s");
     log::end();
 }

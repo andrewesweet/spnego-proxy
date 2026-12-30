@@ -76,7 +76,7 @@ fn read_file(path: const u8[:], wait: i64, out: u8[..4096]&) -> u8[>..] {
 }
 
 fn current(wait: i64, out: u8[..4096]&) -> u8[>..] {
-    if config::v.password_file.len > 0 { return read_file(config::v.password_file, wait, out); }
+    if blob::len(config::v.password_file) > 0 { return read_file(blob::text(config::v.password_file), wait, out); }
     return if shared::read_typed(out) { [] } else { str("no password is kept") };
 }
 
