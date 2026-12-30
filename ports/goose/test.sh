@@ -132,6 +132,8 @@ generous      live slow-client for a response:
 stingy        live slow-client for a tunnel on a fresh connection:
 stingy-kept   live slow-client for a tunnel on a kept connection:
 unrelenting   live late-reader the client waits for the proxy, and the proxy for the client:
+patient       live two-connections clients wait for an answer behind the one that they have not read
+impatient     live two-connections for a client that pauses:
 relenting     live slow-client for a response to an upload:
 late-stop     live adoption-in-drain assert took < 1.5 and p.said("all connections drained")
 '

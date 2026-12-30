@@ -124,13 +124,15 @@ def late_reader(work, use):
     p = Proxy(use["plain"], kdc, up)
     for form in ["sized", "chunked"]:
         for size in [512, 1024, 2048]:
-            for body in [0, 200000]:
-                name = f"{size} KiB, {form}, after a body of {body} bytes"
+            for body, urgent in [(0, False), (0, True), (200000, False)]:
+                name = f"{size} KiB, {form}, after a body of {body} bytes{', behind an urgent byte' if urgent else ''}"
                 url = b"http://far.test/%s/%d" % (form.encode(), size // 32)
                 first = b"POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n" % (url, body) + bytes(body)
                 c = p.client(3)
                 c.sendall(first if body else b"GET %s HTTP/1.1\r\nHost: x\r\n\r\n" % url)
                 time.sleep(0.05)
+                if urgent:
+                    c.send(b"!", socket.MSG_OOB)
                 try:
                     c.sendall(post % (16 << 20) + bytes(16 << 20))
                 except TimeoutError:
@@ -142,6 +144,66 @@ def late_reader(work, use):
                 c.close()
     p.stop()
     print("  answers of 512 KiB to 2 MiB before an upload of 16 MiB that ends before the first read")
+
+
+def two_connections(work, use):
+    """Each client reads its second answer first. Its server sends that only after the first one."""
+    kdc = Kdc(work)
+    sizes = [1 << 20] * 4 + [4 << 20] * 20
+    turns = [(threading.Lock(), threading.Event()) for _ in range(len(sizes) + 1)]
+
+    def serve(c):
+        c.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+        with c:
+            head = lab.head_of(c)[0]
+            turn, begun = turns[int(head.split()[1].split("/")[-1])]
+            if "/second" in head:
+                begun.wait(5)
+            with turn:
+                begun.set()
+                length = 2 if "/second" in head else sizes[0] * 16 if "/slow" in head else sizes[int(head.split()[1].split("/")[-1])]
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % length)
+                for _ in range(length // 32768):
+                    c.sendall(bytes(32768))
+                if length == 2:
+                    c.sendall(b"ok")
+            c.recv(1)
+
+    up = Upstream()
+    up.socket, up.port = lab.listener("127.0.0.1", 0, serve)
+    p = Proxy(use["plain"], kdc, up)
+    took = [None] * len(sizes)
+    kept = []
+
+    def client(k):
+        first, second = p.client(12), p.client(12)
+        kept.append(first)
+        begin = time.monotonic()
+        for c, name in [(first, "first"), (second, "second")]:
+            c.sendall(f"GET http://far.test/{name}/{k} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+        if answer(second)[0] == 200:
+            took[k] = time.monotonic() - begin
+        assert len(answer(first)[2]) == sizes[k]
+        second.close()
+
+    clients = [threaded(client, k) for k in range(len(sizes))]
+    # One that only pauses keeps the limit.
+    slow = p.client()
+    slow.sendall(f"GET http://far.test/slow/{len(sizes)} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+    for _ in range(3):
+        time.sleep(3.5)
+        waiting = held(slow)
+        assert 0 < waiting <= 131072 + 65536, f"for a client that pauses: {waiting}"
+        for _ in range(4):
+            slow.recv(1 << 20)
+    slow.close()
+    for t in clients:
+        t.join(15)
+    stuck = took.count(None)
+    assert not stuck, f"{stuck} of {len(sizes)} clients wait for an answer behind the one that they have not read"
+    assert max(took) < 10, took
+    p.stop()
+    print(f"  the last of {len(sizes)} second answers came after {max(took):.1f} s, and {waiting} bytes wait for a client that pauses")
 
 
 # ---- STD-N1
@@ -1303,7 +1365,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
-    "slow-client": slow_client, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close,
+    "slow-client": slow_client, "late-reader": late_reader, "two-connections": two_connections, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
     "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "last-word": last_word, "calls": calls,
     "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,

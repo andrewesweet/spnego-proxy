@@ -220,6 +220,17 @@ The bound comes from the listener, so each answer has it, also one to a request 
 sends on while it does not read. Epoll tells of those bytes, so there is no timer. S6 keeps its peak: 65 and 72 MiB, against
 68 and 69 before. `live late-reader` is red without the repair.
 
+The review of the Rust version gave two more cases:
+
+- **Two connections: Goose hung too.** The client asks for A on one and for B on another, and reads B first. The server sends B
+  only when A is written. In `live two-connections` the baseline takes an A of 4 MiB, and round one hung with some of 1.5 MiB
+  and more. Nothing on A shows it, so the limit now also ends for a client that has taken nothing for 6 to 8 s. The loop looks every
+  2 s, and only while the client has no room. A client that pauses for 3.5 s keeps the limit, and so did eight clients like
+  those of S6 for 25 s. S6 stays at 71 and 73 MiB.
+- **An urgent byte: Goose did not hang.** It looks at the next byte and does not ask for a number of waiting ones, and that
+  look steps over the mark. `live late-reader` sends one now. Ten forms passed: before and in a head, in the content, alone,
+  and one for each 64 KiB.
+
 ### Answers to the ideas of the other three
 
 Six lists, [round one](../../docs/plans/port-comparison/ideas-round-one.md) to
