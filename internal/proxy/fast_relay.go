@@ -93,7 +93,7 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 		})
 	}
 
-	r := s.upstreamReader
+	r := s.proxyConn.reader
 	head := r.peekHead()
 	isHEAD := bytes.HasPrefix(*fr.out, []byte(http.MethodHead+" "))
 	if up != nil && up.finished() && up.err == nil {
@@ -154,16 +154,16 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 		out = append(out, headerConnection+": "+connectionClose+crlf...)
 	}
 	out = append(out, crlf...)
-	part, _ := s.upstreamReader.Peek(int(min(bodyLen, int64(s.upstreamReader.Reader.Buffered()))))
+	part, _ := s.proxyConn.reader.Peek(int(min(bodyLen, int64(s.proxyConn.reader.Reader.Buffered()))))
 	out = append(out, part...)
-	_, _ = s.upstreamReader.Discard(len(part))
+	_, _ = s.proxyConn.reader.Discard(len(part))
 	_, err := s.conn.Write(out)
 	rest := bodyLen - int64(len(part))
 	if err == nil {
 		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
 	}
 	if err == nil {
-		_, err = copyExactly(s.conn, s.upstreamReader, rest)
+		_, err = copyExactly(s.conn, s.proxyConn.reader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())
