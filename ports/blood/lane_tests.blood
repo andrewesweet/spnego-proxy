@@ -1173,7 +1173,7 @@ test "a loop takes more waiting clients in a turn the more sockets are ready" {
             p.one.watch_listener(p.hub, true)
             p.busy(ready)
             let turned = try p.one.turn(p.hub, mut p.ready)
-            let taken = p.one.live - tunnels
+            let taken = p.hub.active.load(.SeqCst) - tunnels
             waiting.drain_with { move w => close_wire(move w) }
             p.end()
             assert turned.is_ok() && taken == expected
@@ -1935,6 +1935,63 @@ test "the limit on an answer goes if its client sends the next request or takes 
             close_wire(client)
             close_wire(far)
             r.end()
+        }
+    }
+}
+
+test "a loop hands a new client to one that has at least two fewer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for (tunnels, open, moves) in [(1u64, true, false), (2u64, true, true), (2u64, false, false)] {
+            let (door, address) = open_door()?
+            let fd = std.sys.Net.connect(address, .None)?
+            let guest = wire_on(std.os.into_raw(move fd))
+            let p = new_pair(tunnels)?
+            p.hub.listener = door
+            p.one.watch_listener(p.hub, true)
+            if !open { p.hub.notices.with { mut notices => notices[1].open = false } }
+            for _ in 0..RIG_TURNS {
+                if p.one.live > tunnels || p.hub.expects_tunnels(1) { break }
+                assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
+            }
+            assert p.hub.expects_tunnels(1) == moves && p.hub.active.load(.SeqCst) == tunnels + 1
+            // The one on its way counts, so that the next client stays.
+            if tunnels == 2 { assert p.hub.emptier(0) is .None }
+            p.go_on()
+            assert p.two.live == (if moves { 1 } else { 0 }) && p.one.live + p.two.live == tunnels + 1
+            say(mut guest, "nonsense\r\n\r\n")
+            p.go_on()
+            let _ = read_wire(mut guest)
+            assert std.bytes.starts_with(guest.rx.view_of(), "HTTP/1.1 400 ")
+            close_wire(guest)
+            p.end()
+        }
+    }
+}
+
+test "a client on its way to a loop that ends is closed and leaves its place" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for force in [true, false] {
+            let p = new_pair(2)?
+            let (near, side) = socket_pair()
+            let guest = wire_on(near)
+            assert p.hub.emptier(0) == .Some(1)
+            p.two.leave_listener(p.hub)
+            assert p.two.is_needed(p.hub)
+            let _ = p.hub.active.fetch_add(1, .SeqCst)
+            p.hub.boxes[1].post(.Guest { fd: side, place: Place { queued: false } })
+            if force { p.two.abandon(p.hub) } else {
+                p.hub.stop()
+                p.go_on()
+            }
+            assert !p.two.is_needed(p.hub) && p.hub.active.load(.SeqCst) == p.one.live
+            if force {
+                p.one.close(p.hub, 0, false)
+                assert p.hub.notices.with { mut notices => notices[0].live } == 1
+            }
+            let _ = read_wire(mut guest)
+            assert guest.eof || guest.broken
+            close_wire(guest)
+            p.end()
         }
     }
 }

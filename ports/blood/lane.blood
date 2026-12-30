@@ -90,6 +90,8 @@ pub enum Mail {
     Token { slot: u64, serial: u64, result: Result<str, TokenError>, generation: u64, joined: bool, retry_at: u64 }
     Names { slot: u64, serial: u64, result: Result<Vec<str>, str> }
     Tunnels { parcels: Vec<Parcel> }
+    /// A client that another loop has accepted.
+    Guest { fd: i32, place: Place }
 }
 
 pub struct Mailbox {
@@ -101,6 +103,7 @@ pub struct Mailbox {
 @derive(Copy)
 struct Notice {
     open: bool = true
+    live: u64 = 0
     coming: u64 = 0
     busy_at: u64 = 0
 }
@@ -114,7 +117,11 @@ fn Mailbox.post(m: Mailbox, move mail: Mail) {
 }
 
 fn discard_mail(move mail: Mail) {
-    if move mail is .Tunnels { parcels } { parcels.drain_with { move p => forget(p.unpack()) } }
+    match move mail {
+        .Tunnels { parcels } => parcels.drain_with { move p => forget(p.unpack()) },
+        .Guest { place, .. } => { let Place { .. } = move place },
+        .Token { .. } | .Names { .. } => (),
+    }
 }
 
 @derive(Copy)
@@ -724,10 +731,16 @@ fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Socket
     }
     if !l.stopping { l.leave_listener(hub) }
     while hub.expects_tunnels(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
-        if move mail is .Tunnels { parcels } {
-            for i in l.settle(hub, parcels) {
+        match move mail {
+            .Tunnels { parcels } => for i in l.settle(hub, parcels) {
                 l.close(hub, i, !hub.force.load(.SeqCst))
-            }
+            },
+            .Guest { fd, place } => {
+                hub.has_come(l.id)
+                close_raw(fd)
+                hub.give_back(place)
+            },
+            .Token { .. } | .Names { .. } => (),
         }
     }
 }
@@ -752,7 +765,30 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, st
     for i in chosen {
         if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { parcels.push(l.lift(i)) }
     }
+    l.tell_live(hub)
     hub.boxes[id].post(.Tunnels { parcels })
+}
+
+/// One loop often accepts several clients in a row before another one wakes up.
+fn Hub.emptier(h: Hub, than: u64) -> Option<u64> {
+    if h.lanes == 1 { return .None }
+    h.notices.with { mut notices =>
+        let most = notices[than].live + notices[than].coming
+        let found = than
+        for id in 0..notices.len() {
+            let there = notices[id].live + notices[id].coming
+            if notices[id].open && there + 2 <= most && there < notices[found].live + notices[found].coming { found = id }
+        }
+        if found == than { return .None }
+        notices[found].coming += 1
+        .Some(found)
+    }
+}
+
+fn Hub.has_come(h: Hub, id: u64) { h.notices.with { mut notices => notices[id].coming -= 1 } }
+
+fn Lane.tell_live(l: Lane, hub: Hub) {
+    if hub.lanes > 1 { hub.notices.with { mut notices => notices[l.id].live = l.live } }
 }
 
 fn Hub.sleeper(h: Hub, from: u64, now: u64) -> Option<u64> {
@@ -810,7 +846,7 @@ fn forget_wire(mut poller: std.sys.Poller, mut pipes: Pipes, mut w: Wire) needs 
 }
 
 fn Lane.settle(mut l: Lane, hub: Hub, move parcels: Vec<Parcel>) -> Vec<u64> {
-    hub.notices.with { mut notices => notices[l.id].coming -= 1 }
+    hub.has_come(l.id)
     let places: Vec<u64> = []
     for parcel in move parcels {
         let slot = parcel.unpack()
@@ -818,6 +854,7 @@ fn Lane.settle(mut l: Lane, hub: Hub, move parcels: Vec<Parcel>) -> Vec<u64> {
         slot.session.server.serial = l.next_serial()
         places.push(l.seat(slot))
     }
+    l.tell_live(hub)
     places
 }
 
@@ -868,6 +905,10 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 }
                 l.serve(hub, slot, now)
             },
+            .Guest { fd, place } => {
+                hub.has_come(l.id)
+                l.admit(hub, fd, now, place)
+            },
             .Tunnels { parcels } => {
                 let arrived = std.sys.Clock.now()
                 for i in l.settle(hub, parcels) {
@@ -896,7 +937,10 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     let .Some(place) = hub.take_place() else { return false }
     let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
     if outcome is .Client(fd) {
-        l.admit(hub, fd, now, place)
+        match hub.emptier(l.id) {
+            .Some(id) => hub.boxes[id].post(.Guest { fd, place }),
+            .None => l.admit(hub, fd, now, place),
+        }
         return true
     }
     hub.give_back(place)
@@ -959,6 +1003,7 @@ fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, move place: Place)
         session.refuse(.ClientDenied, now)
     }
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
+    l.tell_live(hub)
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
     l.serve(hub, i, now)
 }
@@ -1151,6 +1196,7 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
     l.slots[i].session.retire_parked()
     l.close_retired(i)
     let Slot { place, session, .. } = l.vacate(i)
+    l.tell_live(hub)
     if session.ending != .Completed && session.phase is .Tunnel | .Cut {
         if session.ending is .Open { session.ending = .Shutdown }
         session.client.reset()
