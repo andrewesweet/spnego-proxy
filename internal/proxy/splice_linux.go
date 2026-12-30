@@ -50,14 +50,31 @@ func (p splicePipe) close() {
 	_ = syscall.Close(p.w)
 }
 
+type filledPipe struct {
+	splicePipe
+	left int
+}
+
+func (p *filledPipe) gave(n int) {
+	if p.left -= n; p.left == 0 {
+		putSplicePipe(p.splicePipe)
+	}
+}
+
+func (p *filledPipe) discard() {
+	if p.left > 0 {
+		p.close()
+		p.left = 0
+	}
+}
+
 type splicer struct {
 	dst, src syscall.RawConn
 
 	inOnce, outOnce func(fd uintptr) bool
 
-	pipe    splicePipe
+	pipe    filledPipe
 	limit   int
-	inPipe  int
 	n       int
 	err     error
 	mayWait bool
@@ -77,12 +94,12 @@ func (s *splicer) take(limit int) (int, error) {
 	if s.err != nil || s.n == 0 {
 		return 0, s.err
 	}
-	s.inPipe = s.n
+	s.pipe.left = s.n
 	return s.n, nil
 }
 
 func (s *splicer) in(fd uintptr) bool {
-	if s.pipe, s.err = getSplicePipe(); s.err != nil {
+	if s.pipe.splicePipe, s.err = getSplicePipe(); s.err != nil {
 		s.n = 0
 		return true
 	}
@@ -90,7 +107,7 @@ func (s *splicer) in(fd uintptr) bool {
 	if s.err == nil && s.n > 0 {
 		return true
 	}
-	putSplicePipe(s.pipe)
+	putSplicePipe(s.pipe.splicePipe)
 	if errors.Is(s.err, syscall.EAGAIN) {
 		return false
 	}
@@ -110,21 +127,12 @@ func (s *splicer) give() (int, error) {
 	case s.n == 0:
 		return 0, io.ErrNoProgress
 	}
-	if s.inPipe -= s.n; s.inPipe == 0 {
-		putSplicePipe(s.pipe)
-	}
+	s.pipe.gave(s.n)
 	return s.n, nil
 }
 
-func (s *splicer) discard() {
-	if s.inPipe > 0 {
-		s.pipe.close()
-		s.inPipe = 0
-	}
-}
-
 func (s *splicer) out(fd uintptr) bool {
-	s.n, s.err = splice(s.pipe.r, int(fd), s.inPipe)
+	s.n, s.err = splice(s.pipe.r, int(fd), s.pipe.left)
 	return !errors.Is(s.err, syscall.EAGAIN) || !s.mayWait
 }
 
@@ -156,7 +164,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 	}
 	s := newSplicer(dstRaw, srcRaw)
 	s.mayWait = true
-	defer s.discard()
+	defer s.pipe.discard()
 	for n > 0 {
 		if timeout > 0 {
 			_ = src.SetReadDeadline(time.Now().Add(timeout))
@@ -170,10 +178,10 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 		case taken == 0:
 			return n, io.ErrUnexpectedEOF
 		}
-		for s.inPipe > 0 {
+		for s.pipe.left > 0 {
 			given, err := s.give()
 			if err != nil {
-				return n - int64(s.inPipe), err
+				return n - int64(s.pipe.left), err
 			}
 			n -= int64(given)
 		}
