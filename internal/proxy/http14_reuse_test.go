@@ -130,7 +130,7 @@ func TestHTTP14LocalErrorPipelinedReuse(t *testing.T) {
 }
 
 func TestHTTP14PipelinedReuseAfterDialFailure(t *testing.T) {
-	const refused = "127.0.0.1:1"
+	const refused = refusingAddress
 	for _, direct := range []bool{false, true} {
 		for _, tc := range []struct {
 			name, method, fieldsAndBody string

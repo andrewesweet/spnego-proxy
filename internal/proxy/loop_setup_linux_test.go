@@ -117,12 +117,7 @@ func runSetupScript(t *testing.T, script setupScript, field string) string {
 	})
 	addr := upstream.Addr()
 	if script.refused {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr = l.Addr().String()
-		_ = l.Close()
+		addr = refusingAddress
 	}
 	token := script.token
 	if token == "" {

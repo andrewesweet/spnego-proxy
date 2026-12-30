@@ -11,6 +11,10 @@ import (
 
 const rawIOTimeout = 5 * time.Second
 
+// Only root can listen on port 1, so no other test takes it. A port that was
+// just freed can go to the next listener.
+const refusingAddress = "127.0.0.1:1"
+
 type rawTCPServer struct {
 	ln    net.Listener
 	mu    sync.Mutex
