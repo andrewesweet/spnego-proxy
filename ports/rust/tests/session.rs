@@ -1987,6 +1987,41 @@ async fn only_a_download_has_a_bound() {
     assert_eq!(unsent_bound(here), 0, "a tunnel");
 }
 
+/// The server answers before it reads, and the client reads nothing until it has sent its body.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_answer_that_comes_during_the_upload_has_no_bound() {
+    const LARGE: usize = 6 << 20;
+    let upstream = scripted(|_, mut wire| async move {
+        for size in [300_000, LARGE] {
+            wire.read_head_bytes().await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            wire.write_all(head.as_bytes()).await.unwrap();
+            wire.write_all(&vec![b'y'; size]).await.unwrap();
+        }
+        wire.read_exact(4 * LARGE).await.unwrap();
+    })
+    .await;
+    let proxy = RunningProxy::start(config(upstream, ok_tokens("tok").0)).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    client.write_all(get).await.unwrap();
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(300_000).await.unwrap();
+    assert_ne!(unsent_bound(here), 0, "the download had a bound");
+
+    let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n";
+    let head = format!("{head}Content-Length: {}\r\n\r\n", 4 * LARGE);
+    client.write_all(head.as_bytes()).await.unwrap();
+    let sent = client.write_all(&vec![b'x'; 4 * LARGE]).await;
+    sent.expect("the upload goes on");
+    assert_eq!(unsent_bound(here), 0);
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(LARGE).await.unwrap();
+}
+
 /// TUNNEL-20. A program that ends right after the server has to have written every record.
 #[test]
 fn a_forced_end_leaves_a_record_of_every_tunnel() {

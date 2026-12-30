@@ -582,8 +582,17 @@ where
     let to = out.socket().ok_or_else(unsupported);
     let to = to.map_err(CopyError::Write)?;
     let mut splice = Splice::default();
-    let mut room = (source.patience.is_some() && decoder.plain() > Some(Room::WORTH))
-        .then(|| Room::new(to, from));
+    let mut room = None;
+    if decoder.plain() > Some(Room::WORTH)
+        && let Some((patience, _)) = &source.patience
+    {
+        if let Progress::Sent(_) = patience.progress() {
+            room = Some(Room::new(to, from));
+        } else {
+            // The client may read nothing until it has sent its own body.
+            Room::forget(to);
+        }
+    }
     loop {
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
         let most = room.as_ref().map_or(left, |room| left.min(room.size()));

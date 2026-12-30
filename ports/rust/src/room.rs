@@ -48,7 +48,7 @@ impl<'a> Room<'a> {
         self.size == OPEN
     }
 
-    /// A tunnel has no bound, whatever the requests before it left behind.
+    /// Takes off what earlier answers on the same connection left behind.
     pub(crate) fn forget(reader: &TcpStream) {
         let _ = SockRef::from(reader).set_tcp_notsent_lowat(0);
     }
