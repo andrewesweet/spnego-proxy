@@ -33,5 +33,4 @@ Calls and instructions were counted on a development machine.
 
 - **A bound for slow clients can hurt an honest client.** The list is in the [results](results-last-exchange.md#repairs-that-every-port-needed). Whoever changes
   the bound or the hold runs the 18 `late-reader-*` cases with one and with two workers.
-- **A place for a client that is handed over** has to count for `-max-conns` from the accept on, and only once.
 - **Sockets that inherit options** also inherit those of the slow-client bound. A tunnel has to lift them.
