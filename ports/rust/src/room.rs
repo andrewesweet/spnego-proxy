@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use socket2::SockRef;
 use tokio::net::TcpStream;
+use tokio::time::{Instant, sleep};
+
+use crate::receive::at_mark;
 
 const LEAST: u32 = 128 * 1024;
 const MOST: u32 = 256 * 1024;
@@ -13,6 +16,8 @@ const QUICK: Duration = Duration::from_millis(100);
 const SLOW: Duration = Duration::from_millis(400);
 const AWAY: Duration = Duration::from_millis(5);
 const LOOK: Duration = Duration::from_millis(500);
+/// A client that reads 32 KiB/s takes nothing for 4 s at a time.
+const STUCK: Duration = Duration::from_secs(10);
 
 /// It ends with the body, so nothing else is bounded. Only a quick reader's socket remembers that it needs none.
 #[derive(Debug)]
@@ -54,13 +59,17 @@ impl<'a> Room<'a> {
         let mut waiting: libc::c_int = 0;
         // SAFETY: the call writes one int, which outlives it.
         let result = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut waiting) };
-        result == 0 && waiting > 0
+        // At an urgent mark the count is zero, whatever comes behind it.
+        result == 0 && waiting > 0 || at_mark(reader)
     }
 
+    /// Ends when the bound may be what holds up the reader. It may wait for something that this proxy cannot see, such
+    /// as an answer on another connection.
     pub(crate) async fn blocks(&self) {
+        let start = Instant::now();
         loop {
-            tokio::time::sleep(LOOK).await;
-            if !self.is_open() && Self::may_block(self.reader) {
+            sleep(LOOK).await;
+            if !self.is_open() && (Self::may_block(self.reader) || start.elapsed() >= STUCK) {
                 return;
             }
         }

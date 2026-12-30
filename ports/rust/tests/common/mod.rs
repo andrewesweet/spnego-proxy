@@ -147,6 +147,16 @@ impl Wire {
         Self::new(stream)
     }
 
+    pub fn into_inner(self) -> TcpStream {
+        self.stream
+    }
+
+    /// Sends an urgent byte.
+    pub fn mark(&self) {
+        let socket = socket2::SockRef::from(&self.stream);
+        socket.send_out_of_band(b"!").expect("an urgent byte");
+    }
+
     pub async fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
         timeout(IO_TIMEOUT, self.stream.write_all(data))
             .await
