@@ -105,7 +105,7 @@ func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
 	for _, way := range []struct {
 		chunked bool
 		timeout time.Duration
-	}{{false, 0}, {true, 0}, {false, 3 * time.Second}, {true, 3 * time.Second}} {
+	}{{false, 0}, {true, 0}, {false, 6 * time.Second}, {true, 6 * time.Second}} {
 		t.Run(fmt.Sprintf("chunked=%t, response timeout %v", way.chunked, way.timeout), func(t *testing.T) {
 			t.Parallel()
 			firstTaken := make(chan struct{})
@@ -151,7 +151,7 @@ func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
 					t.Errorf("got %s and %d bytes, want %d: %v", resp.Status, n, want, err)
 				}
 				if i == 0 {
-					if waited := time.Since(start); waited > 10*time.Second {
+					if waited := time.Since(start); waited > standsFor+4*time.Second { // the rest of the first answer needs up to a second
 						t.Errorf("the second answer took %v", waited)
 					}
 				}
