@@ -26,7 +26,8 @@ struct State {
     ticket: Option<Lent>,
     due: Option<SystemTime>,
     generation: u64,
-    waiters: Option<Vec<Reply>>,
+    /// Who waits for the job that is under way. `None` means that there is no job.
+    under_way: Option<Vec<Reply>>,
 }
 
 impl State {
@@ -109,7 +110,7 @@ impl Tokens {
         let refresh = usable
             && !fresh
             && (retry.is_some() || state.due.is_some_and(|at| SystemTime::now() >= at));
-        if state.waiters.is_none() && (refresh || (!usable && must_wait && reply.is_some())) {
+        if state.under_way.is_none() && (refresh || (!usable && must_wait && reply.is_some())) {
             let job = if refresh {
                 Job::Refresh {
                     challenge: retry.is_some(),
@@ -124,10 +125,10 @@ impl Tokens {
                 }
                 return;
             }
-            state.waiters = Some(Vec::new());
+            state.under_way = Some(Vec::new());
         }
         if must_wait
-            && let Some(waiters) = &mut state.waiters
+            && let Some(waiters) = &mut state.under_way
             && let Some(done) = reply.take()
         {
             waiters.push(done);
@@ -159,7 +160,7 @@ impl Drop for OnStop {
     fn drop(&mut self) {
         let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         state.stopped = true;
-        let waiters = state.waiters.take().unwrap_or_default();
+        let waiters = state.under_way.take().unwrap_or_default();
         drop(state);
         for reply in waiters {
             reply(Err(stopped()));
@@ -201,7 +202,7 @@ where
                 waited: true,
             };
             let mut first = result.as_ref().and_then(|r| r.as_ref().ok()).cloned();
-            let waiters = state.waiters.take().unwrap_or_default();
+            let waiters = state.under_way.take().unwrap_or_default();
             drop(state);
             for reply in waiters {
                 let state = shared.lock().unwrap_or_else(PoisonError::into_inner);

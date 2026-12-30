@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"io"
 	"net"
 	"sync"
 )
@@ -17,15 +18,18 @@ type responseBuffer struct {
 	buf  [responseBufferSize]byte
 }
 
-func newResponseBuffer(conn net.Conn) *responseBuffer {
+func (c *responseConn) writeBuffered(client net.Conn, write func(io.Writer) error) error {
 	b := responseBufferPool.Get().(*responseBuffer)
-	b.conn, b.n, b.err = conn, 0, nil
-	return b
-}
-
-func (b *responseBuffer) release() {
+	b.conn, b.n, b.err = client, 0, nil
+	c.beforeWait = b.flush
+	err := write(b)
+	c.beforeWait = nil
+	if ferr := b.flush(); err == nil {
+		err = ferr
+	}
 	b.conn, b.err = nil, nil
 	responseBufferPool.Put(b)
+	return err
 }
 
 func (b *responseBuffer) Write(p []byte) (int, error) {

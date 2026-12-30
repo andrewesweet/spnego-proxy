@@ -10,17 +10,17 @@ import (
 	"time"
 )
 
-func newHeldLoop(t *testing.T) *tunnelLoop {
+func newHeldLoop(t *testing.T) *loopRun {
 	t.Helper()
 	l, err := newTunnelLoop()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = l.file.Close() })
-	return l
+	return &loopRun{tunnelLoop: l}
 }
 
-func (l *tunnelLoop) holdTunnel(t *testing.T, timeout time.Duration) (client, server net.Conn, tun *tunnel) {
+func (l *loopRun) holdTunnel(t *testing.T, timeout time.Duration) (client, server net.Conn, tun *tunnel) {
 	t.Helper()
 	client, inner := tcpPair(t)
 	server, peer := tcpPair(t)
@@ -43,7 +43,7 @@ func (l *tunnelLoop) holdTunnel(t *testing.T, timeout time.Duration) (client, se
 func (t *tunnel) closeAfter(test *testing.T) {
 	test.Cleanup(func() {
 		for i := range t.halves {
-			if !t.loop.left {
+			if !t.loop.left() {
 				t.halves[i].drop()
 				_ = t.halves[i].src.Close()
 			}
@@ -122,7 +122,7 @@ func TestLoopIgnoresTheSecondEventOfAnEndedClient(t *testing.T) {
 	h.turn(0)
 	waitForDone(t, reached)
 	resetConn(h.client)
-	socket := h.t.loop.setup.socket
+	socket := h.u.socket
 	close(answer)
 	waitUnread(t, socket, len("HTTP/1.1 502"))
 	h.turn(0)
@@ -153,7 +153,7 @@ func TestLoopTriesOnceMoreBeforeAnIdleEnd(t *testing.T) {
 	}
 }
 
-func (l *tunnelLoop) holdBlockedWrite(t *testing.T, timeout time.Duration) (server net.Conn, tun *tunnel) {
+func (l *loopRun) holdBlockedWrite(t *testing.T, timeout time.Duration) (server net.Conn, tun *tunnel) {
 	t.Helper()
 	client, server, tun := l.holdTunnel(t, timeout)
 	go func() { _, _ = client.Write(make([]byte, 64<<20)) }()
@@ -190,5 +190,26 @@ func TestLoopNamesTheLimitOfAWrite(t *testing.T) {
 	}
 	if tun.reason != "write_timeout" {
 		t.Errorf("the tunnel ended with %q", tun.reason)
+	}
+}
+
+func TestSecondEndLeavesTheSlotOfTheNextTunnel(t *testing.T) {
+	l := newHeldLoop(t)
+	_, _, first := l.holdTunnel(t, 0)
+	for i := range first.halves {
+		defer first.halves[i].src.Close() //nolint:errcheck // nothing was sent
+	}
+	l.forget(first)
+	_, _, next := l.holdTunnel(t, 0)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("nobody notices the second end")
+			}
+		}()
+		l.forget(first)
+	}()
+	if s := &l.shared.value; s.slots[next.loop.slot] != next || len(s.free) != 0 {
+		t.Errorf("the slot holds %p and %d are free, want %p and none", s.slots[next.loop.slot], len(s.free), next)
 	}
 }

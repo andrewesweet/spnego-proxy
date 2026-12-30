@@ -27,6 +27,10 @@ pub enum AuthError {
     Other(String),
 }
 
+/// Why no attempt was made. It is no failure, so the breaker must not count it.
+#[derive(Debug)]
+pub struct Refusal(pub AuthError);
+
 /// Does no I/O.
 pub trait Mint: Send {
     /// `None` means the ticket owner must look: due for renewal, or something went wrong.
@@ -42,6 +46,7 @@ pub type Lent = Arc<Mutex<dyn Mint>>;
 pub trait TokenSource {
     fn token(&mut self) -> Result<String, AuthError>;
 
+    /// For a caller that has asked `barred`: whatever goes wrong from here on is a failure.
     /// The budget starts at admission, before local checks and any KDC traffic.
     fn token_at(&mut self, _start: Instant) -> Result<String, AuthError> {
         self.token()
@@ -52,9 +57,8 @@ pub trait TokenSource {
         None
     }
 
-    /// A local refusal does not count as an attempt.
     /// A due refresh needs a replacement even if the TGT is still usable.
-    fn barred(&mut self, _now: Instant, _due_refresh: bool) -> Option<AuthError> {
+    fn barred(&mut self, _now: Instant, _due_refresh: bool) -> Option<Refusal> {
         None
     }
 

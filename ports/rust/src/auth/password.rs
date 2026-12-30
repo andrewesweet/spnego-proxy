@@ -11,13 +11,13 @@ use base64::engine::general_purpose::STANDARD;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use super::{AuthError, Lent, TokenSource};
+use super::{AuthError, Lent, Refusal, TokenSource};
 use crate::log;
 
 const ATTEMPT: Duration = Duration::from_secs(30);
+const POLL_EVERY: Duration = Duration::from_millis(10);
 // Leave time for a TGS exchange; an open breaker must answer promptly
 // (BREAKER-1 and 4).
-const POLL_EVERY: Duration = Duration::from_millis(10);
 const FILE_WAIT: Duration = Duration::from_millis(500);
 const RECHECK: Duration = Duration::from_mins(5);
 /// The largest password file, line end included.
@@ -311,6 +311,15 @@ impl Budget {
     }
 }
 
+/// How a login ends that leaves a TGT to use.
+#[must_use]
+#[derive(PartialEq, Eq)]
+enum Tgt {
+    New,
+    /// The KDC gave no new one, and the old one has not expired.
+    Kept,
+}
+
 pub struct PasswordSource<L: Login> {
     login: L,
     input: Input,
@@ -368,7 +377,7 @@ impl<L: Login> PasswordSource<L> {
             "password_source" => self.input.secret.describe(), "recheck_interval" => "5m0s");
     }
 
-    fn login_bar(&mut self, now: Instant, deadline: Instant) -> Option<AuthError> {
+    fn login_bar(&mut self, now: Instant, deadline: Instant) -> Option<Refusal> {
         let paused = self.budget.blocked(now);
         if let Err(message) = checked(
             &mut self.input,
@@ -376,16 +385,18 @@ impl<L: Login> PasswordSource<L> {
             &self.key,
             self.rejection.as_ref(),
         ) {
-            return Some(AuthError::Credential(message));
+            return Some(Refusal(AuthError::Credential(message)));
         }
-        paused.map(|until| AuthError::Temporary {
-            message: "password proofs exhausted".into(),
-            negotiation: false,
-            until,
+        paused.map(|until| {
+            Refusal(AuthError::Temporary {
+                message: "password proofs exhausted".into(),
+                negotiation: false,
+                until,
+            })
         })
     }
 
-    fn log_in(&mut self, deadline: Instant) -> Result<(), AuthError> {
+    fn log_in(&mut self, deadline: Instant) -> Result<Tgt, AuthError> {
         let mut proof = Proof {
             input: &mut self.input,
             deadline,
@@ -419,7 +430,7 @@ impl<L: Login> PasswordSource<L> {
             Ok(tickets) => {
                 self.tickets = Some(tickets);
                 self.proven = false;
-                Ok(())
+                Ok(Tgt::New)
             }
             Err(
                 LoginError::Rejected(_)
@@ -431,7 +442,7 @@ impl<L: Login> PasswordSource<L> {
                 .as_ref()
                 .is_some_and(|t| SystemTime::now() < t.expires()) =>
             {
-                Ok(())
+                Ok(Tgt::Kept)
             }
             Err(error) => Err(self.failure(error, false)),
         }
@@ -439,14 +450,11 @@ impl<L: Login> PasswordSource<L> {
 
     fn attempt(&mut self, start: Instant) -> Result<String, AuthError> {
         let deadline = start + ATTEMPT;
-        if let Some(error) = self.barred(start, false) {
-            return Err(error);
-        }
         let login = self.tickets.is_none()
             || ((self.doubtful || self.due().is_some_and(|at| SystemTime::now() >= at))
                 && self.login_bar(Instant::now(), deadline).is_none());
         if login {
-            self.log_in(deadline)?;
+            let _ = self.log_in(deadline)?;
         }
         loop {
             let tickets = self
@@ -466,8 +474,7 @@ impl<L: Login> PasswordSource<L> {
                     if self.login_bar(Instant::now(), deadline).is_some() {
                         return Err(failure);
                     }
-                    self.log_in(deadline)?;
-                    if self.proven {
+                    if self.log_in(deadline)? == Tgt::Kept {
                         return Err(failure);
                     }
                 }
@@ -516,9 +523,11 @@ impl<L: Login> PasswordSource<L> {
 }
 
 impl<L: Login> TokenSource for PasswordSource<L> {
-    fn barred(&mut self, now: Instant, due_refresh: bool) -> Option<AuthError> {
+    fn barred(&mut self, now: Instant, due_refresh: bool) -> Option<Refusal> {
         if self.closed {
-            return Some(AuthError::Credential("token provider is closed".into()));
+            return Some(Refusal(AuthError::Credential(
+                "token provider is closed".into(),
+            )));
         }
         if self
             .tickets
@@ -535,7 +544,11 @@ impl<L: Login> TokenSource for PasswordSource<L> {
     }
 
     fn token(&mut self) -> Result<String, AuthError> {
-        self.token_at(Instant::now())
+        let now = Instant::now();
+        match self.barred(now, false) {
+            Some(Refusal(error)) => Err(error),
+            None => self.token_at(now),
+        }
     }
 
     fn token_at(&mut self, start: Instant) -> Result<String, AuthError> {

@@ -29,7 +29,7 @@ func TestLoopRefusesAnAnswerBehindTheLimit(t *testing.T) {
 	h := holdLoop(t, cfg)
 	h.send(t, scriptConnect)
 	h.turn(0)
-	waitUnread(t, h.t.loop.setup.socket, len(agreement))
+	waitUnread(t, h.u.socket, len(agreement))
 	time.Sleep(cfg.TunnelSetupTimeout)
 	h.turn(0)
 	if status, _ := h.response(t); status != http.StatusGatewayTimeout {
@@ -59,7 +59,7 @@ func TestLoopDoesNotWaitForServe(t *testing.T) {
 	expectNotReached(t, reached)
 }
 
-func (l *tunnelLoop) expectNoEvent(t *testing.T) {
+func (l *loopRun) expectNoEvent(t *testing.T) {
 	t.Helper()
 	for end := time.Now().Add(20 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
 		if n := l.poll(); n > 0 {
@@ -74,7 +74,7 @@ func TestLoopForgetsASocketThatItHandsBack(t *testing.T) {
 		h := holdLoop(t, defaultTestConfig(upstream, &stubTokenProvider{token: "tok"}))
 		h.send(t, scriptConnect)
 		h.turn(0)
-		waitUnread(t, h.t.loop.setup.socket, 1)
+		waitUnread(t, h.u.socket, 1)
 		h.turn(0)
 		if status, _ := h.response(t); status != http.StatusBadGateway {
 			t.Fatalf("answer %d", status)
@@ -87,7 +87,7 @@ func TestLoopForgetsASocketThatItHandsBack(t *testing.T) {
 		r := l.holdRelay(t, time.Minute)
 		r.request(t, "BREW http://a.example/ HTTP/1.1\r\nHost: a.example\r\nTransfer-Encoding: chunked\r\n\r\n")
 		l.turn(0)
-		if !r.t.loop.left {
+		if !r.t.loop.left() {
 			t.Fatal("the loop keeps a request that is not plain")
 		}
 		_ = closeWrite(r.client)
@@ -97,13 +97,14 @@ func TestLoopForgetsASocketThatItHandsBack(t *testing.T) {
 
 type heldRelay struct {
 	t      *tunnel
+	r      *loopRelay
 	s      *ClientSession
 	client net.Conn
 	server net.Conn
 	done   chan struct{}
 }
 
-func (l *tunnelLoop) holdRelay(t *testing.T, readTimeout time.Duration) *heldRelay {
+func (l *loopRun) holdRelay(t *testing.T, readTimeout time.Duration) *heldRelay {
 	t.Helper()
 	client, near := tcpPair(t)
 	server, far := tcpPair(t)
@@ -111,20 +112,19 @@ func (l *tunnelLoop) holdRelay(t *testing.T, readTimeout time.Duration) *heldRel
 	cfg.ReadTimeout, cfg.loopAfter = readTimeout, loopAfterRequests
 	s := newClientSession(t.Context(), near, cfg)
 	s.proxyConn = newResponseConn(newDirectConn(far), cfg.ResponseTimeout)
-	s.upstreamReader = newHeadReader(s.proxyConn)
 	s.plain = loopAfterRequests
 	if !s.joinsLoop() {
 		t.Fatal("the client cannot join a loop")
 	}
-	h := &heldRelay{t: s.tunnel, s: s, client: client, server: server, done: make(chan struct{})}
-	h.t.loop.slot, h.t.loop.done = l.takeSlot(h.t), func() { close(h.done) }
+	h := &heldRelay{t: s.tunnel, r: s.tunnel.loop.phase.(*loopRelay), s: s, client: client, server: server, done: make(chan struct{})}
+	h.t.loop.slot, h.t.loop.done = l.shared.value.takeSlot(h.t), func() { close(h.done) }
 	for side := range h.t.halves {
 		h.t.loop.fds[side] = h.t.halves[side].src.(*loopSocket).number()
 		if err := l.control(syscall.EPOLL_CTL_ADD, h.t, side, epollIn); err != nil {
 			t.Fatal(err)
 		}
 	}
-	l.await(h.t, time.Now(), readTimeout)
+	l.await(h.t, h.r, time.Now(), readTimeout)
 	h.t.closeAfter(t)
 	return h
 }
@@ -134,7 +134,7 @@ func (h *heldRelay) request(t *testing.T, text string) {
 	if _, err := io.WriteString(h.client, text); err != nil {
 		t.Fatal(err)
 	}
-	if !h.t.loop.left {
+	if !h.t.loop.left() {
 		waitUnread(t, h.t.halves[0].src.(*loopSocket), len(text))
 	}
 }
@@ -146,7 +146,7 @@ func TestLoopTakesARequestThatWasInTime(t *testing.T) {
 	r.request(t, plainRequest)
 	time.Sleep(2 * limit)
 	l.expireRelays()
-	if r.t.loop.left || !r.t.loop.relay.busy() {
+	if r.t.loop.left() || !r.r.busy() {
 		t.Error("the request came to nothing")
 	}
 }
@@ -160,9 +160,9 @@ func TestLoopTakesARestlessClientLater(t *testing.T) {
 	} {
 		l := newHeldLoop(t)
 		r := l.holdRelay(t, time.Minute)
-		r.s.loopAfter, r.t.loop.relay.served = c.before, c.served
+		r.s.loopAfter, r.r.served = c.before, c.served
 		_, _ = r.server.Close(), closeWrite(r.client)
-		l.returnRelay(r.t)
+		l.returnRelay(r.t, r.r)
 		waitForDone(t, r.done)
 		if r.s.loopAfter != c.after {
 			t.Errorf("after %d requests in the loop %d became %d, want %d", c.served, c.before, r.s.loopAfter, c.after)
@@ -202,7 +202,7 @@ func TestClosingLineComesBeforeTheEndOfServe(t *testing.T) {
 func TestLoopCountsARequestFromTheStartOfItsWait(t *testing.T) {
 	l := newHeldLoop(t)
 	r := l.holdRelay(t, time.Minute)
-	l.await(r.t, time.Now().Add(50*time.Millisecond-time.Minute), time.Minute)
+	l.await(r.t, r.r, time.Now().Add(50*time.Millisecond-time.Minute), time.Minute)
 	r.request(t, plainRequest[:20])
 	l.turn(0)
 	_ = r.client.SetReadDeadline(time.Now().Add(rawIOTimeout))

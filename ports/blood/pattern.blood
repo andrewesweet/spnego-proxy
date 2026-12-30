@@ -1,0 +1,103 @@
+/// Heads that differ from the last one on their connection in a few values only. Such a head needs
+/// no parser: its fixed parts are the same bytes, so only the values in the gaps are looked at.
+namespace proxy
+
+const MOST_GAPS: u64 = 4
+/// The longest head that a session keeps for a comparison.
+const LAST_HEAD: u64 = 4096
+/// So many heads in a row may fail to fit before a session stops to make new patterns.
+const MOST_MISSES: u8 = 8
+
+/// A value that changes: its place in the head that came and in the one that went on.
+@derive(Copy)
+struct Gap { from: u64, to: u64, sent: u64, path: bool = false }
+
+struct HeadPattern { came: std.bytes.Bytes, went: std.bytes.Bytes, gaps: Vec<Gap> }
+
+/// Writes to `out` what goes on for the head at the start of `new`, and gives the length of that
+/// head. 0 means that it does not fit, and `out` is as before.
+fn HeadPattern.fit(p: HeadPattern, new: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let start = out.len()
+    let (at, from, sent): (u64, u64, u64) = (0, 0, 0)
+    for g in p.gaps {
+        let value = at + g.from - from
+        let end = if p.is_same(from, g.from, new, at) { value_end(new, value, g.path) } else { value }
+        if end == value {
+            out.truncate(start)
+            return 0
+        }
+        out.push_bytes(p.went.view_range(sent, g.sent))
+        out.push_bytes(new[value..end])
+        sent = g.sent + g.to - g.from
+        from = g.to
+        at = end
+    }
+    let whole = at + p.came.len() - from
+    if whole > LAST_HEAD || !p.is_same(from, p.came.len(), new, at) {
+        out.truncate(start)
+        return 0
+    }
+    out.push_bytes(p.went.view_range(sent, p.went.len()))
+    whole
+}
+
+fn HeadPattern.is_same(p: HeadPattern, from: u64, to: u64, new: [u8], at: u64) -> bool {
+    to - from <= new.len - at && std.bytes.eq(p.came.view_range(from, to), new[at..at + to - from])
+}
+
+/// The end of a value that the parser takes and that goes on as it came, or `at` for any other.
+fn value_end(new: [u8], at: u64, path: bool) -> u64 {
+    let limit = std.num.min(new.len, LAST_HEAD)
+    if at >= limit { return at }
+    let end = std.bytes.find_byte(new, at, limit, if path { ' ' } else { '\r' })
+    if end == limit || end == at { return at }
+    let value = new[at..end]
+    let good = if path { value[0] == '/' && is_path(value) } else {
+        !is_blank(value[0]) && !is_blank(value[value.len - 1]) && (try check_value(value)).is_ok()
+    }
+    if good { end } else { at }
+}
+
+fn is_path(b: [u8]) -> bool {
+    let bad: u8 = 0
+    for c in b {
+        bad |= if c <= 32 || c == 127 { 1 } else { 0 }
+    }
+    bad == 0
+}
+
+/// A field without a rule of its own that went on as it came.
+fn Field.may_change(f: Field) -> bool { f.known == 0 && f.sent != 0 && f.value.len > 0 }
+
+/// The fields that may change: those that did before, and those that differ between two heads in a row.
+fn changing(old: Head, new: Head, before: Vec<u64>) -> Vec<u64> {
+    if old.fields.len() != new.fields.len() { return [] }
+    let out: Vec<u64> = []
+    for i in 0..new.fields.len() {
+        if before.contains(i) || old.bytes(old.fields[i].value) != new.bytes(new.fields[i].value) { out.push(i) }
+    }
+    out
+}
+
+/// The path of a request and where it went, if it may change.
+@derive(Copy)
+struct Path { came: std.bytes.Span, sent: u64 }
+
+/// `None` if too much changes, or something with a rule of its own.
+fn HeadPattern.of(h: Head, path: Option<Path>, changes: Vec<u64>, went: [u8]) -> Option<HeadPattern> {
+    if h.raw.len() > LAST_HEAD { return .None }
+    let gaps: Vec<Gap> = []
+    if path is .Some(p) {
+        // An empty path goes on as a slash, and an asterisk is no path.
+        if p.came.len == 0 || h.bytes(p.came)[0] != '/' { return .None }
+        gaps.push(Gap { from: p.came.off.to_u64(), to: (p.came.off + p.came.len).to_u64(), sent: p.sent, path: true })
+    }
+    for i in changes {
+        let f = h.fields[i]
+        if !f.may_change() || gaps.len() == MOST_GAPS { return .None }
+        gaps.push(Gap { from: f.value.off.to_u64(), to: (f.value.off + f.value.len).to_u64(), sent: f.sent.to_u64() })
+    }
+    let kept = std.bytes.Bytes.with_capacity(went.len)
+    kept.push_bytes(went)
+    .Some(HeadPattern { came: h.raw.clone(), went: kept, gaps })
+}

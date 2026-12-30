@@ -47,8 +47,8 @@ at the same priority. A target of `.` means no service. An empty or unusable
 answer is a failed attempt. Discovery shares the attempt’s 30-second deadline
 and runs only when the proxy needs a KDC. Kerberos uses TCP. This port does
 not use Kerberos over UDP, a KDC proxy or the platform cache.
-Run `sh tools/check_srv.sh` here for the scripted resolver and local KDC test.
-The Linux build links `libresolv` for DNS queries and record parsing.
+Run `sh tools/check_srv.sh` here for the tests that need a KDC and a name server.
+`blood test` skips them. The Linux build links `libresolv` for DNS queries.
 
 MIT Kerberos chooses request encryption types. In tests with MIT 1.20.1
 and a disposable KDC, `permitted_enctypes` supplied the defaults when

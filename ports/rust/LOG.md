@@ -1449,8 +1449,8 @@ something else. Now each has its own:
 | The fault at rest is noted before the sockets go back to tokio | `the_fault_is_in_the_record_even_if_the_tunnel_cannot_go_on` |
 | A pipe that still holds bytes is not used again | `bytes_left_in_a_pipe_never_reach_another_flow` |
 
-Two more breaches change nothing that can be seen. `end_idle` looks for late bytes, and so does the task that it starts. `check` limits the
-wait for the password file, and so does the reader of the file.
+Two more breaches change nothing that can be seen. `end_idle` looked for late bytes, and so does the task that it starts, so the first look
+is gone. `check` limits the wait for the password file, and so does the reader of the file.
 
 These flags stay as they are:
 
@@ -1486,3 +1486,130 @@ These flags stay as they are:
 The facts for everybody: the first three come from this port or were tested here in round four. An answer that comes while the request is
 being written is read (`an_answer_before_the_whole_body_ends_the_client_connection`). A tunnel at rest takes its times along
 (`the_idle_limit_counts_from_the_last_byte_also_at_rest`).
+
+## Round six, 29 December 2026
+
+### A slow client holds less
+
+In S6 64 clients read 32 KiB a second each from bodies of 64 MiB. The proxy held 135 MiB, and 128 MiB of that was in the kernel, for its sockets:
+
+| Where, in MiB | Before | Now |
+| --- | ---: | ---: |
+| Waiting to go to the clients | 64 | 10 |
+| Received from the upstream and not read yet | 64 | 6 to 7 |
+| Peak of the whole proxy | 135 | 23 to 24 |
+
+The bound is Blood's: `TCP_NOTSENT_LOWAT` on the socket of the client. It starts at 128 KiB. It doubles when the client takes twice as much with at
+most 0.1 s of waiting, and halves after 0.4 s of waiting. Above 256 KiB there is none. Two things differ:
+
+- **The receive buffer on the side of the server does not grow while the room is at its smallest.** The first bytes always go fast, because the way
+  to the client is still empty. When Linux sees much read in one round trip, it enlarges that buffer for good, on the loopback to 1 MiB and more.
+  `SO_BUF_LOCK` stops it. The proxy lets go when the room grows, at the end of the body, and as soon as it has to wait 5 ms for the server: then the
+  client is not the slow side.
+- **The socket remembers its room.** A quick client pays for the start with its first large body, and later one `getsockopt` for each body above
+  256 KiB.
+
+The race on the laptop chose the size, with 12 blocks for each program against the end of round five, where S6 peaked at 135.1 MiB:
+
+| Smallest room | S6 peak memory | MiB | S6 p99 of the quick clients | Download CPU | Result |
+| --- | --- | ---: | --- | --- | --- |
+| 32 KiB, and the proxy reads no more at once | 0.557 [0.556, 0.557] | 75.2 | 1.133 [1.080, 1.169] | 0.989 [0.965, 1.005] | dropped, the p99 was over the limit |
+| 64 KiB | 0.571 | 77.0 | 1.040 [1.004, 1.199] | 1.006 | dropped |
+| 128 KiB | 0.591 | 79.7 | 1.033 [1.004, 1.158] | 1.007 | dropped |
+| 128 KiB, and the buffer held | 0.195 [0.193, 0.197] | 26.3 | 0.986 [0.948, 1.045] | 0.989 [0.963, 1.000] | in |
+
+A small room is filled often, and each time for all 64 clients at once, since they read in step. With 32 KiB the proxy made 264 calls of `splice` a
+second on the development machine, with 64 KiB 171 and with 128 KiB 86. Before there were none, because all 128 MiB were in the kernel at the start.
+The first three programs did not win the 21 to 60 MiB on the laptop that they had on the development machine, because there the buffers grew anyway.
+
+**A kernel before 5.14** does not know `SO_BUF_LOCK`. The call fails, and the proxy goes on without the hold. Then it is the third program of the table:
+the room of the client still has its bound, and the receive buffers may grow.
+
+**A server far away.** The hold alone made the first large body of a connection slower, because the buffer could not grow with the distance. With a round
+trip of 30 ms, in ms for the first body of a new connection:
+
+| Body | End of round five | Hold until the room grows | Now |
+| --- | --- | --- | --- |
+| 1 MiB | 242 to 272 | 392 to 452 | 271 to 272 |
+| 4 MiB | 302 | 392 to 513 | 331 to 332 |
+| 16 MiB | 423 | 604 | 423 to 453 |
+
+An earlier form of this text said that a buffer never grows again after a hold. That was wrong. It grew to 6 MiB in each of these runs.
+
+With little room one `splice` often brings less than 16 KiB. That ends splicing only when there is no bound. Otherwise the proxy went back to
+copying in 19 of 150 runs of a test, and copied 700 KB of 1 MiB. The first form of this rule also took zero bytes, the end of the sender, for a
+small piece. `an_answer_that_ends_the_connection_ends_it` and conform (RULE-64) found it.
+
+Only downloads have the bound. Uploads had it too at first, until the review below. Bodies that go on in chunks and tunnels do not pass `splice_body`.
+
+Tried with the room of 32 KiB and dropped:
+
+- A program that forgot the room after each body. It needed 1.135 [1.107, 1.175] of the CPU for downloads of one that remembers it.
+- A rule that waits for 192 KiB before the room grows, and then in two larger steps. The receive buffer grew in 188 of 300 runs with a client that
+  reads nothing. With the simple rule it grew in 54 of 400. With the hold it has not grown in 40.
+
+### What the review of round six found
+
+One reviewer that had not worked on the port read the whole difference to round five. Each finding was checked against the code and the contract.
+
+| Finding | Result |
+| --- | --- |
+| A bounded upload to a slow server that has already answered moves in large steps. Between two of them it looks stopped, and the proxy would cut it (HTTP-18) | right. An upload has no bound any more (`only_a_download_has_a_bound`) |
+| A tunnel inherits the bound of a download before it on the same connection | right. The proxy takes it off (the same test) |
+| The password file is checked twice before a login. If it vanishes in between, the breaker counts an attempt that sent nothing (BREAKER-8) | right, and older than this round. There is one check now (`an_admitted_attempt_is_not_refused_again`) |
+| `a_refresh_that_nobody_waits_for_is_not_started_twice` passes if a refused ticket starts no refresh at all | right. The test waits for the refresh first |
+| The test for a forced end proves neither that the records of the tunnels are written nor that tunnels at rest have one | right. `a_forced_end_leaves_a_record_of_every_tunnel` does both |
+| The test for the cooldown would miss a return to the time that the caller hands in | true, but no fault. The proxy never hands in a time that is still to come, so both give the same end |
+
+Each new test fails when its repair is taken out.
+
+### Types in place of conventions
+
+Each rule here hung on the order of statements or on a habit. A breach now does not compile, or there is no place left for it:
+
+| Rule | What keeps it |
+| --- | --- |
+| A refusal without an attempt is no failure, and the cooldown counts from the end | a `Refusal` does not fit where the breaker counts, and the breaker does not learn when the attempt began |
+| A ticket that has just failed is not asked again if the login brought no new one | `log_in` says whether the ticket is new, and the compiler wants an answer |
+| The fault that a tunnel met at rest is in its record | `Relay::resume` takes it along |
+| Nobody takes a place in the resting table while a tunnel is registered for it | the `Vacancy` holds the lock |
+| One task works on the tunnels at rest | the `Keeper` owns the only poll |
+| A drop of a tunnel resets both connections | only `Relay::commit` makes a relay, and it arms both sockets |
+| The accept loop holds no slot while a client waits | the task of the client takes it |
+| Only a request that changes to the general way takes its read limit along | the short way returns the deadline with that request, and the session has no field for it any more |
+
+The last of them is on the short way. The CPU for each request against the end of round five, in turns of 100 ms on the development machine:
+
+| Program | Equal heads | A changing field |
+| --- | --- | --- |
+| All types but the deadline | 1.010 [1.003, 1.017] | 1.013 [0.992, 1.028] |
+| With the deadline as a value | 0.993 [0.981, 1.001] | 1.001 [0.972, 1.020] |
+
+These ideas stay out, because they make the code longer and rule out no real mistake:
+
+- A value that only the end of all sessions gives: `run` is short, and its test fails if it returns early.
+- One state for a TGT in place of `proven` and `doubtful`: it can be both at once, so nothing would be impossible.
+- One state for the four flags of an upload: two futures share it, so it needs atomics with conversions, about 25 lines more. The
+  combinations that it would forbid do no harm.
+- `Idle` and `Working` in the token queue: the same shape as the `Option` there. A better name for the field did the job.
+- A token for "no byte has gone to the client" that allows another attempt: a CONNECT and a request without a kept connection would
+  have to make one too, so a wrong one compiles just as well. A test finds both breaches.
+
+### Answers to the shared ideas of round five
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The last plain request as a pattern, and gaps for the values that change (Rust) | had them | idea 1 of round five |
+| The key of the password from the library for TLS (Rust) | had it | idea 2 of round five |
+| Little room for a slow client (Blood) | adopted and extended | the bound above. It also keeps the receive buffer of the upstream connection small, from Linux 5.14 on |
+| Equal field lines are not parsed again, and the date is written once a second (Blood) | had them | the pattern compares the whole head, and `http_date` keeps its text for a second |
+| The same, line by line (Blood) | had it, in another form | the gaps of the pattern |
+| The loop waits up to 200 µs in its own epoll set, or 100 µs with one loop (Go) | not practical | it saves calls through the runtime of Go. A thread of tokio waits in `epoll_wait` itself, 1.94 times for each request of S1, and to look without waiting would keep a processor busy |
+| A new connection wakes one loop and not all (Blood) | had it | one task accepts, so one thread wakes |
+| A plain first answer goes the short way too (Go) | not adopted | no scenario measures it, and it won nothing for Go. Here the first request makes the pattern |
+| `io_uring` with one call for each batch (Rust) | tried without a gain | the toys of round five |
+| Accepted sockets inherit their options, `poll` before `accept`, one `getrandom` for each token (Rust) | had them | the time of S2, won back, in round five |
+
+The facts for everybody: the floor, the changing field and the check of the 2xx header section come from this port or were tested here. One task
+accepts all waiting clients in step with the other tasks of its thread, and conform has a case with 600 busy tunnels, which passes with one and
+with two workers.

@@ -20,9 +20,41 @@ type tunnelConn struct {
 	passesOn     atomic.Bool
 	agreeing     bool
 
-	keeps  atomic.Bool
-	keepMu sync.Mutex
-	kept   []byte
+	keeps atomic.Bool
+	kept  keptBytes
+}
+
+// keptBytes are parts of a record that go out later. While the first of them
+// waits or is on its way, all that follow wait behind it.
+type keptBytes struct {
+	mu      sync.Mutex
+	waiting []byte
+	begun   bool
+}
+
+func (k *keptBytes) add(p []byte, first bool) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if !k.begun && !first {
+		return false
+	}
+	k.begun = true
+	k.waiting = append(k.waiting, p...)
+	return true
+}
+
+func (k *keptBytes) next() []byte {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	p := k.waiting
+	k.waiting, k.begun = nil, len(p) > 0
+	return p
+}
+
+func (k *keptBytes) any() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.begun
 }
 
 // keepRecords makes the TLS connection above survive a write that is stopped. TLS
@@ -31,41 +63,18 @@ type tunnelConn struct {
 // after this. The TLS connection then begins no other record but an alert.
 func (c *tunnelConn) keepRecords() { c.keeps.Store(true) }
 
-func (c *tunnelConn) hasKept() bool {
-	c.keepMu.Lock()
-	defer c.keepMu.Unlock()
-	return c.kept != nil
-}
-
 func (c *tunnelConn) keep(p []byte, first bool) bool {
-	if !c.keeps.Load() {
-		return false
-	}
-	c.keepMu.Lock()
-	defer c.keepMu.Unlock()
-	if c.kept == nil && !first {
-		return false
-	}
-	c.kept = append(c.kept, p...)
-	return true
+	return c.keeps.Load() && c.kept.add(p, first)
 }
 
 func (c *tunnelConn) sendKept() error {
-	for {
-		c.keepMu.Lock()
-		p := c.kept
-		if len(p) == 0 {
-			c.kept = nil
-			c.keepMu.Unlock()
-			return nil
-		}
-		c.kept = []byte{}
-		c.keepMu.Unlock()
+	for p := c.kept.next(); len(p) > 0; p = c.kept.next() {
 		_ = c.SetWriteDeadline(time.Time{})
 		if _, err := c.Conn.Write(p); err != nil {
 			return err
 		}
 	}
+	return nil
 }
 
 // crypto/tls accepts a transport FIN between records as EOF. For a proxy
@@ -92,17 +101,11 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 		clock.arriving.Store(0)
 	}
 	for {
-		if clock.stopped.Load() {
-			return 0, net.ErrClosed
-		}
 		remaining := clock.remaining()
 		if remaining <= 0 {
 			return 0, errTunnelIdle
 		}
-		if err := c.SetReadDeadline(time.Now().Add(remaining)); err != nil {
-			return 0, err
-		}
-		if clock.stopped.Load() {
+		if !clock.reads.arm(c.Conn, time.Now().Add(remaining)) {
 			return 0, net.ErrClosed
 		}
 		n, err := c.readTransport(p)
@@ -124,12 +127,12 @@ func (c *tunnelConn) Read(p []byte) (int, error) {
 
 func (c *tunnelConn) Write(p []byte) (int, error) {
 	clock := c.clock.Load()
-	if clock != nil && clock.timeout <= 0 && !clock.stopped.Load() {
+	if clock != nil && clock.timeout <= 0 && !clock.reads.stopped() {
 		// crypto/tls adds its own five-second close_notify deadline.
 		// With no idle limit only the coordinator may cut this write.
 		_ = c.SetWriteDeadline(time.Time{})
 	}
-	if clock == nil || clock.timeout <= 0 || clock.stopped.Load() || c.writeClosed.Load() {
+	if clock == nil || clock.timeout <= 0 || clock.reads.stopped() || c.writeClosed.Load() {
 		if c.keep(p, false) {
 			return len(p), nil
 		}

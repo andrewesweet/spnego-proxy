@@ -209,7 +209,11 @@ func TestSentRequestKeepsItsHost(t *testing.T) {
 	if !ok {
 		t.Fatal("not a request for the short way")
 	}
-	if req := parseSentHeadInPlace(head); req.Method != http.MethodHead || req.Host != "host.example" || req.Header.Get("X") != "y" {
+	sent := string(head)
+	if req := parseSentHead(head); req.Method != http.MethodHead || req.Host != "host.example" || req.Header.Get("X") != "y" {
 		t.Errorf("got %s, host %q, fields %v", req.Method, req.Host, req.Header)
+	}
+	if string(head) != sent {
+		t.Errorf("the head became %q", head)
 	}
 }

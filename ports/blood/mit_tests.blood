@@ -1,0 +1,62 @@
+namespace proxy
+
+/// Reads structures from memory where each byte is its own place.
+shareable extern service Layouts {
+    fn creds(mut to: Creds, from: u64, n: u64) -> u64 = "memcpy";
+    fn entry(mut to: KeyEntry, from: u64, n: u64) -> u64 = "memcpy";
+    fn sealed(mut to: Sealed, from: u64, n: u64) -> u64 = "memcpy";
+    fn polled(mut to: Polled, from: u64, n: u64) -> u64 = "memcpy";
+}
+
+fn u32_from(place: u64) -> u32 { (0x03020100 + place * 0x01010101).to_u32() }
+fn i32_from(place: u64) -> i32 { u32_from(place).to_i32() }
+fn u64_from(place: u64) -> u64 { u32_from(place).to_u64() | u32_from(place + 4).to_u64() << 32 }
+fn Data.lies_at(d: Data, place: u64) -> bool {
+    d.magic == i32_from(place) && d.length == u32_from(place + 4) && d.at == u64_from(place + 8)
+}
+
+/// tools/layouts.c holds the same numbers against the headers.
+test "each field stands where the headers have it" {
+    provide { CMemory, Krb5, Resolver, Layouts } {
+        let bytes = std.bytes.Bytes.new()
+        for i in 0..CREDS_SIZE { bytes.push_byte(i.to_u8()) }
+        let memory = CBuffer.of(bytes.view_of())?
+        let at = memory.place(0, CREDS_SIZE)
+        let c = Creds {}
+        let k = KeyEntry {}
+        let s = Sealed {}
+        let e = ErrorHead {}
+        let l = Lookup {}
+        let f = Found {}
+        let p = Polled { fd: 0, wants: 0 }
+        let _ = Layouts.creds(mut c, at, CREDS_SIZE)
+        let _ = Layouts.entry(mut k, at, KEY_ENTRY_SIZE)
+        let _ = Layouts.sealed(mut s, at, SEALED_SIZE)
+        let _ = Layouts.polled(mut p, at, 8)
+        let _ = CMemory.load_error(mut e, at, ERROR_HEAD_SIZE)
+        let _ = Resolver.load_lookup(mut l, at, LOOKUP_SIZE)
+        let _ = Resolver.load_found(mut f, at, FOUND_SIZE)
+        memory.free()
+        assert c.client == u64_from(8) && c.server == u64_from(16)
+        assert c.key.enctype == i32_from(28) && c.key.length == u32_from(32) && c.key.at == u64_from(40)
+        assert c.auth_time == u32_from(48) && c.start_time == u32_from(52) && c.end_time == u32_from(56) && c.renew_till == u32_from(60)
+        assert c.for_user == u32_from(64) && c.flags == i32_from(68) && c.addresses == u64_from(72)
+        assert c.ticket.lies_at(80) && c.second_ticket.lies_at(96) && c.auth_data == u64_from(112)
+        assert k.who == u64_from(8) && k.time == u32_from(16) && k.version == u32_from(20)
+        assert k.key.enctype == i32_from(28) && k.key.length == u32_from(32) && k.key.at == u64_from(40)
+        assert s.enctype == i32_from(4) && s.version == u32_from(8) && s.text.lies_at(16)
+        assert e.code == u32_from(20)
+        assert l.host == u64_from(0) && l.port == u64_from(8) && l.hints == u64_from(16) && l.found == u64_from(24)
+        assert f.flags == i32_from(0) && f.kind == i32_from(8) && f.len == u32_from(16)
+        assert f.address == u64_from(24) && f.next == u64_from(40)
+        assert p.fd == i32_from(0) && p.wants.to_i32() == 0x0504
+    }
+}
+
+test "an error code of a KDC may be any number" {
+    let cases: Vec<(u32, i32)> = [
+        (24, KRB5KDC_ERR_PREAUTH_FAILED), (25, KRB5KDC_ERR_PREAUTH_REQUIRED), (127, -1765328257),
+        (128, -1765328324), (std.u32.MAX, -1765328324), (0x80000000, -1765328324),
+    ]
+    for (sent, code) in cases { assert kdc_code(sent) == code }
+}

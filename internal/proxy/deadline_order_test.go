@@ -53,8 +53,8 @@ func TestPasswordInTimeIsNotMissing(t *testing.T) {
 	p.guard.threshold = 5
 	a := &ticketAttempt{}
 	err := p.admit(ctx, a)
-	if err == nil || a.missing || tokenErrorToProxyError(err).statusCode != 503 {
-		t.Fatalf("want 503 and a password, got %v, missing = %v", err, a.missing)
+	if err == nil || a.password == passwordMissing || tokenErrorToProxyError(err).statusCode != 503 {
+		t.Fatalf("want 503 and a password, got %v, password = %d", err, a.password)
 	}
 }
 

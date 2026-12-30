@@ -1,0 +1,336 @@
+namespace proxy
+
+/// Two sessions that get the same bytes. Only the first one may use patterns.
+struct Twins { quick: Session, slow: Session, fits: u64 = 0, answers: u64 = 0 }
+
+fn new_twins() -> Twins {
+    let slow = client_says("")
+    slow.work[0].patience = 0
+    slow.work[0].answer_patience = 0
+    Twins { quick: client_says(""), slow }
+}
+
+/// Takes what waits for one side as raw bytes.
+fn emptied(mut w: Wire) -> Vec<u8> {
+    let out = bytes_of(w.tx).slice(w.sent, w.tx.len())
+    let _ = drain(mut w)
+    w.fin = false
+    out
+}
+
+/// What else happens during an exchange.
+@derive(Copy, Eq)
+enum Twist { None, Stopping, ServerLeft, AnswerCut }
+
+fn serve_one(mut s: Session, cfg: Config, request: [u8], answer: [u8], twist: Twist) -> (Vec<u8>, Vec<u8>) needs { Log, std.sys.Random, std.sys.Clock } {
+    s.client.rx.push_bytes(request)
+    let need = s.drive(cfg, false, 0)
+    loop {
+        need = match move need {
+            .Token => s.token_ready(.Ok("dG9rZW4="), cfg, 0),
+            .Dial { .. } => {
+                connect_server(mut s, cfg)
+                s.drive(cfg, false, 0)
+            },
+            .Probe => {
+                let next = s.reuse(twist != .ServerLeft, cfg, 0)
+                if next is .Nothing { s.drive(cfg, false, 0) } else { next }
+            },
+            _ => break,
+        }
+    }
+    let up = emptied(mut s.server)
+    if s.server.is_open() && s.phase is .Exchange {
+        s.server.rx.push_bytes(answer)
+        s.server.eof = twist == .AnswerCut
+        let _ = s.drive(cfg, twist == .Stopping, 0)
+    }
+    (up, emptied(mut s.client))
+}
+
+/// Whether both sessions send the same bytes in both directions.
+fn Twins.agree(mut t: Twins, cfg: Config, request: [u8], answer: [u8], twist: Twist = .None) -> bool needs { Log, std.sys.Random, std.sys.Clock } {
+    let (asked, told) = (t.quick.work[0].pattern is .Some(_), t.quick.work[0].seen is .Some(_))
+    let a = serve_one(mut t.quick, cfg, request, answer, twist)
+    let b = serve_one(mut t.slow, cfg, request, answer, twist)
+    // Each head that is read in full lowers the patience, and only one that took the short way brings it back.
+    if !t.quick.work.is_empty() {
+        if asked && t.quick.work[0].patience == MOST_MISSES { t.fits += 1 }
+        if told && t.quick.work[0].answer_patience == MOST_MISSES { t.answers += 1 }
+    }
+    a == b && t.quick.phase == t.slow.phase && t.quick.keep == t.slow.keep
+}
+
+const LINES: [str; 7] = [
+    "GET /a HTTP/1.1", "GET /b HTTP/1.1", "GET http://a.example/a/longer/target?x=1 HTTP/1.1", "HEAD /a HTTP/1.1", "OPTIONS * HTTP/1.1", "GET /a HTTP/1.0"
+    "POST http://a.example HTTP/1.1"
+]
+const SECTIONS: [str; 26] = [
+    "Host: a.example\r\n", "host: a.example\r\n", "Host: a.example\r\nX: 1\r\n", "Host: a.example\r\nX: 2\r\n", "", "Host: a.example\r\nX:\r\n"
+    "Host: a.example\r\nContent-Length: 0 \r\nConnection: \tkeep-alive\r\n", "Host: a.example\n", "Host : a.example\r\n", "Host: a.example\r\nX: a\x07b\r\n"
+    " X: 1\r\n", "Host: b.example\r\nX: 1\r\n", "Host: a.example\r\nX 1:\r\n", "Host: a.example\r\nX:  1\r\n", "Host: a.example\r\nX: 1 \r\n"
+    "Host: a.example\r\nX: 1\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nX: 123\r\nVia: b\r\nDate: c\r\n", "Host: a.example\r\nX: 1\r\nVia: b\r\nDate: d\r\n"
+    "Host: a.example\r\nX: 1\r\nVia: spnego-proxy-test\r\nDate: c\r\n", "Host: a.example\r\nX: 1\r\nConnection: x\r\n", "Host: a.example\r\nX: 2\r\nConnection: x\r\n"
+    "Host: a.example\r\nX: 2\r\nConnection: close\r\n", "Host: a.example\r\nX: 1\r\n Date: c\r\n", "Host: a.example\r\nX: 1\nVia: b\r\nDate: c\r\n"
+    "Host: a.example\r\nX: 1\r\nX: 1\r\n", "Host: a.example\r\nX: 1\r\nX: 2\r\n"
+]
+
+test "a request after others goes on as if it came alone" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let fits: u64 = 0
+        for line in LINES {
+            for before in SECTIONS {
+                let first = "$line\r\n$before\r\n"
+                let others = ["GET /c HTTP/1.1\r\n$before\r\n", "$line\r\n${SECTIONS[2]}\r\n", "$line\r\n${SECTIONS[3]}\r\n", "$line\r\n${SECTIONS[9]}\r\n", "$line\r\n${SECTIONS[20]}\r\n"]
+                for second in others {
+                    let t = new_twins()
+                    for old in [true, true, false, false, true, false] {
+                        assert t.agree(cfg, std.bytes.of_str(if old { first } else { second }), std.bytes.of_str(OK_ONE))
+                    }
+                    fits += t.fits
+                }
+            }
+        }
+        assert fits > 400
+    }
+}
+
+const FIELDS: [str; 12] = [
+    "X-Trace: ", "Cookie: ", "Accept: ", "Via: ", "Date: ", "X-Forwarded-Proto: ", "TE: ", "User-Agent: ", "Connection: ", "X-Trace:", "ETag: ", "Expect: "
+]
+const VALUES: [str; 12] = ["1", "2", "a longer value; q=1", " 1", "1\t", "", "x-trace", "etag, cookie", "\x01", "é", "a\rb", "keep-alive"]
+
+/// A head whose values change from one to the next, with now and then a changed byte.
+fn any_head(mut t: std.Tape, first: str, names: Vec<u64>, wild: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(first)
+    for n in names {
+        b.push_str(FIELDS[n])
+        b.push_str(VALUES[if wild { t.pick(VALUES.len()) } else { t.pick(3) }])
+        b.push_str("\r\n")
+    }
+    b.push_str("\r\n")
+    if wild && t.pick(3) == 0 { b.set(t.pick(b.len()), t.pick(256).to_u8()) }
+    b
+}
+
+fn any_names(mut t: std.Tape) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for _ in 0..t.uint_span(0, 7) { out.push(t.pick(FIELDS.len())) }
+    out
+}
+
+test "heads whose values change at random go on as if each came alone" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        verify.property(.{ seed: 6201, trials: 5000, name: "pattern-twins" }, { mut t =>
+            let cfg = test_config(["", "*"][t.pick(2)])
+            cfg.x_forwarded_for = t.pick(3) == 0
+            let twins = new_twins()
+            let (asked, told) = (any_names(mut t), any_names(mut t))
+            let good = true
+            for _ in 0..t.uint_span(3, 9) {
+                let line = ["GET /a", "GET /b?c=d", "GET http://a.example/x", "GET http://a.example/y/z", "GET http://a.example", "GET http://b.example/x"][t.pick(6)]
+                let request = any_head(mut t, "$line HTTP/1.1\r\nHost: a.example\r\n", asked, t.pick(4) == 0)
+                let answer = any_head(mut t, "HTTP/1.1 200 OK\r\nContent-Length: ${t.pick(2)}\r\n", told, t.pick(4) == 0)
+                if t.bool() { answer.push_byte('x') }
+                good = good && twins.agree(cfg, request.view_of(), answer.view_of())
+                if twins.quick.work.is_empty() || !(twins.quick.phase is .Head) { break }
+            }
+            good
+        })
+    }
+}
+
+test "values that change become gaps, up to four, and equal heads need none" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        for changing in [0u64, 1, 3, 4, 5] {
+            let t = new_twins()
+            for round in 0..12 {
+                let request = std.bytes.of_str("GET http://a.example/${if changing > 0 { round } else { 0 }} HTTP/1.1\r\nHost: a.example\r\n")
+                for i in 1..5 { request.push_bytes(std.bytes.of_str("X-$i: ${if i < changing { round } else { 0 }}\r\n")) }
+                request.push_bytes(std.bytes.of_str("\r\n"))
+                assert t.agree(cfg, request, std.bytes.of_str("HTTP/1.1 200 OK\r\nX-Id: $round\r\nContent-Length: 3\r\n\r\none"))
+            }
+            assert t.fits == (if changing == 0 { 10 } else if changing <= 4 { 10 } else { 0 })
+            assert t.answers == 9 && t.quick.work[0].seen is .Some(seen) && seen.view().pattern.gaps.len() == 1
+            if changing <= MOST_GAPS { assert t.quick.work[0].pattern is .Some(p) && p.view().gaps.len() == changing }
+        }
+    }
+}
+
+test "a value that changed once keeps its gap when another one changes" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let t = new_twins()
+        for values in [[1u64, 1], [2, 1], [2, 2], [3, 2], [3, 3], [4, 4]] {
+            let (x, y) = (values[0], values[1])
+            let request = "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nX: $x\r\nY: $y\r\n\r\n"
+            assert t.agree(test_config(""), std.bytes.of_str(request), std.bytes.of_str(OK_ONE))
+        }
+        assert t.fits == 3
+    }
+}
+
+test "a pattern gives way to everything that ends a connection or needs its own answer" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("b.example")
+        let ok = std.bytes.of_str(OK_ONE)
+        let long = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n")
+        let refused = std.bytes.of_str("HTTP/1.1 407 No\r\nContent-Length: 0\r\n\r\n")
+        let get = std.bytes.of_str(GET_ONE)
+        for (twist, answer) in [(Twist.Stopping, ok.clone()), (Twist.ServerLeft, ok.clone()), (Twist.AnswerCut, long)] {
+            let t = new_twins()
+            for _ in 0..4 { assert t.agree(cfg, get, ok) }
+            assert t.fits > 0 && t.agree(cfg, get, answer, twist)
+            if twist == .ServerLeft { assert t.agree(cfg, get, ok) && t.agree(cfg, get, ok) }
+        }
+
+        let last = std.bytes.of_str("GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\nConnection: close\r\n\r\n")
+        let closing = new_twins()
+        for _ in 0..4 { assert closing.agree(cfg, get, ok) }
+        assert closing.quick.work[0].seen is .Some(_) && closing.agree(cfg, last, ok) && !closing.quick.keep
+
+        let direct = std.bytes.of_str("GET http://b.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n")
+        let routes = new_twins()
+        for _ in 0..4 { assert routes.agree(cfg, direct, refused) }
+        for _ in 0..3 { assert routes.agree(cfg, get, ok) }
+        assert routes.agree(cfg, direct, ok) && routes.agree(cfg, get, refused)
+
+        let turn = new_twins()
+        for _ in 0..4 { assert turn.agree(cfg, direct, refused) }
+        assert turn.agree(cfg, get, refused)
+
+        let upload = std.bytes.of_str("POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 3\r\n\r\nabc")
+        let early = new_twins()
+        for _ in 0..4 { assert early.agree(cfg, upload, ok) }
+        assert early.fits > 0 && early.agree(cfg, upload.slice(0, upload.len() - 1), ok)
+    }
+}
+
+test "a request that makes no pattern of its own ends the old one" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let t = new_twins()
+        for path in ["a", "b", "c"] { assert t.agree(cfg, std.bytes.of_str("GET http://a.example/$path HTTP/1.1\r\nHost: a.example\r\n\r\n"), std.bytes.of_str(OK_ONE)) }
+        assert t.fits == 1
+        let empty = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        assert t.agree(cfg, std.bytes.of_str("HEAD http://a.example HTTP/1.1\r\nHost: a.example\r\n\r\n"), empty)
+        assert t.quick.work[0].pattern is .None
+        assert t.agree(cfg, std.bytes.of_str("GET http://a.example/d HTTP/1.1\r\nHost: a.example\r\n\r\n"), std.bytes.of_str(OK_ONE))
+    }
+}
+
+test "an answer that fits its pattern gets the date of now" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let t = new_twins()
+        let dates: Vec<str> = []
+        for _ in 0..5 {
+            assert t.agree(test_config(""), std.bytes.of_str(GET_ONE), std.bytes.of_str(OK_ONE))
+            dates.push(t.quick.work[0].date.text.clone())
+            std.sys.Clock.Test.advance(seconds(1))
+        }
+        assert t.answers == 3 && t.quick.work[0].seen is .Some(seen) && seen.view().date_from_end > 0
+        for i in 1..5 { assert dates[i] != dates[i - 1] }
+    }
+}
+
+test "the answer to a HEAD request follows its request and not the one before" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let head = std.bytes.of_str("HEAD http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+        let answer = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
+        let t = new_twins()
+        for _ in 0..4 { assert t.agree(cfg, head, answer) }
+        assert t.fits > 0 && t.answers > 0
+        for split in 1..head.len() {
+            t.quick.client.rx.push_bytes(head.view_of()[0..split])
+            assert t.quick.drive(cfg, false, 0) is .Nothing
+            let quick = serve_one(mut t.quick, cfg, head.view_of()[split..head.len()], answer, .None)
+            let slow = serve_one(mut t.slow, cfg, head, answer, .None)
+            assert quick.0 == slow.0 && quick.1 == slow.1
+            assert t.quick.phase is .Head && t.slow.phase is .Head
+        }
+    }
+}
+
+test "a session that logs each request or gives it an identifier makes no pattern" {
+    for (debug, forwarded) in [(true, false), (false, true), (false, false)] {
+        provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(debug) } {
+            let cfg = test_config("")
+            cfg.forwarded = forwarded
+            let t = new_twins()
+            for _ in 0..4 { assert t.agree(cfg, std.bytes.of_str(GET_ONE), std.bytes.of_str(OK_ONE)) }
+            assert (t.fits > 0) == (!debug && !forwarded)
+        }
+    }
+}
+
+test "only a head of a usual size fits a pattern" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let cfg = test_config("")
+        let t = new_twins()
+        for size in [1u64, 2, 3, LAST_HEAD - 60, LAST_HEAD - 59, LAST_HEAD - 58, LAST_HEAD, 20_000] {
+            let request = std.bytes.Bytes.new()
+            request.push_str("GET http://a.example/1 HTTP/1.1\r\nHost: a.example\r\nX: ")
+            request.resize(request.len() + size, 'x')
+            request.push_str("\r\n\r\n")
+            let before = t.fits
+            assert t.agree(cfg, request.view_of(), std.bytes.of_str(OK_ONE))
+            assert t.fits == before || request.len() <= LAST_HEAD
+        }
+        assert t.fits > 0
+    }
+}
+
+/// A pattern whose path and one field may change.
+fn small_pattern() -> HeadPattern {
+    let came = std.bytes.Bytes.new()
+    came.push_str("GET /a HTTP/1.1\r\nX: 1\r\n\r\n")
+    let went = std.bytes.Bytes.new()
+    went.push_str("GET http://a.example/a HTTP/1.1\r\nX: 1\r\nVia: b\r\n\r\n")
+    HeadPattern { came, went, gaps: [Gap { from: 4, to: 6, sent: 20, path: true }, Gap { from: 20, to: 21, sent: 36 }] }
+}
+
+fn fitted(new: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("before ")
+    let n = small_pattern().fit(std.bytes.of_str(new), mut out)
+    assert n == 0 || n == new.len()
+    if n == 0 {
+        assert out.view_of() == std.bytes.of_str("before ").view_of()
+        return ""
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "a gap takes the values that the parser takes, and else nothing is written" {
+    for (path, value) in [("/a", "1"), ("/", "two words"), ("/longer?x=1", "a\tb"), ("/a", "\"é\"")] {
+        assert fitted("GET $path HTTP/1.1\r\nX: $value\r\n\r\n") == "before GET http://a.example$path HTTP/1.1\r\nX: $value\r\nVia: b\r\n\r\n"
+    }
+    for value in ["", " 1", "1 ", "\t1", "1\t", "a\x01b", "a\x7fb", "a\nb", "a\rb"] { assert fitted("GET /a HTTP/1.1\r\nX: $value\r\n\r\n") == "" }
+    for path in ["", "*", "a", "/a\x01", "/a\x7f", "/a\tb", "/a\r\n", "/a b"] { assert fitted("GET $path HTTP/1.1\r\nX: 1\r\n\r\n") == "" }
+    for cut in ["GET", "GET /a", "GET /a HTTP/1.1\r\nX: 1", "GET /a HTTP/1.1\r\nX: 1\r\n\r"] { assert fitted(cut) == "" }
+}
+
+test "a head of the most length fits, and one byte more does not" {
+    let around = "GET /a HTTP/1.1\r\nX: \r\n\r\n".len()
+    for (len, fits) in [(LAST_HEAD, true), (LAST_HEAD + 1, false), (LAST_HEAD + 4, false)] {
+        let value = std.bytes.Bytes.new()
+        value.resize(len - around, 'x')
+        assert (fitted("GET /a HTTP/1.1\r\nX: ${std.bytes.Bytes.into_str_lossy(move value)}\r\n\r\n") != "") == fits
+    }
+}
+
+test "a field with a rule, without a value or written anew never becomes a gap" {
+    let value = std.bytes.Span { off: 3, len: 1 }
+    let name = std.bytes.Span { off: 0, len: 1 }
+    assert Field { name, value, known: 0, sent: 30 }.may_change()
+    assert !Field { name, value, known: 0 }.may_change()
+    assert !Field { name, value: std.bytes.Span { off: 3, len: 0 }, known: 0, sent: 30 }.may_change()
+    let rule: u32 = 1
+    while rule != 0 {
+        assert !Field { name, value, known: rule, sent: 30 }.may_change()
+        rule = rule.checked_mul(2) ?? 0
+    }
+}

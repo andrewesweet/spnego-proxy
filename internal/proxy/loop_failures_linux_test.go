@@ -21,7 +21,7 @@ func TestLoopSendsNothingAfterThePartOfARequest(t *testing.T) {
 	h := holdLoop(t, cfg)
 	h.send(t, scriptConnect)
 	h.turn(0)
-	u := h.t.loop.setup
+	u := h.u
 	u.sent, u.toSend, u.stepEnds = false, []byte("the rest"), u.setupEnds
 	time.Sleep(time.Until(u.setupEnds))
 	h.expire(time.Now())
@@ -41,7 +41,7 @@ func TestLoopSendsNothingAfterThePartOfARequest(t *testing.T) {
 func TestLoopDoesNotReadARequestAgainAfterADial(t *testing.T) {
 	h := holdLoop(t, defaultTestConfig("255.255.255.255:9", &stubTokenProvider{token: "tok"}))
 	h.send(t, scriptConnect)
-	u := h.t.loop.setup
+	u := h.u
 	h.turn(0)
 	if u.dialErr == nil {
 		t.Fatal("the dial did not fail at once")

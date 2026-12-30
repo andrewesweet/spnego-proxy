@@ -13,9 +13,10 @@ const KRB_AP_ERR_TKT_EXPIRED: i64 = 32
 const KRB_AP_ERR_BADKEYVER: i64 = 44
 const MAX_PASSWORD: u64 = 4096
 
-@derive(Copy)
 pub struct Ticket {
-    pub handle: u64
+    pub state: KrbState
+    /// The last answer of the KDC, while the login goes on.
+    pub reply: std.bytes.Bytes = std.bytes.Bytes.new()
     pub start: i64
     pub end: i64
     pub proof: bool = false
@@ -38,10 +39,10 @@ pub struct Token {
 
 pub shareable service Kdc {
     fn begin(budget: u64) -> Ticket fails { KdcError };
-    fn login(start: Ticket, password: [u8], budget: u64) -> Ticket fails { KdcError };
-    fn fetch(tgt: Ticket, budget: u64) -> Ticket fails { KdcError };
+    fn login(mut start: Ticket, password: [u8], budget: u64) fails { KdcError };
+    fn fetch(mut tgt: Ticket, budget: u64) -> Ticket fails { KdcError };
     fn token(ticket: Ticket, first: i64) -> Token fails { KdcError };
-    fn release(ticket: Ticket) fails { KdcError };
+    fn release(move ticket: Ticket) fails { KdcError };
 }
 
 @derive(Eq, Show)
@@ -131,68 +132,57 @@ shareable service Passwords {
 
 const FILE_WAIT: u64 = 250_000_000
 
-struct FileRequest { path: str, until: u64 }
+/// Each request brings the channel for its own answer, so a late one cannot pass for another.
+struct FileRequest { path: str, until: u64, reply: std.sync.Sink<Result<std.bytes.Bytes, PasswordError>> }
 
-struct PasswordReader {
-    requests: std.sync.Channel<FileRequest>
-    answers: std.sync.Channel<Result<std.bytes.Bytes, PasswordError>>
-    pending: Atomic<bool>
-}
+struct PasswordReader { requests: std.sync.Channel<FileRequest> }
 
-fn PasswordReader.new() -> PasswordReader {
-    PasswordReader {
-        requests: std.sync.Channel.new(1)
-        answers: std.sync.Channel.new(1)
-        pending: Atomic.new(false)
-    }
-}
+fn PasswordReader.new() -> PasswordReader { PasswordReader { requests: std.sync.Channel.new(1) } }
 
 fn discard_password(move result: Result<std.bytes.Bytes, PasswordError>) {
     if move result is .Ok(bytes) { bytes.zeroize() }
 }
 
+fn FileRequest.answer(move r: FileRequest, move result: Result<std.bytes.Bytes, PasswordError>) {
+    let FileRequest { reply, .. } = move r
+    match move reply.send(result) {
+        .Ok(_) => (),
+        .Err(.Full { item }) | .Err(.Closed { item }) => discard_password(item),
+    }
+    reply.release()
+}
+
 fn PasswordReader.run(r: PasswordReader) needs { std.sys.Fs, std.sys.Clock } {
     while (try r.requests.recv()).ok() is .Some(request) {
-        let timeout = PasswordError { text: "password read timed out" }
-        if std.sys.Clock.now() >= request.until {
-            let _ = r.answers.send(.Err(timeout))
-            continue
-        }
-        let result = try read_password(request.path)
-        if std.sys.Clock.now() >= request.until {
-            discard_password(move result)
-            let _ = r.answers.send(.Err(timeout))
-        } else {
-            let _ = r.answers.send(move result)
-        }
+        if std.sys.Clock.now() < request.until {
+            let result = try read_password(request.path)
+            request.answer(result)
+        } else { request.answer(.Err(password_timeout())) }
     }
 }
 
+fn password_timeout() -> PasswordError { PasswordError { text: "password read timed out" } }
+
 fn PasswordReader.release(move r: PasswordReader) {
-    std.sync.Channel.release(move r.requests)
-    std.sync.Channel.close_drain(move r.answers) { move result => discard_password(move result) }
+    std.sync.Channel.close_drain(move r.requests) { move request => request.answer(.Err(password_timeout())) }
 }
 
 layer Passwords.Live(r: PasswordReader): Passwords needs { std.sys.Clock } {
     fn read(path: str, budget: u64) -> std.bytes.Bytes fails { PasswordError } {
-        let timeout = PasswordError { text: "password read timed out" }
-        if r.pending.load(.SeqCst) {
-            let .Ok(old) = r.answers.try_recv() else { fail timeout }
-            discard_password(move old)
-            r.pending.store(false, .SeqCst)
-        }
-        if budget == 0 { fail timeout }
         let until = std.sys.Clock.now() + budget
-        let _ = r.requests.send(FileRequest { path: path.clone(), until })
-        let .Ok(result) = r.answers.recv_timeout(budget) else {
-            r.pending.store(true, .SeqCst)
-            fail timeout
+        let replies: std.sync.Channel<Result<std.bytes.Bytes, PasswordError>> = std.sync.Channel.new(1)
+        match move r.requests.try_send(FileRequest { path: path.clone(), until, reply: replies.sink() }) {
+            .Ok(_) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => item.answer(.Err(password_timeout())),
         }
+        let result = replies.recv_timeout(budget)
+        std.sync.Channel.close_drain(move replies) { move late => discard_password(late) }
+        let .Ok(password) = move result else { fail password_timeout() }
         if std.sys.Clock.now() >= until {
-            discard_password(move result)
-            fail timeout
+            discard_password(password)
+            fail password_timeout()
         }
-        result?
+        password?
     }
 }
 
@@ -272,18 +262,24 @@ fn Source.usable(s: Source, wall: i64) -> bool {
 }
 
 fn Source.forget(mut s: Source) needs { Kdc, Log } {
-    if s.ticket is .Some(t) { release_ticket(t) }
-    s.ticket = .None
+    if std.mem.replace(mut s.ticket, .None) is .Some(t) { release_ticket(move t) }
     s.doubt = false
     s.refresh_at = 0
 }
 
 struct Attempt {
+    admission: Admission
     source: Source
     until: u64
     login: bool
     refresh: bool
     raised: bool = false
+}
+
+/// Ends an attempt that no guard will judge any more.
+fn Attempt.abandon(move a: Attempt) {
+    let Attempt { admission, .. } = move a
+    let Admission {} = move admission
 }
 
 fn Attempt.left(a: Attempt) -> u64 needs { std.sys.Clock } {
@@ -306,27 +302,27 @@ fn Attempt.replace_tgt(mut a: Attempt) needs { Kdc, Passwords, std.sys.Clock, Lo
     a.source.doubt = false
     let password = a.source.checked(std.num.min(FILE_WAIT, a.left())) catch {
         TokenError.Credential(_) | TokenError.Negotiation(_) | TokenError.Temporary(_) | TokenError.BreakerOpen(_) | TokenError.Unavailable => {
-            release_ticket(start)
+            release_ticket(move start)
             if a.left() == 0 { fail .Temporary("login deadline reached at challenge") }
             fail .Credential("password unavailable at challenge")
         },
     }
     let print = a.source.fingerprint(password)
-    let result = try Kdc.login(start, password.view_of(), a.left())
+    let result = try Kdc.login(mut start, password.view_of(), a.left())
     password.zeroize()
     match result {
-        .Ok(t) => {
-            if t.proof { a.source.refused = .None }
-            if t.ended() {
-                release_ticket(t)
+        .Ok(_) => {
+            if start.proof { a.source.refused = .None }
+            if start.ended() {
+                release_ticket(move start)
                 fail .Temporary("the KDC granted a TGT that has already ended")
             }
             a.source.forget()
-            a.source.ticket = .Some(t)
-            a.source.refresh_at = refresh_time(t)
+            a.source.refresh_at = refresh_time(start)
+            a.source.ticket = .Some(start)
         },
         .Err(e) => {
-            release_ticket(start)
+            release_ticket(move start)
             if e.accepted { a.source.refused = .None }
             a.raised = e.proof && !e.accepted
             if e.rejected {
@@ -349,12 +345,14 @@ fn Attempt.run(mut a: Attempt) -> Ticket needs { Kdc, Passwords, std.sys.Clock, 
             barred = true
         }
     }
-    let .Some(tgt) = a.source.ticket else { fail .Credential("missing ticket") }
-    match try Kdc.fetch(tgt, a.left()) {
+    let .Some(tgt) = std.mem.replace(mut a.source.ticket, .None) else { fail .Credential("missing ticket") }
+    let result = try Kdc.fetch(mut tgt, a.left())
+    a.source.ticket = .Some(tgt)
+    match move result {
         .Ok(t) => {
             // The clock skew judges when a ticket starts and never extends its end.
             if t.ended() {
-                release_ticket(t)
+                release_ticket(move t)
                 fail .Temporary("the KDC granted a service ticket that has already ended")
             }
             t
@@ -377,8 +375,8 @@ pub fn refresh_time(t: Ticket) -> i64 {
     t.end * second - (t.end - t.start) * second / 6
 }
 
-fn release_ticket(t: Ticket) needs { Kdc, Log } {
-    Kdc.release(t) catch {
+fn release_ticket(move t: Ticket) needs { Kdc, Log } {
+    Kdc.release(move t) catch {
         KdcError { text, .. } => Log.event(.Warn, "failed to close the authentication source", [attr("error", text)]),
     }
 }
@@ -388,9 +386,7 @@ pub fn Source.close(mut s: Source) needs { Kdc } fails { KdcError } {
     s.typed.zeroize()
     s.refused = .None
     s.key = []
-    let held = s.ticket
-    s.ticket = .None
-    if held is .Some(t) { Kdc.release(t)? }
+    if std.mem.replace(mut s.ticket, .None) is .Some(t) { Kdc.release(move t)? }
 }
 
 pub struct Guard {
@@ -404,7 +400,7 @@ pub struct Guard {
     proofs: u64 = 0
     clear_at: u64 = 0
     busy: bool = false
-    joined: Vec<TokenAsk> = []
+    waiters: Vec<Waiter> = []
     stamps: Stamps = Stamps {}
 }
 
@@ -445,29 +441,29 @@ fn Guard.admit(mut g: Guard, challenge: bool) -> Attempt needs { std.sys.Clock, 
     let before = g.breaker.circuit
     let admitted = g.breaker.admit(now)
     log_change(before, g.breaker.circuit)
-    if !admitted { fail .BreakerOpen(g.breaker.threshold) }
+    let .Some(admission) = move admitted else { fail .BreakerOpen(g.breaker.threshold) }
     g.busy = true
     let source = std.mem.replace(mut g.source, Source.new("", std.bytes.Bytes.new(), []))
-    Attempt { source, login, refresh, until: now + LOGIN_TIME }
+    Attempt { admission, source, login, refresh, until: now + LOGIN_TIME }
 }
 
 fn Guard.complete(mut g: Guard, move a: Attempt, move outcome: Result<Ticket, TokenError>) -> Option<TokenError>
     needs { Kdc, Log, std.sys.Clock } {
     let now = std.sys.Clock.now()
+    let Attempt { admission, source, refresh, raised, .. } = move a
     g.busy = false
-    if a.refresh { g.next_refresh = now + g.breaker.cooldown }
-    if a.raised && g.proof_limit > 0 {
+    if refresh { g.next_refresh = now + g.breaker.cooldown }
+    if raised && g.proof_limit > 0 {
         g.proofs += 1
         g.clear_at = now + g.pause
     } else if now >= g.clear_at { g.proofs = 0 }
-    g.source = a.source
+    g.source = source
     let before = g.breaker.circuit
-    g.breaker.record(outcome.is_ok(), now)
+    g.breaker.record(admission, outcome.is_ok(), now)
     log_change(before, g.breaker.circuit)
     match move outcome {
         .Ok(t) => {
-            if g.service_ticket is .Some(old) { release_ticket(old) }
-            g.service_ticket = .Some(t)
+            if std.mem.replace(mut g.service_ticket, .Some(t)) is .Some(old) { release_ticket(move old) }
             g.generation += 1
             .None
         },
@@ -581,10 +577,9 @@ pub fn Guard.recheck_in(g: Guard, now: u64) -> Option<u64> { g.source.recheck_in
 pub fn Guard.recheck(mut g: Guard) needs { Passwords, std.sys.Clock, Log } { g.source.recheck() }
 
 pub fn Guard.close(mut g: Guard) needs { Kdc } fails { KdcError } {
-    let service_ticket = g.service_ticket
-    g.service_ticket = .None
+    let service_ticket = std.mem.replace(mut g.service_ticket, .None)
     let result = try g.source.close()
-    if service_ticket is .Some(t) { Kdc.release(t)? }
+    if move service_ticket is .Some(t) { Kdc.release(move t)? }
     result?
 }
 

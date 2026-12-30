@@ -890,8 +890,8 @@ def forced(tmp):
                 ends += [connect(port, f"127.0.0.1:{ls.getsockname()[1]}"), ls.accept()[0]]
             start = time.monotonic()
             p.send_signal(signal.SIGTERM)
-            log = p.stderr.read()
-            assert p.wait(10) == 0
+            log = p.communicate(timeout=10)[1]
+            assert p.returncode == 0
             took = time.monotonic() - start
             assert drain <= took < drain + 1, took
             lost = 0
