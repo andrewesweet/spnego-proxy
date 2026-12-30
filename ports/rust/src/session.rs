@@ -28,7 +28,6 @@ use crate::http::name;
 use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
-use crate::room::Room;
 use crate::splice::Socket;
 use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked};
 
@@ -240,7 +239,6 @@ impl Session<'_, '_> {
             buf,
             upstream,
             direct,
-            answered_before,
             ..
         } = self;
         drop((upstream, direct));
@@ -259,9 +257,6 @@ impl Session<'_, '_> {
             }
             Next::Tunnel(server, target, answer) => {
                 let upstream = (!self.bypass).then(|| Arc::clone(&self.config.upstream.address));
-                if answered_before {
-                    Room::forget(&client);
-                }
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
                 let peer = Some((self.client_addr, target, upstream));

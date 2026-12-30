@@ -585,13 +585,10 @@ where
     let mut room = None;
     if decoder.plain() > Some(Room::WORTH)
         && let Some((patience, _)) = &source.patience
+        && let Progress::Sent(_) = patience.progress()
+        && !Room::may_block(to)
     {
-        if let Progress::Sent(_) = patience.progress() {
-            room = Some(Room::new(to, from));
-        } else {
-            // The client may read nothing until it has sent its own body.
-            Room::forget(to);
-        }
+        room = Some(Room::new(to, from));
     }
     loop {
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
@@ -614,7 +611,19 @@ where
         }
         let start = Instant::now();
         while !splice.is_empty() {
-            let put = poll_fn(|cx| splice.poll_put(cx, to)).await;
+            let put = poll_fn(|cx| splice.poll_put(cx, to));
+            let put = match &room {
+                Some(room) => tokio::select! {
+                    biased;
+                    put = put => Some(put),
+                    () = room.blocks() => None,
+                },
+                None => Some(put.await),
+            };
+            let Some(put) = put else {
+                room = None;
+                continue;
+            };
             if put.map_err(CopyError::Write)? == 0 {
                 return Err(CopyError::Write(io::ErrorKind::WriteZero.into()));
             }

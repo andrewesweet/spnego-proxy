@@ -1926,9 +1926,9 @@ async fn a_clean_drain_leaves_no_poll_instance_alone() {
     timeout(Duration::from_secs(5), gone).await.expect("closed");
 }
 
-/// The option of the proxy's own socket that is connected to `peer`.
+/// Looks at the proxy's own socket that is connected to `peer`. A quick reader leaves a size that is no bound.
 #[cfg(target_os = "linux")]
-fn unsent_bound(peer: std::net::SocketAddr) -> u32 {
+fn bounded(peer: std::net::SocketAddr) -> Option<bool> {
     use std::os::fd::BorrowedFd;
     let found = (3..4096).find_map(|fd| {
         // SAFETY: a number that is no open socket only makes the calls below fail.
@@ -1937,7 +1937,14 @@ fn unsent_bound(peer: std::net::SocketAddr) -> u32 {
         let other = socket.peer_addr().ok()?.as_socket()?;
         (other == peer).then(|| socket.tcp_notsent_lowat().unwrap())
     });
-    found.expect("a connection of the proxy")
+    found.map(|size| (1..1 << 30).contains(&size))
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_the_bound(peer: std::net::SocketAddr) {
+    while bounded(peer) != Some(true) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 /// A bound wakes the writer less often, so a slow server would seem to have stopped reading.
@@ -1958,7 +1965,7 @@ async fn only_a_download_has_a_bound() {
     let mut server = Wire::new(listener.accept().await.unwrap().0);
     server.read_head_bytes().await.unwrap();
     server.read_exact(100_000).await.unwrap();
-    assert_eq!(unsent_bound(address), 0, "an upload");
+    assert_eq!(bounded(address), Some(false), "an upload");
     client.write_all(&vec![b'x'; 100_000]).await.unwrap();
     server.read_exact(100_000).await.unwrap();
     server.write_all(&empty_ok()).await.unwrap();
@@ -1971,9 +1978,8 @@ async fn only_a_download_has_a_bound() {
     let answer = [head.as_bytes(), &vec![b'x'; SIZE]].concat();
     let sending = tokio::spawn(async move { server.write_all(&answer).await.map(|()| server) });
     client.read_head_bytes().await.unwrap();
-    client.read_exact(SIZE / 2).await.unwrap();
-    assert_ne!(unsent_bound(here), 0, "a download");
-    client.read_exact(SIZE / 2).await.unwrap();
+    wait_for_the_bound(here).await;
+    client.read_exact(SIZE).await.unwrap();
     let _server = sending.await.unwrap().unwrap();
 
     let head = "CONNECT a.test:443 HTTP/1.1\r\nHost: a.test:443\r\n\r\n";
@@ -1984,7 +1990,7 @@ async fn only_a_download_has_a_bound() {
     server.write_all(agreement).await.unwrap();
     client.read_head_bytes().await.unwrap();
     client.read_exact(5).await.unwrap();
-    assert_eq!(unsent_bound(here), 0, "a tunnel");
+    assert_eq!(bounded(here), Some(false), "a tunnel");
 }
 
 /// The server answers before it reads, and the client reads nothing until it has sent its body.
@@ -1993,12 +1999,10 @@ async fn only_a_download_has_a_bound() {
 async fn an_answer_that_comes_during_the_upload_has_no_bound() {
     const LARGE: usize = 6 << 20;
     let upstream = scripted(|_, mut wire| async move {
-        for size in [300_000, LARGE] {
-            wire.read_head_bytes().await.unwrap();
-            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
-            wire.write_all(head.as_bytes()).await.unwrap();
-            wire.write_all(&vec![b'y'; size]).await.unwrap();
-        }
+        wire.read_head_bytes().await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {LARGE}\r\n\r\n");
+        wire.write_all(head.as_bytes()).await.unwrap();
+        wire.write_all(&vec![b'y'; LARGE]).await.unwrap();
         wire.read_exact(4 * LARGE).await.unwrap();
     })
     .await;
@@ -2006,20 +2010,81 @@ async fn an_answer_that_comes_during_the_upload_has_no_bound() {
     let client = TcpStream::connect(proxy.addr).await.unwrap();
     let here = client.local_addr().unwrap();
     let mut client = Wire::new(client);
-    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
-    client.write_all(get).await.unwrap();
-    client.read_head_bytes().await.unwrap();
-    client.read_exact(300_000).await.unwrap();
-    assert_ne!(unsent_bound(here), 0, "the download had a bound");
-
     let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n";
     let head = format!("{head}Content-Length: {}\r\n\r\n", 4 * LARGE);
     client.write_all(head.as_bytes()).await.unwrap();
     let sent = client.write_all(&vec![b'x'; 4 * LARGE]).await;
     sent.expect("the upload goes on");
-    assert_eq!(unsent_bound(here), 0);
+    assert_eq!(bounded(here), Some(false));
     client.read_head_bytes().await.unwrap();
     client.read_exact(LARGE).await.unwrap();
+}
+
+/// The client reads the first answer only when its second request is on the way. A later request finds the bound in force.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_sends_all_before_it_reads_does_not_wait_for_ever() {
+    const UPLOAD: usize = 16 << 20;
+    let cases = [512, 1024, 2048].into_iter();
+    let cases = cases.flat_map(|size| [(size << 10, false), (size << 10, true)]);
+    let cases = cases.map(|(size, later)| async move {
+        let upstream = scripted(move |_, mut wire| async move {
+            wire.read_head_bytes().await.unwrap();
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {size}\r\n\r\n");
+            wire.write_all(head.as_bytes()).await.unwrap();
+            wire.write_all(&vec![b'y'; size]).await.unwrap();
+            wire.read_head_bytes().await.unwrap();
+            wire.read_exact(UPLOAD).await.unwrap();
+            wire.write_all(&empty_ok()).await.unwrap();
+        });
+        let proxy = RunningProxy::start(config(upstream.await, ok_tokens("tok").0)).await;
+        let client = TcpStream::connect(proxy.addr).await.unwrap();
+        let here = client.local_addr().unwrap();
+        let mut client = Wire::new(client);
+        let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        client.write_all(get).await.unwrap();
+        if later {
+            wait_for_the_bound(here).await;
+        }
+        let head = "POST http://a.test/ HTTP/1.1\r\nHost: a.test\r\n";
+        let head = format!("{head}Content-Length: {UPLOAD}\r\n\r\n");
+        client.write_all(head.as_bytes()).await.unwrap();
+        let upload = vec![b'x'; UPLOAD];
+        let sent = client.write_all(&upload);
+        let sent = tokio::time::timeout(Duration::from_secs(5), sent).await;
+        assert!(sent.is_ok(), "{size} bytes, later: {later}");
+        client.read_head_bytes().await.unwrap();
+        client.read_exact(size).await.unwrap();
+        assert_eq!(read_response(&mut client).await.status(), 200);
+    });
+    cases.collect::<tokio::task::JoinSet<_>>().join_all().await;
+}
+
+/// What is left of the bound could stop an answer that never looks for it.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_bound_ends_with_the_answer() {
+    const SIZE: usize = 300_000;
+    let upstream = scripted(|_, mut wire| async move {
+        wire.read_head_bytes().await.unwrap();
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n");
+        wire.write_all(head.as_bytes()).await.unwrap();
+        wire.write_all(&vec![b'y'; SIZE]).await.unwrap();
+        wire.read_head_bytes().await.unwrap();
+        wire.write_all(&empty_ok()).await.unwrap();
+    });
+    let proxy = RunningProxy::start(config(upstream.await, ok_tokens("tok").0)).await;
+    let client = TcpStream::connect(proxy.addr).await.unwrap();
+    let here = client.local_addr().unwrap();
+    let mut client = Wire::new(client);
+    let get = b"GET http://a.test/ HTTP/1.1\r\nHost: a.test\r\n\r\n";
+    client.write_all(get).await.unwrap();
+    wait_for_the_bound(here).await;
+    client.read_head_bytes().await.unwrap();
+    client.read_exact(SIZE).await.unwrap();
+    client.write_all(get).await.unwrap();
+    assert_eq!(read_response(&mut client).await.status(), 200);
+    assert_eq!(bounded(here), Some(false));
 }
 
 /// TUNNEL-20. A program that ends right after the server has to have written every record.
