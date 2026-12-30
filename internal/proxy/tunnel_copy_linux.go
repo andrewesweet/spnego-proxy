@@ -61,7 +61,7 @@ func (c *socketCopier) copy() error {
 			c.clock.writeDone()
 		}
 		if c.splicer != nil {
-			c.splicer.discard()
+			c.splicer.pipe.discard()
 		}
 	}()
 	if c.clock.timeout > 0 {
@@ -71,7 +71,7 @@ func (c *socketCopier) copy() error {
 	}
 	armed := false
 	for {
-		if c.clock.stopped.Load() {
+		if c.clock.reads.stopped() {
 			return net.ErrClosed
 		}
 		if !armed && c.clock.timeout > 0 {
@@ -79,8 +79,8 @@ func (c *socketCopier) copy() error {
 			if remaining <= 0 {
 				return errTunnelIdle
 			}
-			if err := c.src.SetReadDeadline(time.Now().Add(remaining)); err != nil {
-				return err
+			if !c.clock.reads.arm(c.src, time.Now().Add(remaining)) {
+				return net.ErrClosed
 			}
 			armed = true
 		}
@@ -138,7 +138,7 @@ func (c *socketCopier) splice() (int, error) {
 	c.bulk = n >= spliceWorthwhile
 	c.clock.touch()
 	c.writing = true
-	for c.splicer.inPipe > 0 {
+	for c.splicer.pipe.left > 0 {
 		c.splicer.mayWait = c.mayWait
 		given, err := c.splicer.give()
 		if err != nil {
@@ -152,7 +152,7 @@ func (c *socketCopier) splice() (int, error) {
 	return n, nil
 }
 
-func (c *socketCopier) holdsPipe() bool { return c.splicer != nil && c.splicer.inPipe > 0 }
+func (c *socketCopier) holdsPipe() bool { return c.splicer != nil && c.splicer.pipe.left > 0 }
 
 func (c *socketCopier) wrote(n int) error {
 	c.sent += int64(n)

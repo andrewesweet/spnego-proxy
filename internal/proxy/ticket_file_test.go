@@ -80,7 +80,7 @@ func TestPasswordReadSharesAttemptDeadline(t *testing.T) {
 	go p.acquire(ctx, a)
 	select {
 	case <-a.done:
-		if !a.missing || a.refusal == nil || p.guard.failures != 0 || p.guard.proofs != 0 {
+		if a.password != passwordMissing || a.refusal == nil || p.guard.failures != 0 || p.guard.proofs != 0 {
 			t.Fatal("blocked read was not settled as a local failure")
 		}
 	case <-time.After(2 * time.Second):

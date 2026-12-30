@@ -13,6 +13,7 @@ var errResponseTimeout = errors.New("timed out waiting for the response")
 
 type responseConn struct {
 	net.Conn
+	reader  *headReader
 	timeout time.Duration
 	expired bool
 
@@ -23,11 +24,13 @@ type responseConn struct {
 	bodyExpected atomic.Bool
 	bodyBegun    atomic.Bool
 	sentAt       atomic.Pointer[time.Time]
-	aborted      atomic.Bool
+	reads        readStop
 }
 
 func newResponseConn(conn net.Conn, timeout time.Duration) *responseConn {
-	return &responseConn{Conn: conn, timeout: timeout}
+	c := &responseConn{Conn: conn, timeout: timeout}
+	c.reader = newHeadReader(c)
+	return c
 }
 
 func (c *responseConn) Read(b []byte) (int, error) {
@@ -63,12 +66,11 @@ func (c *responseConn) Read(b []byte) (int, error) {
 				continue
 			}
 		}
-		_ = c.SetReadDeadline(deadline)
-		if c.aborted.Load() {
+		if !c.reads.arm(c.Conn, deadline) {
 			return 0, os.ErrDeadlineExceeded
 		}
 		n, err := c.Conn.Read(b)
-		if n > 0 || err == nil || !isTimeoutError(err) || c.aborted.Load() {
+		if n > 0 || err == nil || !isTimeoutError(err) || c.reads.stopped() {
 			return n, err
 		}
 	}
@@ -108,11 +110,9 @@ func (c *responseConn) uploadDone() {
 }
 
 func (c *responseConn) abortRead() {
-	c.aborted.Store(true)
-	_ = c.SetReadDeadline(time.Now())
+	c.reads.stop(time.Now(), c.Conn)
 }
 
 func (c *responseConn) resumeRead() {
-	c.aborted.Store(false)
-	_ = c.SetReadDeadline(time.Time{})
+	c.reads.resume(c.Conn)
 }

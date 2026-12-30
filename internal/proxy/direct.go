@@ -81,12 +81,11 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 
 	boundHost := req.Host
 	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)
-	upstreamReader := newHeadReader(targetConn)
 
 	for iter := 0; ; iter++ {
 		if iter > 0 {
 			var reroute bool
-			req, reroute = s.nextDirectRequest(conn, upstreamReader, boundHost, target, iter)
+			req, reroute = s.nextDirectRequest(targetConn, boundHost, target, iter)
 			if req == nil {
 				return nil, false
 			}
@@ -94,14 +93,14 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 				return req, true
 			}
 		}
-		if !s.relayDirect(req, targetConn, upstreamReader, target, iter) {
+		if !s.relayDirect(req, targetConn, target, iter) {
 			return nil, false
 		}
 	}
 }
 
 // nextDirectRequest returns a request for another host with reroute set (D6).
-func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headReader, boundHost, target string, iter int) (req *http.Request, reroute bool) {
+func (s *ClientSession) nextDirectRequest(targetConn *responseConn, boundHost, target string, iter int) (req *http.Request, reroute bool) {
 	s.interim = false
 	req = s.readNextRequest(iter, nil)
 	if req == nil {
@@ -114,7 +113,7 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headRea
 		slog.Debug("noproxy direct connection is bound to another host, rerouting", "bound_host", boundHost, "request_host", req.Host, "client_addr", s.clientAddr)
 		return req, true
 	}
-	if err := checkReusable(conn, upstreamReader); err != nil {
+	if err := checkReusable(targetConn.Conn, targetConn.reader); err != nil {
 		logNotReusable(err, s.clientAddr, target)
 		return req, true
 	}
@@ -131,12 +130,12 @@ func (s *ClientSession) nextDirectRequest(conn net.Conn, upstreamReader *headRea
 	return req, false
 }
 
-func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, upstreamReader *headReader, target string, iter int) bool {
+func (s *ClientSession) relayDirect(req *http.Request, targetConn *responseConn, target string, iter int) bool {
 	slog.Debug("noproxy HTTP response forwarding start", "target", target, "client_addr", s.clientAddr, "iter", iter)
 	resp, up, requestErr, clientErr, rerr := exchangeRequest(s.conn, s.reqReader, targetConn, req, func() error {
 		return writeRequest(targetConn, req, false)
 	}, func() (*http.Response, error) {
-		return s.observeInterim(readForwardableResponse(upstreamReader, req, s.cfg.Pseudonym))
+		return s.observeInterim(readForwardableResponse(targetConn.reader, req, s.cfg.Pseudonym))
 	})
 	if requestErr != nil {
 		s.logDirectError("noproxy write request", requestErr, target)

@@ -71,6 +71,7 @@ func startServeForTest(t *testing.T, cfg Config, drainTimeout time.Duration) (ad
 	t.Cleanup(func() {
 		shutdown()
 		_ = ln.Close()
+		waitServe(t, servedCh, drainTimeout+rawIOTimeout) // its last lines must not reach the log of the next test
 	})
 	return ln.Addr().String(), shutdown, servedCh
 }
@@ -432,7 +433,7 @@ func TestRequestAdmissionDropsBufferedRequestAfterCancellation(t *testing.T) {
 				if req := s.readNextRequest(1, nil); req != nil {
 					t.Fatalf("admitted buffered request after cancellation: %s", req.URL)
 				}
-			} else if req, reroute := s.nextDirectRequest(server, newHeadReader(server), "example.test", "example.test:80", 1); req != nil || reroute {
+			} else if req, reroute := s.nextDirectRequest(newResponseConn(server, 0), "example.test", "example.test:80", 1); req != nil || reroute {
 				t.Fatalf("admitted buffered direct request after cancellation: request=%v, reroute=%v", req, reroute)
 			}
 		})

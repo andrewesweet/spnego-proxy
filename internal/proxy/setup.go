@@ -94,15 +94,14 @@ func (s *ClientSession) connect(req *http.Request, direct bool, fast *[]byte) {
 		}
 		configureKeepAlive(s.conn, s.cfg.KeepAlive)
 		configureKeepAlive(peer, s.cfg.KeepAlive)
-		reader := newHeadReader(peer)
 		if direct {
 			resp := &http.Response{StatusCode: http.StatusOK, ProtoMajor: 1, ProtoMinor: 1, Header: make(http.Header)}
 			injectVia(resp.Header, req.Proto, s.cfg.Pseudonym)
-			s.commitTunnel(req, peer, reader, resp, nil, true)
+			s.commitTunnel(req, peer, newHeadReader(peer), resp, nil, true)
 			return
 		}
 		server := newResponseConn(peer, s.cfg.ResponseTimeout)
-		reader.src.conn = server
+		reader := server.reader
 		interrupt := context.AfterFunc(ctx, func() { _ = peer.Close() })
 		slog.Debug("proxy request", "method", req.Method, "host", req.Host, "client_addr", s.clientAddr, "upstream_addr", target)
 		if fast == nil {

@@ -210,7 +210,7 @@ func (s *ClientSession) reject(req *http.Request, pe *proxyError) {
 		!req.Close && !s.interim && s.ctx.Err() == nil && consumed(req)
 	if s.proxyConn != nil {
 		_ = s.proxyConn.Close()
-		s.proxyConn, s.upstreamReader = nil, nil
+		s.proxyConn = nil
 	}
 	s.retryClient = sendHTTPError(s.conn, req, pe, keep) == nil && keep
 }

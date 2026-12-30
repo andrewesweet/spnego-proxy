@@ -59,8 +59,8 @@ func TestPasswordInTimeIsNotMissing(t *testing.T) {
 		if a.refusal == nil {
 			t.Fatal("no refusal")
 		}
-		if got := tokenErrorToProxyError(a.refusal).statusCode; a.missing || got != 503 {
-			t.Errorf("spent=%v: status %d, missing %v, want 503 and a password: %v", spent, got, a.missing, a.refusal)
+		if got := tokenErrorToProxyError(a.refusal).statusCode; a.password == passwordMissing || got != 503 {
+			t.Errorf("spent=%v: status %d, password %d, want 503 and a password: %v", spent, got, a.password, a.refusal)
 		}
 	}
 }
