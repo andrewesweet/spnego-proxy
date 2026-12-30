@@ -1466,19 +1466,26 @@ test "OpenSSL keeps no data back that no event would announce" {
     }
 }
 
-fn unsent_limit(fd: i32) -> u64 needs { Sockets } {
+fn option_of(fd: i32, level: i32, name: i32) -> u64 needs { Sockets } {
     let found = std.bytes.Bytes.zeroed(4)
     let len = AddrLen { value: 4 }
-    assert Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, mut found.slice_mut(0, 4), mut len) == 0
+    assert Sockets.get_bytes(fd, level, name, mut found.slice_mut(0, 4), mut len) == 0
     std.bytes.load_u32_le(found.view_of(), 0).to_u64()
 }
+
+fn unsent_limit(fd: i32) -> u64 needs { Sockets } { option_of(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT) }
+
+const SO_SNDBUF: i32 = 7
+const SO_RCVBUF: i32 = 8
+
+fn is_held(fd: i32) -> bool needs { Sockets } { option_of(fd, SOL_SOCKET, SO_BUF_LOCK) == SOCK_RCVBUF_LOCK.to_u64() }
 
 fn Rig.soon(mut r: Rig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 { r.turn() }
 }
 
-test "the socket of a client gets the limit for unsent bytes and loses it with the answer" {
+test "both sockets of a long answer get their limits and lose them with the answer" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let fd = Sockets.socket(AF_INET, SOCKET_KIND, 0)?
         for most in [65_536u32, 0] {
@@ -1496,6 +1503,10 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
         let client = wire_on(std.os.into_raw(move dialed))
         let guest = guest_at(door) ?? Wire.new()
         assert guest.fd >= 0
+        // Little room in the kernel, or the client counts as a fast one.
+        for (fd, name) in [(client.fd, SO_RCVBUF), (guest.fd, SO_SNDBUF)] {
+            assert Sockets.set_int(fd, SOL_SOCKET, name, IntOption { value: 16_384 }, 4) == 0
+        }
         close_wire(door)
         let r = new_rig()?
         let _ = r.hub.active.fetch_add(1, .SeqCst)
@@ -1506,24 +1517,31 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
             r.soon()
         }
         let far = r.meet_server(1)
-        far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 20000000\r\n\r\n")
-        far.tx.push_bytes(pattern(20_000_000))
+        far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 600000\r\n\r\n")
+        far.tx.push_bytes(pattern(600_000))
         for _ in 0..RIG_TURNS {
             let _ = flush(mut far)
             r.soon()
         }
         let room = r.l.slots[1].session.most_down()
         assert room < MOST_HELD && unsent_limit(r.l.slots[1].session.client.fd) == room
+        assert is_held(r.l.slots[1].session.server.fd) && !is_held(r.l.slots[1].session.client.fd)
         assert r.l.slots[1].session.client.waiting() <= room && far.waiting() > 0
+        let let_go = false
         for _ in 0..20_000 {
-            if client.rx.len() > 20_000_000 { break }
+            if client.rx.len() > 600_000 { break }
+            // A slow client, and a server that makes the proxy wait now and then.
+            std.sys.Clock.Test.advance(std.time.Duration { ns: SECOND.to_i64() / 2 })
             let _ = flush(mut far)
             r.soon()
             let _ = read_wire(mut client)
+            let_go = let_go || (r.l.slots[1].session.most_down() == FIRST_ROOM && !is_held(r.l.slots[1].session.server.fd))
         }
+        assert let_go
         let start = head_end(client.rx.view_of(), 0) ?? 0
-        assert client.rx.view_range(start, client.rx.len()) == pattern(20_000_000).view_of()
+        assert client.rx.view_range(start, client.rx.len()) == pattern(600_000).view_of()
         assert r.l.slots[1].session.phase is .Head && unsent_limit(r.l.slots[1].session.client.fd) == 0
+        assert r.l.slots[1].session.server.is_open() && !is_held(r.l.slots[1].session.server.fd)
         close_wire(client)
         close_wire(far)
         r.end()
@@ -1884,6 +1902,9 @@ test "the limit on an answer goes if its client sends the next request or takes 
             }
             let fd = r.l.slots[1].session.client.fd
             assert unsent_limit(fd) == r.l.slots[1].session.most_down() && !r.l.slots[1].session.reads_server()
+            r.l.slots[1].session.work[0].room = FIRST_ROOM
+            r.l.serve(r.hub, 1, 0)
+            assert is_held(r.l.slots[1].session.server.fd)
             let before = far.waiting()
             if way == "sends" { say(mut client, GET_TWO) } else {
                 let looks: u64 = 0
@@ -1901,7 +1922,7 @@ test "the limit on an answer goes if its client sends the next request or takes 
                 let _ = flush(mut far)
             }
             assert unsent_limit(fd) == 0 && r.l.slots[1].session.most_down() == MOST_HELD
-            assert far.waiting() < before
+            assert far.waiting() < before && !is_held(r.l.slots[1].session.server.fd)
             close_wire(client)
             close_wire(far)
             r.end()

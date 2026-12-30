@@ -1342,6 +1342,91 @@ test "the client of a long answer gets the room that fits its speed" {
     }
 }
 
+fn long_answer(cfg: Config) -> Session needs { Log, std.sys.Random, std.sys.Clock } {
+    let s = sent(GET_ONE, cfg, true)
+    s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+    assert s.drive(cfg, false, 0) is .Nothing
+    s.client.tx.clear()
+    assert s.new_hold() is .None
+    takes(mut s, HEAD_READ, 0)
+    assert s.new_hold() is .Some(on) && on && s.new_hold() is .None
+    s
+}
+
+test "the server's room stays small for a slow client and grows if the proxy waits" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let nothing = Taken { server: false, client: false }
+        let quick = long_answer(cfg)
+        quick.wrote(nothing, 0)
+        takes(mut quick, 2 * FIRST_ROOM, 0)
+        assert quick.new_hold() is .Some(on) && !on
+        takes(mut quick, 3 * FIRST_ROOM, SECOND)
+        assert quick.new_hold() is .Some(again) && again
+        quick.server_sent(SECOND)
+        assert quick.new_hold() is .None
+
+        let s = long_answer(cfg)
+        s.wrote(nothing, 10 * MS)
+        s.wrote(nothing, 11 * MS - 1)
+        s.server_sent(11 * MS - 1)
+        assert s.new_hold() is .None
+        s.wrote(nothing, 20 * MS)
+        s.client.tx.resize(FIRST_ROOM, 'x')
+        s.server_sent(20 * MS)
+        s.wrote(nothing, 30 * MS)
+        s.server_sent(40 * MS)
+        s.client.tx.clear()
+        assert s.new_hold() is .None
+        s.wrote(nothing, 50 * MS)
+        s.server_sent(51 * MS)
+        assert s.new_hold() is .Some(on) && !on
+        s.wrote(nothing, 60 * MS)
+        assert s.new_hold() is .None
+        s.client.tx.resize(FIRST_ROOM, 'x')
+        assert s.new_hold() is .Some(on) && on
+        s.client.tx.clear()
+        assert s.new_hold() is .None
+    }
+}
+
+test "a connection to a server is held for no longer than its answer" {
+    let cfg = test_config("b.example")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for next in [GET_TWO, "GET http://b.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n"] {
+            let s = long_answer(cfg)
+            s.server.rx.resize(90_000_000 % HIGH_WATER, 'x')
+            s.work[0].download = Body.new(.Length { n: s.server.rx.len() }, true)
+            s.client.rx.push_str(next)
+            let need = s.drive(cfg, false, 0)
+            let parked = !s.work[0].parked.is_empty()
+            assert parked == (next != GET_TWO) && (need is .Probe) == !parked
+            if parked {
+                assert s.new_hold() is .None && s.work[0].parked[0].held
+                s.server = s.work[0].parked.pop()?
+            }
+            assert s.new_hold() is .Some(on) && !on
+        }
+    }
+}
+
+test "an answer that overtakes its request has no bound" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent("POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 9\r\n\r\nabc", cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        let _ = drain(mut s.server)
+        s.client.tx.clear()
+        takes(mut s, HEAD_READ, 0)
+        assert s.most_down() == MOST_HELD && s.new_hold() is .None
+        s.client.rx.push_str("defghi")
+        assert s.drive(cfg, false, 0) is .Nothing
+        takes(mut s, 1, 0)
+        assert s.most_down() == FIRST_ROOM && s.new_hold() is .Some(on) && on
+    }
+}
+
 test "the room of a client counts from one long answer to the next only if it is fast" {
     let cfg = test_config("")
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {

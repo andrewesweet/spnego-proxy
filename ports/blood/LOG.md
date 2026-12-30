@@ -1940,3 +1940,39 @@ comparable with Goose's.
 | A KDC that names another realm | Had it. Such a reply is an error, so no key outlives a change of the name |
 | A key only for the first encryption type | Had it |
 | Who builds the authenticator checks the end of the ticket | Had it. Each token looks at the end first, also for a request that has waited |
+
+## 30 December: the server's room for a slow client
+
+The idea is Rust's. `slow` bounds what the proxy holds for a slow client. What was left of S6 was
+in the receive buffers of the server connections, which the kernel lets grow. `SO_BUF_LOCK`
+keeps such a buffer at its size while the room of the exchange is the smallest one.
+
+| Rule for the hold | S6 peak, MiB | Cost on a fast client |
+| --- | --- | --- |
+| None, as merged | 63 to 76 | |
+| Hold from the first room on, let go after a wait of 5 ms, never hold again | 24 | The first long answer of a connection 5 to 9 % slower at 0.5 ms to the server |
+| Hold only when the client's room is full | 33 to 48 | |
+| Hold from the first room on, let go after a wait of 0.2 ms, hold again when the client is slow | 26 to 46 | The short wait also lets go on a busy machine |
+| **The same with 1 ms** | **23.5 to 25.1**, five runs | See the next table |
+
+The chosen rule against the merged program, single downloads on new connections, mean time:
+
+| Way to the server and back | 300 KiB | 1 MiB | 4 MiB | 16 MiB |
+| --- | --- | --- | --- | --- |
+| 0.5 ms | 1.018 | 1.080 | 1.102 | 1.083 |
+| 2 ms | 1.005 | 0.998 | 1.029 | 0.995 |
+| 10 ms | 1.018 | 1.005 | 1.037 | 0.981 |
+| 10 ms, the old program against itself | 1.026 | 1.000 | 1.046 | 0.982 |
+
+At 0.5 ms this is 0.3 to 0.6 ms, once for each connection to a server. These are times from a shared
+machine, so the race decides.
+
+The hold comes and goes with the bound, so it never meets an upload or a client that may still send.
+A kernel before Linux 5.14 refuses the option, and the buffer grows as before.
+
+With the repair for a client that may still send, three runs each: 23.0 to 24.4 MiB, and 62.1 to 69.5
+without the hold.
+
+Eleven planted faults, among them never letting go, letting go at once, never holding again
+and the option on the wrong socket. At first four of them passed the tests. All fail
+one now.
