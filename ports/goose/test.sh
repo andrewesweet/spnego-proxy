@@ -135,6 +135,7 @@ open-refusal  live refusal assert ("Connection: close" in fields) != stays
 crowd         live spread an even spread of tunnels:
 lost-count    live spread an even spread of tunnels beside older ones:
 lost-guest    live spread TimeoutError
+lost-turn     live spread many clients for few places:
 lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
 lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
 no-hold       live slow-answer for a slow client:
@@ -147,6 +148,14 @@ unrelenting   live late-reader the client waits for the proxy, and the proxy for
 patient       live two-connections clients wait for an answer behind the one that they have not read
 hold-on       live two-connections clients wait for an answer behind the one that they have not read
 impatient     live two-connections for a client that pauses:
+last-write    live two-connections for a client that sips:
+late-answer   live stalled a second answer within -response-timeout: 504
+late-tunnel   live stalled a tunnel within -idle-timeout:
+late-connect  live stalled a CONNECT within -tunnel-setup-timeout: 504
+sits-on       live stalled the next client at -max-conns: 503
+cut-drain     live stalled drain:
+cut-last      live stalled last answers in KiB:
+cut-refusal   live stalled refusals in KiB:
 relenting     live slow-client for a response to an upload:
 late-stop     live adoption-in-drain assert took < 1.5 and p.said("all connections drained")
 '

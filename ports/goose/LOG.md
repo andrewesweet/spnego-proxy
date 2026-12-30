@@ -224,12 +224,23 @@ The review of the Rust version gave two more cases:
 
 - **Two connections: Goose hung too.** The client asks for A on one and for B on another, and reads B first. The server sends B
   only when A is written. In `live two-connections` the baseline takes an A of 4 MiB, and round one hung with some of 1.5 MiB
-  and more. Nothing on A shows it, so the limit now also ends for a client that has taken nothing for 6 to 8 s. The loop looks every
+  and more. Nothing on A shows it, so the limit now also ends for a client that has taken nothing for 6 to 8 s, now 6 to 7 s. The loop looks every
   2 s, and only while the client has no room. A client that pauses for 3.5 s keeps the limit, and so did eight clients like
   those of S6 for 25 s. S6 stays at 71 and 73 MiB.
 - **An urgent byte: Goose did not hang.** It looks at the next byte and does not ask for a number of waiting ones, and that
   look steps over the mark. `live late-reader` sends one now. Ten forms passed: before and in a head, in the content, alone,
   and one for each 64 KiB.
+
+Reviews of the same idea in Go and Blood found shorter clocks that such a limit can outlast. Commit 08c27c80 has all but the
+last of these faults, and the baseline has none. `live stalled` has a part for each, and `test.sh` a planted fault.
+
+| Fault | Repair |
+| --- | --- |
+| A server sends B only when A is written, and the client reads B first. With `-response-timeout 4s` B became a 504. `-tunnel-setup-timeout` gave a 504 for a CONNECT, and `-idle-timeout` cut a tunnel | The limit ends before half of the shortest of the three |
+| At `-max-conns` a client that reads nothing kept its place with its last answer. Others got a 503 after 3 s | If somebody waits for a place, the limit ends after 2 s for a client on its last answer |
+| A drain of 1 s cut an answer that would have fitted into the sockets | The stop signal ends the limit for all |
+| Our own find: the last stage of a connection lasts 5 s. When the client read nothing in that time, the end of its last answer was lost, 21 of 288 KiB. The same for a refused CONNECT | No limit there. These bytes are in the memory of the proxy anyway |
+| The time since the last write as the measure of a slow client | Not here. The proxy asks for the bytes that the client has not acknowledged. `live two-connections` has a client that takes 8 KiB a second and keeps the limit |
 
 ### Answers to the ideas of the other three
 

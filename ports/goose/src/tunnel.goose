@@ -344,6 +344,7 @@ coro fn connect() {
     if conn::cur.mode == conn::Mode.Plain { conn::cur.mode = conn::Mode.Tunnel; return; }
     // The body that came with the head may have broken the refusal already.
     if conn::cur.mode == conn::Mode.Refusal {
+        net::ease(conn::cur.client);
         conn::cur.marks[1] = conn::cur.client.passed;
         conn::cur.flows[1].since = net::now;
         exchange::relay();

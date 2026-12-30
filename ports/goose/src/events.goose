@@ -106,27 +106,49 @@ fn rest_marker() {
     conn::save_header();
 }
 
-const LOOK = 2 * conn::SECOND;
-const LOOKS = 3;
+const LOOKS = 6;
+
+// What another connection waits for may come only when the limit has ended here, so the
+// looks are over before half of any clock that could run out there.
+fn look_time() -> i64 {
+    var time = conn::SECOND;
+    for clock in [config::v.response, config::v.idle, config::v.setup] {
+        if clock > 0 { time = min(time, clock / (2 * LOOKS + 2)); }
+    }
+    return time;
+}
+
+// Whether the place of a client that takes nothing would soon be free without the limit,
+// and somebody waits for a place. That one is refused after PLACE_WAIT.
+fn keeps_place() -> bool {
+    if config::v.max_conns <= 0 || !(conn::cur.close || conn::cur.client.ended || conn::cur.client.leaving) { return false; }
+    shared::with(hub) {};
+    return hub.above > 0;
+}
 
 // Whether the limit on what waits in the kernel for the client has just ended. The client
 // may read only after something that this connection does not show, such as an answer on
 // another one, whose server first wants to be rid of the answer here. So the limit also
-// ends when the client has taken nothing for three looks.
+// ends when the client has acknowledged nothing for some looks. After the stop signal only
+// what the kernel has can still reach a client that is slower than the drain.
 fn relents() -> bool {
+    if client::stop_at > 0 && conn::cur.client.sparing && !conn::cur.client.gone {
+        net::ease(conn::cur.client);
+        return true;
+    }
     if !conn::cur.client.sparing || conn::cur.client.writable || conn::cur.client.gone {
         conn::cur.watch.next = 0;
         return false;
     }
     if net::relent(conn::cur.client) { return true; }
     if conn::cur.watch.next == 0 {
-        conn::cur.watch = conn::Watch { next: net::now + LOOK, taken: -1, looks: 0 };
+        conn::cur.watch = conn::Watch { next: net::now + look_time(), taken: -1, looks: 0 };
     } else if net::now >= conn::cur.watch.next {
         let taken = conn::cur.client.passed - sys::unacknowledged(conn::cur.client.fd);
         conn::cur.watch.looks = if taken == conn::cur.watch.taken { conn::cur.watch.looks + 1 } else { 0 };
         conn::cur.watch.taken = taken;
-        conn::cur.watch.next = net::now + LOOK;
-        if conn::cur.watch.looks == LOOKS { net::spare_no_more(conn::cur.client); conn::cur.client.writable = true; return true; }
+        conn::cur.watch.next = net::now + look_time();
+        if conn::cur.watch.looks == LOOKS || (conn::cur.watch.looks > 0 && keeps_place()) { net::ease(conn::cur.client); return true; }
     }
     conn::cur.limit = conn::earlier(conn::cur.limit, conn::cur.watch.next);
     return false;

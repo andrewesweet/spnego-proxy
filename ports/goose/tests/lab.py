@@ -297,12 +297,16 @@ class Proxy:
             c.close()
         return got
 
-    def connect(self, target="far.test:443", rcvbuf=0):
+    def connected(self, rcvbuf=0):
         c = socket.socket()
         if rcvbuf:
             c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
         c.settimeout(8)
         c.connect(("127.0.0.1", self.port))
+        return c
+
+    def connect(self, target="far.test:443", rcvbuf=0):
+        c = self.connected(rcvbuf)
         c.sendall(f"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n".encode())
         head = b""
         while not head.endswith(b"\r\n\r\n"):

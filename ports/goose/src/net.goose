@@ -57,13 +57,20 @@ fn spare_no_more(s: net::Sock&) {
     sys::set_option(s.fd, sys::IPPROTO_TCP, sys::TCP_NOTSENT_LOWAT, 0);
 }
 
+// The limit ends, and what is held for the peer has room again.
+fn ease(s: net::Sock&) {
+    if !s.sparing { return; }
+    spare_no_more(s);
+    s.writable = true;
+}
+
 // A client may read only after it has sent all, so more of its bytes in the socket mean
 // that it may never read while the limit stands. True when the limit has ended for that.
 fn relent(s: net::Sock&) -> bool {
     if !s.sparing || s.writable || !s.readable || s.gone { return false; }
     var first: u8[1] = [0];
     let n = sys::recv(s.fd, first[0], 1, sys::MSG_PEEK);
-    if n > 0 { spare_no_more(s); s.writable = true; return true; }
+    if n > 0 { ease(s); return true; }
     let e = if n < 0 { sys::errno() } else { 0 };
     if e == sys::EAGAIN && s.ssl == 0 { s.readable = false; }
     // The error is reported once.

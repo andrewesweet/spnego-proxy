@@ -164,6 +164,8 @@ fn released() -> bool {
 // and what it still sends is read, because a close with unread input is a reset.
 coro fn linger(limit: i64) {
     conn::cur.setup = 0;
+    // The time for this stage is shorter than the wait for a client that takes nothing.
+    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }
     var since = net::now;
     var passed = conn::cur.client.passed;
     loop {
