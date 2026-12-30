@@ -139,7 +139,7 @@ fn new_rig() -> Rig
     }
     let l = Lane.new(0, poller)
     let _ = hub.active.fetch_add(1, .SeqCst)
-    l.admit(hub, client_side, 0, Place { queued: false })
+    l.admit(hub, client_side, loopback(0), 0, Place { queued: false })
     l.slots[0].session.server = server
     l.slots[0].session.work = []
     l.slots[0].session.phase = .Tunnel
@@ -505,7 +505,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
         let second = wire_on(near)
         let _ = r.hub.active.fetch_add(1, .SeqCst)
         say(mut second, ask)
-        r.l.admit(r.hub, side, 300 * MS, Place { queued: false })
+        r.l.admit(r.hub, side, loopback(0), 300 * MS, Place { queued: false })
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
             r.turn()
@@ -1090,7 +1090,7 @@ test "only a server that hears from us first waits for its ACK" {
                 if early.is_some() == direct { right = true }
                 r.go_on()
                 let guest = early ?? guest_at(door) ?? Wire.new()
-                assert guest.fd >= 0
+                assert guest.fd >= 0 && option_of(r.l.slots[0].session.server.fd, IPPROTO_TCP, TCP_NODELAY) == 1
                 if direct {
                     say(mut guest, "banner")
                     r.go_on()
@@ -1136,7 +1136,7 @@ fn new_pair(tunnels: u64) -> Pair
         let (client, client_side) = socket_pair()
         let (server, server_side) = socket_pair()
         let _ = p.hub.active.fetch_add(1, .SeqCst)
-        p.one.admit(p.hub, client_side, 0, Place { queued: false })
+        p.one.admit(p.hub, client_side, loopback(0), 0, Place { queued: false })
         p.one.slots[i].session.server = wire_on(server_side)
         p.one.slots[i].session.server.serial = p.one.next_serial()
         p.one.slots[i].session.direct = true
@@ -1466,12 +1466,14 @@ test "OpenSSL keeps no data back that no event would announce" {
     }
 }
 
-fn unsent_limit(fd: i32) -> u64 needs { Sockets } {
+fn option_of(fd: i32, level: i32, name: i32) -> u64 needs { Sockets } {
     let found = std.bytes.Bytes.zeroed(4)
     let len = AddrLen { value: 4 }
-    assert Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, mut found.slice_mut(0, 4), mut len) == 0
+    assert Sockets.get_bytes(fd, level, name, mut found.slice_mut(0, 4), mut len) == 0
     std.bytes.load_u32_le(found.view_of(), 0).to_u64()
 }
+
+fn unsent_limit(fd: i32) -> u64 needs { Sockets } { option_of(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT) }
 
 fn Rig.soon(mut r: Rig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -1499,7 +1501,7 @@ test "the socket of a client gets the limit for unsent bytes and loses it with t
         close_wire(door)
         let r = new_rig()?
         let _ = r.hub.active.fetch_add(1, .SeqCst)
-        r.l.admit(r.hub, guest.fd, 0, Place { queued: false })
+        r.l.admit(r.hub, guest.fd, loopback(0), 0, Place { queued: false })
         say(mut client, GET_ONE)
         for _ in 0..RIG_TURNS {
             if r.l.slots[1].session.phase is .Token { break }
@@ -1638,7 +1640,7 @@ test "a tunnel that is at its end does not change its loop" {
 fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log } {
     let (near, side) = socket_pair()
     let _ = p.hub.active.fetch_add(1, .SeqCst)
-    p.one.admit(p.hub, side, 0, Place { queued: false })
+    p.one.admit(p.hub, side, loopback(0), 0, Place { queued: false })
     p.clients.push(wire_on(near))
 }
 
@@ -1860,5 +1862,64 @@ test "only a request that is still on its way moves the response clock" {
             close_wire(far)
             r.end()
         }
+    }
+}
+
+const F_GETFD: i32 = 1
+const F_GETFL: i32 = 3
+const O_NONBLOCK: i32 = 0o4000
+
+test "an accepted client brings its address and the options of the listener" {
+    provide { std.sys.Net.Live, Sockets, OpenSsl } {
+        for (door_at, client_at) in [("127.0.0.1", "127.0.0.1"), ("::1", "::1"), ("::", "127.0.0.1")] {
+            for period in [0u64, 7 * SECOND] {
+                let any = std.sys.SocketAddr.parse_ip(door_at, 0)?
+                let listener = std.sys.Net.listen(any, std.sys.ListenOptions {}) catch {
+                    // Not every machine has IPv6.
+                    std.sys.IoError { .. } => continue,
+                }
+                let port = try std.sys.Net.local_port(listener)
+                let _ = try std.sys.Net.set_nonblocking(listener, true)
+                prepare_listener(listener, period)
+                let door = std.os.into_raw(move listener)
+                let backoff = Backoff {}
+                assert backoff.accept(door, 0) is .Nobody
+                let client = std.sys.Net.connect(std.sys.SocketAddr.parse_ip(client_at, port.ok() ?? 0)?, .None)?
+                let own = try std.sys.Net.local_port(client)
+                std.sys.Net.close_quiet(move client)
+                let shown = std.sys.SocketAddr.parse_ip(client_at, own.ok() ?? 0)?
+                let got = backoff.accept(door, 0)
+                assert got is .Client { .. }
+                if got is .Client { fd, peer } {
+                    assert peer == shown
+                    assert option_of(fd, IPPROTO_TCP, TCP_NODELAY) == 1
+                    assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == (if period == 0 { 0 } else { 1 })
+                    if period > 0 {
+                        assert option_of(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 7 && option_of(fd, IPPROTO_TCP, TCP_KEEPINTVL) == 7
+                    }
+                    assert Sockets.control(fd, F_GETFL, 0) & O_NONBLOCK != 0 && Sockets.control(fd, F_GETFD, 0) == 1
+                    close_raw(fd)
+                }
+                close_raw(door)
+            }
+        }
+    }
+}
+
+test "a dial that nobody answers is refused" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let (closed, nobody) = open_door()?
+        close_raw(closed)
+        let r = new_rig()?
+        r.hub.config.connect_ports = ["*"]
+        r.hub.config.noproxy = NoProxy.parse("127.0.0.1")
+        r.go_back(.Head)
+        say(mut r.client, "CONNECT ${nobody.text()} HTTP/1.1\r\nHost: ${nobody.text()}\r\n\r\n")
+        r.go_on()
+        assert r.l.slots[0].session.phase is .Dial
+        r.go_on()
+        let _ = read_wire(mut r.client)
+        assert (r.client.rx.to_str() ?? "").contains("error=connection_refused")
+        r.end()
     }
 }

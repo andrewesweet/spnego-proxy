@@ -76,6 +76,11 @@ pub fn Wire.is_open(w: Wire) -> bool { w.fd >= 0 }
 
 pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.sent + w.piped }
 
+/// Whether nothing is left for the peer but the end of our stream, which `close` sends too.
+fn Wire.has_ended(w: Wire) -> bool {
+    w.fin || (w.finish && w.tls == 0 && w.waiting() == 0 && !w.write_failed)
+}
+
 fn Wire.note_write(mut w: Wire, moved: bool, now: u64) {
     let owes = w.waiting() > 0 || (w.finish && !w.fin)
     if !owes { w.stuck_since = NEVER } else if moved || w.stuck_since == NEVER { w.stuck_since = now }
@@ -1230,7 +1235,7 @@ fn Session.on_tunnel(mut s: Session, now: u64) -> Turn {
     }
     pass_on(mut s.client, mut s.server)
     if s.server.tls12 { s.server.finish = false }
-    if s.client.fin && s.server.fin {
+    if s.client.has_ended() && s.server.has_ended() {
         s.ending = .Completed
         return .Ask(.Close(false))
     }

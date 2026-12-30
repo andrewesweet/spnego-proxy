@@ -1817,3 +1817,27 @@ the pattern in `read_answer` was new and had none.
 
 Seven planted faults, among them no short way for answers, none for requests, no login by key and
 no relay. All fail a test now.
+
+## 30 December: fewer system calls for a tunnel
+
+The idea is Goose's, and our own `setup` of round three, which stayed below 3 %. Calls for one
+tunnel with 64 bytes each way, counted with strace over 300 tunnels:
+
+| Call | Before | Now | Why it can go |
+| --- | --- | --- | --- |
+| `fcntl` | 1 | 0 | The library asked whether the listener blocks. We know |
+| `getpeername` | 1 | 0 | `accept4` returns the address |
+| `setsockopt` | 9 | 5 | A client takes `TCP_NODELAY` and the three options of the probes from the listener |
+| `getsockopt` | 1 | 0 | epoll reports a failed connect as an error, and only then do we ask |
+| `shutdown` | 2 | 1 | When both ends are over and nothing waits, `close` sends the last end |
+| `epoll_pwait2` | 6.4 to 7.1 | the same | |
+| All | about 43 | about 35 | |
+
+The options are set right after the listener opens. A client that comes in the microseconds
+between goes without them. Under TLS the end stays with us, because `close` sends no close_notify.
+
+Tried again and left out: the end of a client is watched as an edge at once. It saves a wait only for
+a tunnel that stays half open.
+
+Eleven planted faults, among them no question after a failed connect, probes for a period of zero and
+a close over waiting bytes. Two of them got past the tests at first. All fail one now.

@@ -560,8 +560,6 @@ test "the end of one direction leaves the other one open" {
             assert drain(mut s.client) == part
         }
         s.server.eof = true
-        assert s.drive(cfg, false, 0) is .Nothing
-        let _ = drain(mut s.client)
         assert s.drive(cfg, false, 0) is .Close(false)
     }
 }
@@ -682,13 +680,13 @@ impl verify.Model<Ways, Act> for RelayModel {
     fn check(_m: Self, s: Ways, mut broken: Vec<verify.FailureId>) {
         if s.up.wrong || s.down.wrong { broken.push(verify.FailureId.invariant("relay", .Custom("BytesOutOfOrder"))) }
         for w in [s.up.clone(), s.down.clone()] {
-            if s.closed && !(w.ended && w.fin && w.taken == w.made) {
+            if s.closed && !(w.ended && w.finish && w.tx.len() == 0) {
                 broken.push(verify.FailureId.invariant("relay", .Custom("ClosedTooEarly")))
             }
             if w.fin && w.taken != w.made { broken.push(verify.FailureId.invariant("relay", .Custom("EndBeforeTheLastByte"))) }
             if w.ended && !w.finish { broken.push(verify.FailureId.invariant("relay", .Custom("EndNotPassedOn"))) }
         }
-        if !s.closed && s.up.fin && s.down.fin { broken.push(verify.FailureId.invariant("relay", .Custom("NeverCloses"))) }
+        if !s.closed && s.up.finish && s.down.finish && s.up.tx.len() + s.down.tx.len() == 0 { broken.push(verify.FailureId.invariant("relay", .Custom("NeverCloses"))) }
     }
 }
 
@@ -1761,5 +1759,24 @@ test "the verdict on an answer follows from its head and its request alone" {
     for (head, asked, want) in cases {
         let h = Head.response(std.bytes.of_str("HTTP/$head\r\n\r\n"))?
         assert told_as(verdict(h, asked)) == want
+    }
+}
+
+test "the last end of a tunnel is left to close, unless bytes, TLS or a lost peer stand in the way" {
+    for way in ["plain", "bytes", "tls", "lost", "one end"] {
+        for server in [false, true] {
+            let s = open_tunnel()
+            s.client.eof = true
+            s.server.eof = way != "one end"
+            let w = if server { std.mem.replace(mut s.server, Wire.new()) } else { std.mem.replace(mut s.client, Wire.new()) }
+            match way {
+                "bytes" => w.tx.push_str("last"),
+                "tls" => { w.tls = 1 },
+                "lost" => { w.write_failed = true },
+                _ => (),
+            }
+            if server { s.server = w } else { s.client = w }
+            assert (s.on_tunnel(0) is .Ask(.Close { reset: false })) == (way == "plain")
+        }
     }
 }
