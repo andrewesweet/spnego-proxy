@@ -48,7 +48,7 @@ test "a connect that is refused late leaves the next address its turn" {
             let found = contact("kdc.test", until)
             assert found is .Some(_)
             if found is .Some(fd) {
-                assert peer_of(fd) == good
+                assert ready(door, POLLIN, until)
                 close_raw(fd)
             }
         }
