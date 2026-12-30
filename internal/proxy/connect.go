@@ -272,6 +272,8 @@ func (t *tunnel) carry(done func()) {
 }
 
 func (t *tunnel) serveAlone(done func()) {
+	goroutineClients.Add(1)
+	defer goroutineClients.Add(-1)
 	t.coordinate()
 	tunnelMemory.changed()
 	t.end(done)

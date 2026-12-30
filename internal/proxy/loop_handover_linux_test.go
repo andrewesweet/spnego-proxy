@@ -62,7 +62,7 @@ func TestLoopDoesNotWaitForServe(t *testing.T) {
 func (l *loopRun) expectNoEvent(t *testing.T) {
 	t.Helper()
 	for end := time.Now().Add(20 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
-		if n := l.poll(); n > 0 {
+		if n := l.poll(false); n > 0 {
 			t.Fatalf("epoll still reports %d events", n)
 		}
 	}

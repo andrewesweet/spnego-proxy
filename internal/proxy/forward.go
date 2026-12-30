@@ -176,6 +176,8 @@ func newClientSession(ctx context.Context, conn net.Conn, cfg Config) *ClientSes
 }
 
 func (s *ClientSession) serve(conn net.Conn, f func()) (t *tunnel) {
+	goroutineClients.Add(1)
+	defer goroutineClients.Add(-1)
 	ctx, cfg := s.ctx, &s.cfg
 	defer func() {
 		if t != nil {

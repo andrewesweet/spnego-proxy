@@ -45,6 +45,7 @@ type loopRun struct {
 	relays       []*idleList
 	buf          *[]byte
 	answer       []byte
+	own          ownWait
 }
 
 type loopTunnel struct {
@@ -150,15 +151,25 @@ var tunnelLoops struct {
 
 func startTunnelLoops() {
 	tunnelLoops.log = newClosingLog()
-	for range max(runtime.GOMAXPROCS(0), int(processorLimit.Load())) {
+	for _, l := range newTunnelLoops(max(runtime.GOMAXPROCS(0), int(processorLimit.Load()))) {
+		tunnelLoops.all = append(tunnelLoops.all, l.tunnelLoop)
+		go l.run()
+	}
+}
+
+func newTunnelLoops(n int) (loops []*loopRun) {
+	for range n {
 		l, err := newTunnelLoop()
 		if err != nil {
 			slog.Debug("no event loop for tunnels", "error", err)
-			return
+			break
 		}
-		tunnelLoops.all = append(tunnelLoops.all, l)
-		go (&loopRun{tunnelLoop: l}).run()
+		loops = append(loops, &loopRun{tunnelLoop: l})
 	}
+	for _, l := range loops {
+		l.own.never = len(loops) > 1
+	}
+	return loops
 }
 
 func haveTunnelLoops() bool {
@@ -344,8 +355,9 @@ func (l *loopRun) run() {
 }
 
 func (l *loopRun) turn(uintptr) bool {
-	for {
-		n := l.poll()
+	var waits bool
+	for begun := (time.Time{}); ; {
+		n := l.poll(waits)
 		s := l.shared.lock()
 		joined := s.takeJoined()
 		for i := range n {
@@ -370,16 +382,22 @@ func (l *loopRun) turn(uintptr) bool {
 			}
 			switch phase := t.loop.phase.(type) {
 			case *loopSetup:
+				l.own.useful = false
 				l.setUp(t, phase, side, events)
 			case *loopRelay:
+				l.own.useful = true
 				l.serveRelay(t, phase)
 			default:
+				l.own.useful = false
 				l.advance(t)
 			}
 		}
 		l.arm()
 		if n < len(l.events) {
-			return false
+			if waits = l.own.next(waits, n, &begun); !waits {
+				return false
+			}
+			continue
 		}
 		if l.due() {
 			l.clocks()
@@ -393,7 +411,10 @@ func (l *loopRun) due() bool {
 	return !s.deadline.IsZero() && !time.Now().Before(s.deadline)
 }
 
-func (l *loopRun) poll() int {
+func (l *loopRun) poll(waits bool) int {
+	if waits {
+		return l.own.poll(l.ep, l.events[:])
+	}
 	for {
 		n, _, errno := syscall.RawSyscall6(syscall.SYS_EPOLL_PWAIT, uintptr(l.ep),
 			uintptr(unsafe.Pointer(&l.events[0])), uintptr(len(l.events)), 0, 0, 0) //nolint:gosec // l outlives the call

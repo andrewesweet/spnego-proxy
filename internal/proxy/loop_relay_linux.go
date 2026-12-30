@@ -297,7 +297,9 @@ func (l *loopRun) returnRelay(t *tunnel, r *loopRelay) {
 func (t *tunnel) leaveRelay(r *loopRelay) {
 	place, done := t.place, t.loop.done
 	client, server := t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
+	goroutineClients.Add(1) // the loop must not wait before the goroutine runs
 	go func() {
+		defer goroutineClients.Add(-1)
 		if next := r.resume(client, server); next != nil {
 			next.place = place
 			next.carry(done)
