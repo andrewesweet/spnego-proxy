@@ -1924,6 +1924,10 @@ What it said about the tests:
 
 All were red before. Thirteen more planted faults, all fail a test.
 
+After the repairs all cases of hanging pass: 160 with early requests, 48 with an urgent byte, 6 with two
+connections, 8.6 s at most, and 8 with a short limit. S6 at a fixed rate peaks at 24.3 to 24.5 MiB, and
+at 58 to 76 without the hold, three runs each.
+
 ## The last exchange, 30 December 2026
 
 Two ideas got a race: `hold`, the receive buffer of the server connection, and `setup`, fewer
