@@ -605,6 +605,7 @@ type exchange struct {
 	canReuse         bool
 	reusedAfterError bool
 	noBody           bool
+	answered         func()
 
 	had     credential
 	halt    chan struct{}
@@ -1559,6 +1560,7 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 	if x.noBody {
 		left, chunked = 0, false
 	}
+	unbound := x.boundAnswer()
 	first := time.Now()
 	send := func(p []byte) bool {
 		end := time.Now().Add(limitF)
@@ -1573,6 +1575,7 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 		return err == nil
 	}
 	if !send([]byte(b.String())) {
+		unbound()
 		x.client.reset()
 		return false
 	}
@@ -1621,6 +1624,10 @@ func (x *exchange) pass(far *peer, br *bufio.Reader, line string, fields map[str
 			}
 		}
 		whole = whole || left == 0
+	}
+	unbound()
+	if whole && x.answered != nil {
+		x.answered()
 	}
 	if keep && whole && strings.HasPrefix(line, "HTTP/1.1 200 ") && persists(line, fields) && br.Buffered() == 0 {
 		x.idlePlain = far

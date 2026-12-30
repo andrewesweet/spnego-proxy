@@ -23,6 +23,7 @@
     "tls-bad-name-mapping",
     "tls-below-1-2-refused",
     "tls-tunnel-half-close*",
+    "late-reader-*",
     "library-*",
     "limits-4-slow-server",
     "octets-*",
@@ -35,7 +36,12 @@
   "not_applicable": {},
   "variants": {
     "": {},
-    "buffer-get": {},
+    "buffer-get": {
+      "late-reader-pipelined-tls-flowing": "gives a long answer a send buffer of 64 KiB, and so breaks HTTP-20 itself",
+      "late-reader-pipelined-tls-paused": "gives a long answer a send buffer of 64 KiB, and so breaks HTTP-20 itself",
+      "late-reader-pipelined-upstream-flowing": "gives a long answer a send buffer of 64 KiB, and so breaks HTTP-20 itself",
+      "late-reader-pipelined-upstream-paused": "gives a long answer a send buffer of 64 KiB, and so breaks HTTP-20 itself"
+    },
     "dial-first": {},
     "early-retire": {},
     "full-empty": {},
@@ -58,6 +64,8 @@
     "udp-copy": {},
     "urgent-inline": {},
     "refuse-fragment": {},
+    "client-bound-lifted": {},
+    "answer-first": {},
     "keep-origin": {},
     "target-upper": {
       "b3-2-upstream-407-get": "compares the whole absolute target with case, which a proxy may change in scheme and host",
@@ -1082,6 +1090,26 @@
     ],
     "wrong-wait": [
       "rule-breaker-13-longest-wait"
+    ],
+    "client-bound": [
+      "late-reader-early-chunked-direct-flowing",
+      "late-reader-early-chunked-direct-paused",
+      "late-reader-early-chunked-tls-flowing",
+      "late-reader-early-chunked-tls-paused",
+      "late-reader-early-chunked-upstream-flowing",
+      "late-reader-early-chunked-upstream-paused",
+      "late-reader-early-length-direct-flowing",
+      "late-reader-early-length-direct-paused",
+      "late-reader-early-length-tls-flowing",
+      "late-reader-early-length-tls-paused",
+      "late-reader-early-length-upstream-flowing",
+      "late-reader-early-length-upstream-paused",
+      "late-reader-pipelined-direct-flowing",
+      "late-reader-pipelined-direct-paused",
+      "late-reader-pipelined-tls-flowing",
+      "late-reader-pipelined-tls-paused",
+      "late-reader-pipelined-upstream-flowing",
+      "late-reader-pipelined-upstream-paused"
     ],
     "zero-drain": [
       "rule-promise-tunnel-17-drain-reset"

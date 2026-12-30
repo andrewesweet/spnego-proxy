@@ -529,3 +529,43 @@ the upstream proxy.
 `/a/../b`.
 **Undecided:** How the next server reads such a target. Some treat 0x85
 and 0xA0 as white space.
+
+### HTTP-20 Do not hang with a client that reads late
+
+> [RFC 9110 §7.5] All responses, regardless of the status code (including interim responses) can be sent at any time after a request is received, even if the request is not yet complete.
+
+> [RFC 9110 §7.5] A client that receives a response while it is still sending the associated request SHOULD continue sending that request unless it receives an explicit indication to the contrary
+
+> [RFC 9112 §9.3.2] A client that supports persistent connections MAY "pipeline" its requests (i.e., send multiple requests without waiting for each response).
+
+> [RFC 9112 §9.5] A server SHOULD sustain persistent connections, when possible, and allow the underlying transport's flow-control mechanisms to resolve temporary overloads rather than terminate connections with the expectation that clients will retry.
+
+**Source:** product decision and deadlock hazard.
+**Level:** MUST for the product. **No RFC asks for it.** RFC 9112 §9.5 leaves
+a client that does not read to the flow control of the transport, and names
+no amount that a proxy has to take. It asks a client to watch for an error
+during an upload, not to read a good answer.
+**Reading:** Many clients with blocking sockets send their whole request
+before they read. Such a client may send a GET and then a long POST. Or
+the server answers a POST before the end of its body. Without a proxy
+the sockets of the two hosts take an answer of some size, and all goes
+well. A proxy that bounds what waits for a client, and reads nothing from
+that client until the answer is out, waits for the client while the client
+waits for the proxy. Nothing ends that.
+**Rule:** A client may read an answer only after it has sent all of its next
+request, or all of the upload that the answer belongs to. If a plain
+connection between two hosts takes that answer for a client that does not
+read, such a client must not hang with the proxy. This holds on both routes,
+with and without TLS towards the upstream proxy, and for an answer with a
+Content-Length or with chunked coding. The cases use an answer of 1 MiB
+and an upload of 16 MiB.
+**Freedom:** How the proxy does it. It may leave the bound to the kernel, lift
+its own bound for a client that sends, or go on reading from the client while
+the answer waits. A bound for a client that sends nothing stays allowed.
+HTTP-18 lets the proxy hold an early answer back until the upload is over.
+After an announced close the proxy need not serve the next request.
+**Broken by:** A small `TCP_NOTSENT_LOWAT` or a small send buffer on the
+client connection, together with a proxy that does not read from the client
+while it writes an answer.
+**Undecided:** An answer that a plain connection would not take either. There
+both ends wait without a proxy too.
