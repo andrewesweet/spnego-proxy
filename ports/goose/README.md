@@ -9,9 +9,13 @@ with glibc, MIT Kerberos 1.20 (`libkrb5.so.3`) and OpenSSL 3. It logs in with a 
 The compiler is Goose at commit `939062aa`, with clang 20 behind it.
 
 ```sh
-goose build --cc /usr/bin/clang-20 --stack-reserve 16M -o spnego-proxy src/main.goose
+CCC_OVERRIDE_OPTIONS="# +-fprofile-use=$PWD/goose.profdata +-mllvm +-static-func-full-module-prefix=false" \
+	goose build --cc /usr/bin/clang-20 --stack-reserve 16M -o spnego-proxy src/main.goose
 ./test.sh format && ./test.sh lint && ./test.sh unit
 ```
+
+The variable gives clang options that `goose build` has no flag for. They name a profile of the lab's published
+scenarios, which `./profile.sh` takes. The proxy does the same without it, a little slower.
 
 `./test.sh unit` runs in a network namespace of its own (`unshare`), because the loopback of a host may deliver late.
 `./test.sh live CASE...` checks the whole proxy, and `./test.sh faults` checks the checks. Both need a KDC
