@@ -1,5 +1,6 @@
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
@@ -89,6 +90,7 @@ async fn a_refused_upload_ends_the_connection_even_if_the_answer_would_keep_it()
         pseudonym: "p",
         response_timeout: None,
         shutdown: &CancellationToken::new(),
+        waiting: &AtomicUsize::new(0),
     };
     let done = exchange(
         (&mut near, &mut BytesMut::new()),
@@ -125,6 +127,7 @@ async fn post(
         pseudonym: "p",
         response_timeout: Some(LIMIT),
         shutdown: &CancellationToken::new(),
+        waiting: &AtomicUsize::new(0),
     };
     exchange(
         (&mut client, &mut BytesMut::new()),
@@ -426,6 +429,7 @@ async fn a_fast_upload_does_not_hide_the_error_that_ends_it() {
         pseudonym: "p",
         response_timeout: None,
         shutdown: &CancellationToken::new(),
+        waiting: &AtomicUsize::new(0),
     };
     let result = exchange(
         (&mut client, &mut BytesMut::new()),
@@ -475,6 +479,7 @@ async fn get(room: usize, answer: &'static [u8]) -> (Result<Done, Failure>, Stri
         pseudonym: "p",
         response_timeout: Some(LIMIT),
         shutdown: &CancellationToken::new(),
+        waiting: &AtomicUsize::new(0),
     };
     let request = b"GET http://a.test/ HTTP/1.1\r\n\r\n";
     let serve = async {

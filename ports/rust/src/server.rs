@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Poll, ready};
 use std::time::Duration;
 
@@ -219,7 +220,10 @@ async fn accept(
                             (None, Some(slots))
                                 if config.allow_list.allows(address.ip().to_canonical()) =>
                             {
-                                match Box::pin(wait(&shutdown, slots)).await {
+                                config.waiting.fetch_add(1, Ordering::Relaxed);
+                                let slot = Box::pin(wait(&shutdown, slots)).await;
+                                config.waiting.fetch_sub(1, Ordering::Relaxed);
+                                match slot {
                                     Some(slot) => Some(slot),
                                     None if shutdown.is_cancelled() => return None,
                                     None => {

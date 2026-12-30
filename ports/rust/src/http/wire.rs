@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep_until};
 use super::body::{Decoder, Framing, Piece, may_trail};
 use super::head::{BareLf, Outline, find_end};
 use crate::alarm::Alarm;
-use crate::room::Room;
+use crate::room::{Relief, Room};
 use crate::splice::{Socket, Splice, WORTH_SPLICING};
 
 const READ_SIZE: usize = 16 * 1024;
@@ -503,6 +503,7 @@ pub async fn copy_body<R, W>(
     framing: Framing,
     out: &mut Gather<W>,
     coding: Coding,
+    mut relief: Option<Relief<'_>>,
 ) -> Result<(), CopyError>
 where
     R: AsyncRead + Unpin + Socket,
@@ -511,12 +512,6 @@ where
     let mut decoder = Decoder::new(framing);
     let mut arrived = WORTH_SPLICING;
     let mut can_splice = true;
-    // A client may read nothing until its request is complete.
-    let progress = source
-        .patience
-        .as_ref()
-        .map(|(patience, _)| patience.progress());
-    let mut bounded = matches!(progress, Some(Progress::Sent(_)));
     loop {
         let piece = decoder.next(source.buf).map_err(|_| CopyError::Malformed)?;
         if (matches!(piece, Piece::End(_)) || decoder.plain() == Some(0))
@@ -552,7 +547,7 @@ where
                     && out.get_ref().socket().is_some()
                 {
                     let spliced =
-                        splice_body(source, &mut decoder, out.get_ref(), &mut bounded).await?;
+                        splice_body(source, &mut decoder, out.get_ref(), &mut relief).await?;
                     can_splice = spliced.is_some();
                     spliced
                 } else {
@@ -578,7 +573,7 @@ async fn splice_body<R, W>(
     source: &mut Source<'_, R>,
     decoder: &mut Decoder,
     out: &W,
-    bounded: &mut bool,
+    relief: &mut Option<Relief<'_>>,
 ) -> Result<Option<usize>, CopyError>
 where
     R: AsyncRead + Unpin + Socket,
@@ -591,9 +586,9 @@ where
     let to = to.map_err(CopyError::Write)?;
     let mut splice = Splice::default();
     let mut room = None;
-    if *bounded && decoder.plain() > Some(Room::WORTH) {
-        *bounded = !Room::may_block(to);
-        room = bounded.then(|| Room::new(to, from));
+    if decoder.plain() > Some(Room::WORTH) {
+        *relief = relief.filter(|_| !Room::may_block(to));
+        room = relief.map(|_| Room::new(to, from));
     }
     loop {
         let left = usize::try_from(decoder.plain().unwrap_or(0)).unwrap_or(usize::MAX);
@@ -617,17 +612,17 @@ where
         let start = Instant::now();
         while !splice.is_empty() {
             let put = poll_fn(|cx| splice.poll_put(cx, to));
-            let put = match &room {
-                Some(room) => tokio::select! {
+            let put = match (&room, &*relief) {
+                (Some(room), Some(relief)) => tokio::select! {
                     biased;
                     put = put => Some(put),
-                    () = room.blocks() => None,
+                    () = room.blocks(relief) => None,
                 },
-                None => Some(put.await),
+                _ => Some(put.await),
             };
             let Some(put) = put else {
                 room = None;
-                *bounded = false;
+                *relief = None;
                 continue;
             };
             if put.map_err(CopyError::Write)? == 0 {

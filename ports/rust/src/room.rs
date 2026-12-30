@@ -1,13 +1,16 @@
 //! How much Linux may hold for a slow reader: without a bound it is a megabyte on each side.
 
 use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use socket2::SockRef;
 use tokio::net::TcpStream;
 use tokio::time::{Instant, sleep};
+use tokio_util::sync::CancellationToken;
 
 use crate::receive::at_mark;
+use crate::tunnel::unacknowledged;
 
 const LEAST: u32 = 128 * 1024;
 const MOST: u32 = 256 * 1024;
@@ -16,8 +19,26 @@ const QUICK: Duration = Duration::from_millis(100);
 const SLOW: Duration = Duration::from_millis(400);
 const AWAY: Duration = Duration::from_millis(5);
 const LOOK: Duration = Duration::from_millis(500);
-/// A client that reads 32 KiB/s takes nothing for 4 s at a time.
+/// Linux tells the sender of free room only in large steps. A client that reads 16 KiB/s acknowledges nothing for 7 s
+/// at a time.
 const STUCK: Duration = Duration::from_secs(10);
+
+/// What must not wait for a slow client.
+#[derive(Clone, Copy, Debug)]
+pub struct Relief<'a> {
+    pub shutdown: &'a CancellationToken,
+    /// Clients that wait for a place.
+    pub waiting: &'a AtomicUsize,
+    pub response_timeout: Option<Duration>,
+}
+
+impl Relief<'_> {
+    /// An answer that waits for this one has to come before its own timeout.
+    fn stuck(&self) -> Duration {
+        self.response_timeout
+            .map_or(STUCK, |limit| STUCK.min(limit / 3))
+    }
+}
 
 /// It ends with the body, so nothing else is bounded. Only a quick reader's socket remembers that it needs none.
 #[derive(Debug)]
@@ -65,11 +86,23 @@ impl<'a> Room<'a> {
 
     /// Ends when the bound may be what holds up the reader. It may wait for something that this proxy cannot see, such
     /// as an answer on another connection.
-    pub(crate) async fn blocks(&self) {
-        let start = Instant::now();
+    pub(crate) async fn blocks(&self, relief: &Relief<'_>) {
+        if self.is_open() {
+            return std::future::pending().await;
+        }
+        let stuck = relief.stuck();
+        let (mut left, mut since) = (unacknowledged(self.reader), Instant::now());
         loop {
-            sleep(LOOK).await;
-            if !self.is_open() && (Self::may_block(self.reader) || start.elapsed() >= STUCK) {
+            tokio::select! {
+                () = relief.shutdown.cancelled() => return,
+                () = sleep(LOOK.min(stuck)) => {}
+            }
+            let now = unacknowledged(self.reader);
+            if now != left {
+                (left, since) = (now, Instant::now());
+            }
+            let wanted = relief.waiting.load(Ordering::Relaxed) > 0;
+            if wanted || Self::may_block(self.reader) || since.elapsed() >= stuck {
                 return;
             }
         }
@@ -214,5 +247,33 @@ mod tests {
         assert!(is_held(&writer));
         far.fetched(AWAY);
         assert!(!is_held(&writer));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_reader_that_acknowledges_nothing_loses_its_bound() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let writer = TcpStream::connect(listener.local_addr().unwrap()).await;
+        let (writer, (reader, _)) = (writer.unwrap(), listener.accept().await.unwrap());
+        while writer.try_write(&[0; 4096]).is_ok() {}
+        let room = Room::new(&writer, &reader);
+        let (shutdown, waiting) = (CancellationToken::new(), AtomicUsize::new(0));
+        let relief = Relief {
+            shutdown: &shutdown,
+            waiting: &waiting,
+            response_timeout: None,
+        };
+        let mut blocks = std::pin::pin!(room.blocks(&relief));
+        for _ in 0..10 {
+            let early = tokio::time::timeout(STUCK * 9 / 10, &mut blocks).await;
+            assert!(early.is_err(), "the reader is only slow");
+            let left = unacknowledged(&writer);
+            while unacknowledged(&writer) == left {
+                if reader.try_read(&mut [0; 4096]).is_err() {
+                    std::thread::yield_now();
+                }
+            }
+        }
+        let late = tokio::time::timeout(STUCK + LOOK, &mut blocks).await;
+        assert!(late.is_ok(), "the reader has stopped");
     }
 }

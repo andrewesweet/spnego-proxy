@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -50,6 +51,8 @@ pub struct Config {
     pub noproxy: NoProxy,
     pub forwarded: bool,
     pub x_forwarded_for: bool,
+    /// Clients that wait for a place.
+    pub waiting: AtomicUsize,
 }
 
 /// Reads what the client still sends, for at most `LINGER`. One timer wraps the whole loop: tokio
@@ -653,6 +656,7 @@ impl Session<'_, '_> {
             pseudonym: &self.config.pseudonym,
             response_timeout: self.config.response_timeout,
             shutdown: self.shutdown,
+            waiting: &self.config.waiting,
         };
         let result = exchange(
             (&mut self.client, &mut self.buf),
@@ -807,6 +811,7 @@ impl Session<'_, '_> {
                 pseudonym: &self.config.pseudonym,
                 response_timeout: self.config.response_timeout,
                 shutdown: self.shutdown,
+                waiting: &self.config.waiting,
             };
             let answer = final_head(&mut source, &mut client, &patience, &terms);
             let response = match setup(deadline, "http_response_timeout", answer).await {

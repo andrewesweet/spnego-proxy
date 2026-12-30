@@ -672,10 +672,15 @@ fn abortive(s: &impl Socket, arm: bool) {
 }
 
 fn acknowledged(tcp: &TcpStream) -> bool {
+    unacknowledged(tcp) == Some(0)
+}
+
+/// Bytes in the socket that the other side has not acknowledged, sent or not.
+pub(crate) fn unacknowledged(tcp: &TcpStream) -> Option<libc::c_int> {
     let mut pending: libc::c_int = 0;
     // SAFETY: TIOCOUTQ writes one int, and tcp is borrowed for the call.
     let result = unsafe { libc::ioctl(tcp.as_raw_fd(), libc::TIOCOUTQ, &raw mut pending) };
-    result == 0 && pending == 0
+    (result == 0).then_some(pending)
 }
 
 fn dead(client: Option<&TcpStream>, server: Option<&TcpStream>) -> Option<(Side, io::Error)> {

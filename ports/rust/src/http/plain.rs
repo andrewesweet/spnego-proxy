@@ -247,6 +247,8 @@ mod tests {
     use proptest::prelude::*;
     use tokio_util::sync::CancellationToken;
 
+    use std::sync::atomic::AtomicUsize;
+
     use super::*;
     use crate::exchange::{Terms, response_head};
     use crate::http::body::{Framing, response_body};
@@ -407,6 +409,7 @@ mod tests {
             pseudonym: "me",
             response_timeout: None,
             shutdown: &CancellationToken::new(),
+            waiting: &AtomicUsize::new(0),
         };
         response_head(head, Some(&body), false, &terms, &mut expected);
         expected.extend_from_slice(rest);

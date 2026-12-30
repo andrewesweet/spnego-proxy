@@ -496,6 +496,7 @@ async fn copy(
         framing,
         &mut out,
         coding,
+        None,
     )
     .await;
     let mut left = buf.to_vec();
@@ -563,7 +564,7 @@ async fn the_rest_of_a_large_body_is_spliced_at_once() {
         let mut out = Gather::new(far);
         let mut source = Source::new(&mut near, &mut buf);
         let framing = Framing::Length(SIZE as u64);
-        copy_body(&mut source, framing, &mut out, Coding::Identity)
+        copy_body(&mut source, framing, &mut out, Coding::Identity, None)
             .await
             .unwrap();
         receiver.await.unwrap();
@@ -600,7 +601,7 @@ async fn a_client_that_reads_nothing_leaves_most_of_a_body_with_the_server() {
         let mut alarm = Alarm::default();
         let mut source = Source::with_patience(&mut near, &mut buf, &patience, &mut alarm);
         let framing = Framing::Length(SIZE as u64);
-        copy_body(&mut source, framing, &mut out, Coding::Identity).await
+        copy_body(&mut source, framing, &mut out, Coding::Identity, None).await
     });
 
     let mut sent = 0;

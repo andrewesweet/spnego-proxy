@@ -82,6 +82,7 @@ pub fn config(upstream: SocketAddr, tokens: Tokens) -> Config {
         noproxy: NoProxy::parse(""),
         forwarded: false,
         x_forwarded_for: false,
+        waiting: AtomicUsize::new(0),
     }
 }
 
