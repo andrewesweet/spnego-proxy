@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"runtime"
 	"runtime/debug"
 	"sync/atomic"
 	"time"
@@ -21,6 +22,7 @@ type memoryReturner struct {
 }
 
 var tunnelMemory = memoryReturner{collect: func() {
+	runtime.GC() // a pool keeps its spare buffers through one collection
 	debug.FreeOSMemory()
 }}
 
