@@ -145,7 +145,7 @@ func splice(from, to, limit int) (int, error) {
 	}
 }
 
-func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error) {
+func spliceBody(dst, src net.Conn, n int64, timeout time.Duration, room *sendRoom) (int64, error) {
 	if n < spliceWorthwhile {
 		return n, nil
 	}
@@ -169,7 +169,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 		if timeout > 0 {
 			_ = src.SetReadDeadline(time.Now().Add(timeout))
 		}
-		taken, err := s.take(int(min(n, 1<<20)))
+		taken, err := s.take(int(min(n, int64(room.size()))))
 		switch {
 		case errors.Is(err, os.ErrDeadlineExceeded):
 			return n, errResponseTimeout
@@ -178,6 +178,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 		case taken == 0:
 			return n, io.ErrUnexpectedEOF
 		}
+		start := time.Now()
 		for s.pipe.left > 0 {
 			given, err := s.give()
 			if err != nil {
@@ -185,6 +186,7 @@ func spliceBody(dst, src net.Conn, n int64, timeout time.Duration) (int64, error
 			}
 			n -= int64(given)
 		}
+		room.wrote(taken, time.Since(start))
 	}
 	return 0, nil
 }

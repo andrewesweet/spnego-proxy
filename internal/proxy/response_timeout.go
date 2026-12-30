@@ -16,6 +16,7 @@ type responseConn struct {
 	reader  *headReader
 	timeout time.Duration
 	expired bool
+	patient func() bool
 
 	beforeWait func() error
 

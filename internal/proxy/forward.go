@@ -347,6 +347,7 @@ func (s *ClientSession) relayViaUpstream(req *http.Request, iter int) bool {
 			return false
 		}
 		s.proxyConn = newResponseConn(conn, s.cfg.ResponseTimeout)
+		s.proxyConn.patient = s.cfg.patient
 	}
 	injectVia(req.Header, req.Proto, s.cfg.Pseudonym)
 

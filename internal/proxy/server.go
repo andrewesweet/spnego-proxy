@@ -48,6 +48,8 @@ func (s sessionSlots) acquire(ctx context.Context) bool {
 	}
 }
 
+func (s sessionSlots) plenty() bool { return 4*(cap(s)-len(s)) >= cap(s) }
+
 func (s sessionSlots) release() {
 	if s != nil {
 		<-s
@@ -61,8 +63,10 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 	defer cancel()
 	cfg.force = force
 	cfg.tunnels = &tunnels
+	slots := newSessionSlots(cfg.MaxConns)
+	cfg.patient = func() bool { return drainTimeout >= shortDrain && ctx.Err() == nil && slots.plenty() }
 	accepted := make(chan *sync.WaitGroup, 1)
-	go func() { accepted <- acceptClients(ctx, l, cfg) }()
+	go func() { accepted <- acceptClients(ctx, l, cfg, slots) }()
 
 	<-ctx.Done()
 	deadline := time.NewTimer(drainTimeout)
@@ -86,9 +90,8 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 
 // acceptClients gives its WaitGroup away only at its end, because a WaitGroup
 // must not grow from zero during Wait.
-func acceptClients(ctx context.Context, l net.Listener, cfg Config) *sync.WaitGroup {
+func acceptClients(ctx context.Context, l net.Listener, cfg Config, slots sessionSlots) *sync.WaitGroup {
 	var wg sync.WaitGroup
-	slots := newSessionSlots(cfg.MaxConns)
 	var waiting sessionSlots
 	if slots != nil {
 		waiting = newSessionSlots(maxWaitingClients)
@@ -139,6 +142,7 @@ func acceptClients(ctx context.Context, l net.Listener, cfg Config) *sync.WaitGr
 
 const (
 	placeWait         = 3 * time.Second
+	shortDrain        = time.Second
 	maxWaitingClients = 64
 )
 
