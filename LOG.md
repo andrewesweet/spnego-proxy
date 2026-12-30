@@ -1162,3 +1162,90 @@ and all that concerns the event loop.
 | Ask with `poll` before `accept` | Not taken | An `accept` that finds nobody costs 1.9 us here and a `poll` 0.2. That is less than 1 % of a tunnel |
 | One `getrandom` for a token | Had it | One read of 20 bytes gives the confounder and the sequence number |
 | A loop takes waiting clients in step with its other work | Had it in another form | The clients come from a goroutine of their own, and the loop admits them in each turn. The lab saw no late CONNECT |
+
+## The last exchange
+
+One idea goes to a race: the hold of the receive buffer, from Rust. All others were there already, or
+a count put them below the rule of 3 %.
+
+### The receive buffer of a slow client's answer, held
+
+What kept S6 at 88 MiB was the socket from the server. It grew to about 1 MiB for each slow client
+while the first part of an answer went out. Go now sets `SO_BUF_LOCK` on that socket before the first
+part and lets go when the client proves quick, and at the end of each answer. It also lets go if the
+proxy waits 5 ms for the server before it has asked the client's socket. That socket then stays free.
+
+Counts on the development machine, new against old:
+
+| What | Result |
+| --- | --- |
+| S6 peak memory, medians of 5 pairs, one core | 32.9 in place of 74.0 MiB |
+| S6 p99 of the quick clients, medians of the same pairs | 0.6 in place of 1.4 ms, too few pairs to say more than no loss |
+| CPU of a download of 1 MiB, 1,819 rounds in turns | 0.992 [0.983, 1.002]. The old build against itself gave 1.007 |
+| Time of the same download | 0.987 |
+| First body of 1 MiB on a new connection, round trip of 1, 2, 4 and 30 ms | 18.3, 35.6, 69.6 and 512 ms, against 18.3, 35.5, 69.5 and 512 |
+
+The last row is the trap of the server that is far away. Tests cover each of these rules: the start,
+the end, the wait of 5 ms and the quick client. Without any one of them a test fails.
+
+### Goose's ticket, prepared once
+
+Go had it. `token_mint.go` keeps the derived keys of AES and HMAC with the service ticket and writes
+only the time, the numbers and the random bytes. gokrb5, which derives the keys for each token, still
+serves the ciphers other than AES with SHA-1. A token takes 1.5 µs and 7 allocations, against 30 to 33 µs and
+794 in gokrb5. That is less than 1 % of a tunnel.
+
+### Answers to the ideas of round six
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Hold the receive buffer while the client's room is smallest | Adopted, needs a race | See above |
+| The room of 128 or 64 KiB without the hold | Had it | Go's bound of round six |
+| A room of 32 KiB | Not taken | Rust lost 13 % of p99 with it. The hold saves more |
+| Ask the socket once, after the first part | Had it | Go's own idea |
+| The first key opens the reply | Had it | Go's own idea |
+| Single steps of SHA-1 for the key of the password | No gain expected | Whole blocks from a saved state take 0.71 to 0.76 ms for a key, the library 1.09 to 1.14. That is 0.4 of 17 ms of start-up, 2 %, and it depends on the layout of a saved state that Go does not document |
+| The pattern with gaps | No gain expected | Parsing and rewriting take 4 % of the CPU of S1max, so all of it would have to go |
+| Conventions as types | Had it | Round six |
+| No look at an idle connection before a request | Not taken | It is one `recvfrom` for each request, and a dead connection would get the request |
+| The loops start before the other tasks, fewer libraries | Not practical | One static program without libraries |
+| `poll` before `accept` | Not taken | Go's own count, less than 1 % |
+| The room grows in larger steps, or is forgotten after each body | Not taken | Go has one room and asks once for each answer |
+
+### Answers to the ideas of Goose
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Head and content in one call, no receive that finds nothing | Had it | S1 has 2.0 `write` and 2.0 `read` for a request, one for each direction |
+| Sockets inherit their options | Had it | Round three |
+| No call for what epoll has told, the last end is left to `close` | No gain expected | A tunnel has two `ppoll` and one `shutdown` too many, of 53 calls. A `ppoll` takes 0.2 µs and the `shutdown` adds 0.1 µs at most to the `close`. Together 0.3 % of a tunnel |
+| `splice` for bodies, pipes on demand | Had it | Rounds one and two |
+| Smaller connection slots | Had it | Round three made the record of a tunnel 320 bytes. That is 0.3 of about 9 MiB in S5, and 6.0 are kernel memory |
+| The ticket is prepared once | Had it | See above |
+| Single steps of SHA-1, keytab in memory | Had the keytab | For the steps see above |
+| One pass over a field line, the date once a second | Had it | `fast_head.go`, and the `Date` line is kept for a second |
+| `TCP_NOTSENT_LOWAT` for every client | Not taken | Go bounds only clients that fall behind. With a bound for all, a download took 10.3 calls of `splice` in place of 4.9 |
+| The same for tunnels | Not taken | Goose lost 4 % in S4 |
+
+### The traps
+
+| Trap | Go |
+| --- | --- |
+| Only downloads get a bound, it ends after the body, it belongs to the socket | Right. Both the bound and the hold end with each answer |
+| A server that is far away | Right, see above |
+| A `splice` that brings little must not end splicing | Right. No small move ends splicing here. S3 has 4.0 calls of `splice` for a request with the hold and 3.9 without |
+| The key of the password stays in memory after a fault | Right. A `defer` clears it on every way out |
+| A test of a short way counts that it was taken | Right for the bound, the hold and the key of the login |
+| A receive that is believed to be the last hides the end | Right. Go looks at the connection before each reuse |
+| A refusal of a tunnel whose body breaks in the same receive | Right, but no test said so. There is one now |
+| A key table and another realm, or another order of ciphers | Does not apply. The table is made for one reply, from the realm in it, and only opens that reply |
+| The end of the ticket | Right. The short way checks it for each token |
+
+### Notes from the release thread
+
+- `TestLoginOpensTheReplyWithTheKeyOfTheProof` is taken over. It fails if the login asks gokrb5 for the key again.
+- A test of a splice filled its pipe on the belief that a page has 4 KiB. It now sets the size of the
+  pipe and needs no size of a page. The test of a blocked log writes until the pipe is full.
+- `TestHTTP14PipelinedReuseAfterDialFailure` and five other places dialled a port that they had just
+  freed. All use port 1 now, which only root can listen on. `startup_signal_test.go` still frees a port
+  first, because there the proxy has to listen on it.
