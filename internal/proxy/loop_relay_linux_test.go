@@ -746,3 +746,43 @@ func TestLoopHandsOverAHalfSentRequest(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestLoopSeesTheEndOfAnIdleServerConnection(t *testing.T) {
+	const request = "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n"
+	for _, way := range []struct {
+		name         string
+		before, with bool
+	}{{"in an earlier turn", true, false}, {"in the turn of the request", false, true}, {"not at all", false, false}} {
+		t.Run(way.name, func(t *testing.T) {
+			l := newHeldLoop(t)
+			r := l.holdRelay(t, time.Minute)
+			l.turn(0)
+			r.t.halves[1].readable = false // as after an answer
+			if way.before {
+				_ = closeWrite(r.server)
+				waitForEnd(t, r.t.halves[1].src.(*loopSocket))
+				l.turn(0)
+			}
+			r.request(t, request)
+			if way.with {
+				_ = closeWrite(r.server)
+				waitForEnd(t, r.t.halves[1].src.(*loopSocket))
+			}
+			l.turn(0)
+			_ = r.server.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, _ := r.server.Read(make([]byte, 1))
+			if ended := way.before || way.with; (n > 0) == ended {
+				t.Errorf("the request went out: %v", n > 0)
+			}
+		})
+	}
+}
+
+func waitForEnd(t *testing.T, s *loopSocket) {
+	t.Helper()
+	for end := time.Now().Add(rawIOTimeout); peekSocket(uintptr(s.fd)) == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no end of the server connection")
+		}
+	}
+}
