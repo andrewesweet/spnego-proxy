@@ -1283,3 +1283,16 @@ Both were there in Go too. Each test was red before the repair.
 - **An answer after an upload had the bound.** The fast path and the event loop forgot the body of a
   request once it had gone out, so the request looked like one without a body. Now they remember it. No
   answer to a request with a body has a bound, on any path.
+
+### Two more ways to hang, found by a review of Rust
+
+Both were there in Go, and round five passes the same tests.
+
+- **Two connections.** A client asks for A on one and for B on the other, and reads B first. The server
+  handles one request at a time and sends B only once A is written. With the bound A did not fit into the
+  sockets. A bound now ends if the client has bytes to take and took none for 8 s, so B comes after
+  8.5 s at the latest. A client that takes a part in between keeps its bound, as those of S6 do.
+- **An urgent byte.** Linux counts the waiting bytes only up to an urgent one, so a client that sent more
+  behind it looked silent. Go now looks at the next byte, and that look passes over the urgent one.
+
+After either, the rest of the answer has no bound.
