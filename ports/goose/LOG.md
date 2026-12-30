@@ -256,7 +256,7 @@ Counts are from the development machine. Ratios are new over old with the interv
 | No look at the server's connection before a request | Not dropped. The look is free unless epoll has told of something, or a short receive was believed in the same turn |
 | A new connection wakes one loop and not all | Had it since the baseline, with `EPOLLEXCLUSIVE` |
 | One processor of the runtime while that is enough | Not practical. Goose has no scheduler of its own |
-| Give a new connection to the loop with the fewest connections | Not tried. Blood rejected it twice for the p99 |
+| Give a new connection to the loop with the fewest connections | **Adopted** as `spread`, but only when the other loop has at least two fewer. See below |
 | **Builds** | |
 | Link-time optimisation, one codegen unit | Had it in effect: the compiler writes one C file. With the runtime in that file too (`--standalone`) 2.7 % fewer instructions for a request, which is less than 1 % of S1max |
 | Optimisation level 3 | Tried, 5 % fewer instructions of 5,550, about 1 % of S1max. Not kept |
@@ -267,7 +267,7 @@ Counts are from the development machine. Ratios are new over old with the interv
 | The start of a body leaves with its head, and splicing begins at once | Had it, `request-calls` |
 | An upload splices at once from 16 KiB on | Had it for bodies above 64 KiB. Smaller ones need at most four receives. S3 has bodies of 1 MiB, so no scenario would show it |
 | Pipes of 512 KiB and 1 MiB | Tried as `pipes`, with half as many pipes. One core: S4 0.910 [0.884, 0.948], S3 0.944. Two cores: S4 takes 2.5 times the CPU, because one loop had most tunnels and too few pipes for them. Not kept |
-| A loop at its limit hands tunnels to one that sleeps | Not tried. It cost Blood 1.36 times the CPU, and a tunnel would change its slot, its clocks and its epoll instance |
+| A loop at its limit hands tunnels to one that sleeps | Not tried. It cost Blood 1.36 times the CPU. `spread` places connections before they have a state to move |
 | Fewer wake-ups in S4, a pause before a wait, no send until the poller reports room | Not tried. The others gained nothing, and the last one broke TUNNEL-12 |
 | **Slow clients** | |
 | A bound on what waits for a client | Had it, `lowat`: 128 KiB, for downloads only, and lifted for much data in a tunnel |
@@ -295,6 +295,21 @@ Counts are from the development machine. Ratios are new over old with the interv
 | No Multipath TCP on the listener | Never had it |
 | Fewer libraries at the start, loops before other tasks | Not tried. The others found 0.1 ms and nothing |
 | **Conventions as types** | Mostly had it: numbers for names, methods, stages and causes are enums, and a `match` must name each one |
+
+### One loop got nearly all clients
+
+The race showed 0.49 of two cores for S4, which is one core of the two. Epoll wakes a sleeping loop for a new client, and it is
+often the same one. Sockets of the two loops in six runs or more on two cores, two of each being the loop's own:
+
+| Scenario | Before, worst run | With `spread`, worst run |
+| --- | --- | --- |
+| S4, 16 tunnels | 34 and 2 | 20 and 16 |
+| S3, 16 connections | 34 and 2 | 20 and 16 |
+| S1max, 64 clients | 2 and 130 | 68 and 64 |
+
+Now each loop counts its connections in the shared memory. The loop that accepts a client hands it to another one that has
+at least two fewer, through a queue in the hub and the eventfd that wakes that loop. A difference of one stays, so most
+clients cost no wake-up. A loop that is adopted keeps its queue. S2 takes as many system calls as before, 32.0 for a tunnel.
 
 ## Proof tools
 

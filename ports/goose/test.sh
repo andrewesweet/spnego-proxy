@@ -63,7 +63,7 @@ planted() {
 	case $1 in
 	close) echo closing ;;
 	grant) echo grant ;;
-	adoption | adoption-in-drain) echo loop ;;
+	adoption | adoption-in-drain | spread) echo loop ;;
 	adoption-of-login) echo login login-locked ;;
 	refusal) echo login ;;
 	quick-close) echo pause ;;
@@ -132,6 +132,9 @@ dropped-date  live date assert len(dates) == 1
 left-key      live secrets parts of the derived key are in memory
 left-password live secrets the password is in memory 1 times
 open-refusal  live refusal assert ("Connection: close" in fields) != stays
+crowd         live spread an even spread of tunnels:
+lost-count    live spread an even spread of tunnels beside older ones:
+lost-guest    live spread TimeoutError
 lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
 lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
 no-hold       live slow-answer for a slow client:

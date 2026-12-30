@@ -49,6 +49,7 @@ var listener:  i32         = -1;
 var listening: bool        = false;
 var relisten:  i64         = 0;
 var live:      i64         = 0;
+var me:        i64         = 0;     // the number of this loop
 
 // ---- timers, a heap with the next one at 0
 
@@ -201,6 +202,7 @@ fn release(place: conn::Place) {
     var waiting = false;
     shared::with(hub) {
         if place == conn::Place.Waiting { hub.above -= 1; } else { hub.served -= 1; }
+        shared::count(me, -1);
         waiting = hub.above > 0 || hub.deaf;
         hub.deaf = false;
     };
@@ -232,13 +234,18 @@ fn visit(k: i64) {
 
 enum Room { Served, Waiting, Full, Later }
 
-fn reserve() -> Room {
+// Also counts the connection for the loop that should have it.
+fn reserve(host: i64&) -> Room {
     var room = Room.Full;
     shared::with(hub) {
         if hub.retry_at > net::now { room = Room.Later; relisten = hub.retry_at; }
         else if config::v.max_conns <= 0 || hub.served < config::v.max_conns { hub.served += 1; room = Room.Served; }
         else if hub.above < conn::QUEUE { hub.above += 1; room = Room.Waiting; }
         else { hub.deaf = true; }
+        if room == Room.Served || room == Room.Waiting {
+            host = shared::emptiest(hub, me);
+            shared::count(host, 1);
+        }
     };
     return room;
 }
@@ -254,14 +261,29 @@ fn listen(on: bool) {
 
 fn accept_one() -> bool {
     if free.len == 0 && conn::header.top >= conn::header.slots { listen(false); relisten = net::now + conn::SECOND; return false; }
-    let room = reserve();
+    var host = me;
+    let room = reserve(host);
     if room == Room.Full || room == Room.Later { listen(false); return false; }
     var from = sys::Addr { .. };
     from.len = 28;
     let fd = sys::accept4(listener, from.b[0], from.len, sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC);
-    if fd < 0 { refused(sys::errno(), room); return false; }
-    welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting });
+    let e = sys::errno();
+    if host != me && !pass_on(host, fd, from, room) { host = me; }
+    if fd < 0 { refused(e, room); return false; }
+    if host == me { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }); }
     return true;
+}
+
+// Gives a new client to another loop. False, and counted here, if that has to stay here.
+fn pass_on(host: i64, fd: i32, from: const sys::Addr&, room: Room) -> bool {
+    var passed = false;
+    let guest = shared::Guest { fd: fd, served: room == Room.Served, from: from };
+    shared::with(hub) {
+        passed = fd >= 0 && shared::send_guest(hub, host, guest);
+        if !passed { shared::count(host, -1); shared::count(me, 1); }
+    };
+    if passed { sys::wake(hub.wake[host]); }
+    return passed;
 }
 
 // Nobody was there, or the process has no descriptor left.
@@ -313,7 +335,14 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place) {
 fn woken() {
     var n: u8[8] = [0; 8];
     sys::read(conn::wake_fd, n[0], 8);
-    shared::with(hub) {};
+    loop {
+        var guest = shared::Guest { .. };
+        var came = false;
+        // One at a time, so that the loss of this worker costs only one.
+        shared::with(hub) { came = shared::take_guest(me, guest); };
+        if !came { break; }
+        welcome(guest.fd, guest.from, if guest.served { conn::Place.Served } else { conn::Place.Waiting });
+    }
     batch.clear();
     if hub.stop_at != 0 && client::stop_at == 0 {
         client::stop_at = hub.stop_at;
@@ -467,6 +496,8 @@ fn begin(from: i32, memory: u64, wake: i32) {
     assert(frame_size <= conn::ROOM && tunnel_size <= conn::NOOK);
     conn::get_header(conn::header, memory, conn::header_size as u64);
     ticket::create();
+    shared::with(hub) {};
+    me = find_index(hub.wake[..hub.loops]) { it == wake };
     adopt();
     unregister(wake);
     unregister(from);

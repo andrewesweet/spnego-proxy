@@ -261,6 +261,73 @@ def two_connections(work, use):
     print(f"  the last of {len(sizes)} second answers came after {max(took):.1f} s, and {waiting} bytes wait for a client that pauses")
 
 
+# ---- several loops
+
+def spread(work, use):
+    """epoll wakes the same one of two sleeping loops each time, so without help it gets all clients."""
+    kdc = Kdc(work)
+    lab.listener("127.0.0.2", 443, echo)
+    p = Proxy(use["loop"], kdc, Upstream(), "-noproxy", "burst.test", "-max-conns", "40", loops=2)
+
+    def shares():
+        """The sockets of each loop, without its listener and its messages."""
+        found = []
+        for fd in Path(f"/proc/{p.p.pid}/fd").iterdir():
+            with contextlib.suppress(OSError):
+                if "eventpoll" in os.readlink(fd):
+                    found.append(Path(f"/proc/{p.p.pid}/fdinfo/{fd.name}").read_text().count("tfd:") - 2)
+        return found
+
+    def check(name, clients):
+        until(f"an even spread of {name}: {shares()}", lambda: sum(shares()) == 2 * clients and abs(shares()[0] - shares()[1]) <= 4)
+
+    until("two loops", lambda: shares() == [0, 0])
+    tunnels, home = [], []
+    for k in range(16):
+        before = shares()
+        tunnels.append(p.connect())
+        check("tunnels", k + 1)
+        home.append(shares()[0] > before[0])
+    seen = shares()
+    # When one loop has lost its tunnels, the next ones go there.
+    for c, first in zip(tunnels, home):
+        if first:
+            c.close()
+    until("the end of the tunnels of one loop", lambda: shares()[0] == 0)
+    tunnels = [c for c, first in zip(tunnels, home) if not first]
+    tunnels += [p.connect() for _ in range(home.count(True))]
+    check("tunnels beside older ones", 16)
+    kept = [p.client() for _ in range(16)]
+    assert all(p.get(c=c)[0] == 200 for c in kept)
+    check("requests", 32)
+    for c in tunnels + kept:
+        c.close()
+    until("the end of all", lambda: shares() == [0, 0])
+    bad = p.connect("burst.test:443")
+    bad.sendall(bytes(5000))
+    assert ending(bad)[1] == "reset"
+    until("a lost loop", lambda: len(p.said(LOST)) == 1)
+    tunnels = [p.connect() for _ in range(16)]
+    check("tunnels after a lost loop", 16)
+    # The stop comes while clients arrive.
+    ends = []
+
+    def arrive():
+        with contextlib.suppress(ConnectionError):
+            ends.append(p.get()[0])
+
+    clients = [threaded(arrive) for _ in range(24)]
+    p.signal()
+    for t in clients:
+        t.join(5)
+    assert not any(t.is_alive() for t in clients) and set(ends) <= {200, 503, 0}, ends
+    for c in tunnels:
+        c.close()
+    begin = time.monotonic()
+    assert p.end() == 0 and time.monotonic() - begin < 2 and p.said("all connections drained"), p.lines[-3:]
+    print(f"  16 tunnels on two loops have {seen[0]} and {seen[1]} sockets")
+
+
 # ---- STD-N1
 
 def early_data(work, use):
@@ -1420,7 +1487,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
-    "slow-client": slow_client, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal,
+    "slow-client": slow_client, "spread": spread, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal,
     "quick-close": quick_close, "slow-answer": slow_answer, "two-connections": two_connections,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close,
     "grant": grant, "discovery": discovery, "idle": idle, "half-close": half_close, "record": record,
