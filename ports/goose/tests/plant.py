@@ -109,6 +109,12 @@ PLANTS = {
                  ("attempt.goose", "                else { code = krb::krb5_init_creds_set_password(ctx, icc, typed[0]); }\n", "")],
     "trust-short": [("exchange.goose", "    net::doubt(conn::cur.server);\n", "")],
     "refusal-as-tunnel": [("tunnel.goose", "if conn::cur.mode == conn::Mode.Plain { run(); return; }", "if conn::cur.mode != conn::Mode.Refusal { run(); return; }")],
+    "blank-gap": [("pattern.goose", "http::is_blank(s[from]) || http::is_blank(s[i - 1])", "http::is_blank(s[from])")],
+    "any-octet": [("pattern.goose", "    while i < s.len && http::TEXT[s[i]] {", "    while i < s.len && s[i] != '\\r' {")],
+    "zero-length": [("pattern.goose", " || s[from] == '0'", "")],
+    "free-fields": [("pattern.goose", "_ => Rule.Fixed", "_ => Rule.Value")],
+    "keep-407": [("response.goose", "    if r.status == 407 { return; }\n", "")],
+    "no-gaps": [("pattern.goose", "open == GAPS {", "open == 0 {")],
     "case-host": [("request.goose", "name.push(http::lower(c));", "name.push(c);")],
 }
 

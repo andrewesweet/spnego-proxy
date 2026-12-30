@@ -250,7 +250,7 @@ fn sending() -> bool { net::held(conn::cur.server) > 0 }
 // Reads what the upstream proxy says to the CONNECT. True when it is settled.
 fn heard(c: answer::Cause&) -> bool {
     loop {
-        match exchange::listen() {
+        match exchange::listen(false) {
             Nothing => { return false; },
             TooLong => { c = exchange::unparseable("response head too long"); return true; },
             Garbage => { c = exchange::unparseable("the answer does not begin like HTTP"); return true; },
