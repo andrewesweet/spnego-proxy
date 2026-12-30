@@ -634,8 +634,14 @@ struct Load {
     flows: Vec<Flow> = []
 }
 
+/// One wait reports so many sockets at most. After a full report others may be ready too.
+const MOST_REPORTED: u64 = 512
+
 struct Lane {
     id: u64
+    /// The number of this wait, and whether it reported every ready socket.
+    round: u64 = 0
+    told_all: bool = false
     poller: std.sys.Poller
     slots: Vec<Slot>
     free: Vec<u64>
@@ -699,6 +705,11 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
     let now = std.sys.Clock.now()
+    l.round += 1
+    l.told_all = ready.len() < MOST_REPORTED
+    for ev in ready {
+        l.note_report(ev)
+    }
     for ev in ready {
         match ev.token.raw {
             LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
@@ -1005,6 +1016,21 @@ fn Lane.next_serial(mut l: Lane) -> u64 {
     l.serial
 }
 
+/// A client may have its turn before the server that this wait reports too.
+fn Lane.note_report(mut l: Lane, ev: std.sys.PollEvent) {
+    let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
+    if i < l.slots.len() && l.slots[i].session.server.serial == ev.token.raw >> SLOT_BITS && !l.slots[i].session.work.is_empty() {
+        l.slots[i].session.work[0].told = l.round
+    }
+}
+
+/// Whether this wait already watched the server, reported all there was and did not name it.
+/// The answer before was reported, so the watch is older than that.
+fn Lane.is_quiet(l: Lane, s: Session) -> bool {
+    l.told_all && s.work[0].told < l.round && s.server.watched & READ != 0 && s.server.tls == 0 &&
+        !s.server.eof && !s.server.broken && s.server.rx.is_empty()
+}
+
 fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
@@ -1151,7 +1177,7 @@ fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
             l.dial(hub, i, host, now)
         },
         .Probe => {
-            let idle = still_idle(mut l.slots[i].session.server)
+            let idle = l.is_quiet(l.slots[i].session) || still_idle(mut l.slots[i].session.server)
             let next = l.slots[i].session.reuse(idle, hub.config, now)
             l.meet(hub, i, move next, now)
         },
