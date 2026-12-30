@@ -56,74 +56,23 @@ func (s sessionSlots) release() {
 
 // Serve runs the accept loop until ctx is cancelled, then drains in-flight connections.
 func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Duration) {
-	var wg sync.WaitGroup
 	var tunnels sync.RWMutex
-	slots := newSessionSlots(cfg.MaxConns)
-	var waiting sessionSlots
-	if slots != nil {
-		waiting = newSessionSlots(maxWaitingClients)
-	}
 	force, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cfg.force = force
 	cfg.tunnels = &tunnels
-	acceptDone := make(chan struct{})
-	go func() {
-		defer close(acceptDone)
-		var backoff acceptBackoff
-		for {
-			if !waiting.acquire(ctx) {
-				return
-			}
-			conn, err := l.Accept()
-			if err != nil {
-				waiting.release()
-				select {
-				case <-ctx.Done():
-					return
-				default:
-				}
-				delay := backoff.next()
-				slog.Error("accept error", "error", err, "retry_in", delay)
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-				continue
-			}
-			backoff.reset()
-			taken := time.Now()
-			wg.Go(func() {
-				if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
-					return
-				}
-				t := serveClient(ctx, conn, cfg)
-				if t == nil {
-					slots.release()
-					return
-				}
-				wg.Go(func() {
-					defer tunnels.RUnlock()
-					defer slots.release()
-					t.run()
-				})
-			})
-		}
-	}()
+	accepted := make(chan *sync.WaitGroup, 1)
+	go func() { accepted <- acceptClients(ctx, l, cfg) }()
 
 	<-ctx.Done()
 	deadline := time.NewTimer(drainTimeout)
 	defer deadline.Stop()
 	slog.Info("shutting down, draining connections...")
 	_ = l.Close()
-	// A sync.WaitGroup must not grow from zero during Wait.
-	<-acceptDone
+	clients := <-accepted
 
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() { clients.Wait(); close(done) }()
 	select {
 	case <-done:
 		slog.Info("all connections drained")
@@ -132,6 +81,59 @@ func Serve(ctx context.Context, l net.Listener, cfg Config, drainTimeout time.Du
 		slog.Warn("drain timeout exceeded, forcing exit")
 		tunnels.Lock()
 		tunnels.Unlock()
+	}
+}
+
+// acceptClients gives its WaitGroup away only at its end, because a WaitGroup
+// must not grow from zero during Wait.
+func acceptClients(ctx context.Context, l net.Listener, cfg Config) *sync.WaitGroup {
+	var wg sync.WaitGroup
+	slots := newSessionSlots(cfg.MaxConns)
+	var waiting sessionSlots
+	if slots != nil {
+		waiting = newSessionSlots(maxWaitingClients)
+	}
+	var backoff acceptBackoff
+	for {
+		if !waiting.acquire(ctx) {
+			return &wg
+		}
+		conn, err := l.Accept()
+		if err != nil {
+			waiting.release()
+			select {
+			case <-ctx.Done():
+				return &wg
+			default:
+			}
+			delay := backoff.next()
+			slog.Error("accept error", "error", err, "retry_in", delay)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return &wg
+			case <-timer.C:
+			}
+			continue
+		}
+		backoff.reset()
+		taken := time.Now()
+		wg.Go(func() {
+			if !admitClient(ctx, conn, cfg, slots, waiting, taken) {
+				return
+			}
+			t := serveClient(ctx, conn, cfg)
+			if t == nil {
+				slots.release()
+				return
+			}
+			wg.Go(func() {
+				defer cfg.tunnels.RUnlock()
+				defer slots.release()
+				t.run()
+			})
+		})
 	}
 }
 
