@@ -89,6 +89,11 @@ struct Conn {
     down_since:   i64,           // the last byte of the answer, or when the wait for it began
     busy:         bool, // at the last look, something else than the answer was under way
     server_close: bool,
+    quick:        bool,          // the client has shown that it takes large answers quickly
+    taken:        i64,           // what it had taken at the moment paced
+    paced:        i64,
+    dry:          i64,           // since when the server has sent nothing that the client could take
+    pauses:       i64,           // of the server, long enough for a far one
 
     // The connection to the server.
     peer:    blob::Blob,        // the host that it leads to, empty for the upstream proxy

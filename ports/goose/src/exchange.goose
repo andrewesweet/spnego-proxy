@@ -209,6 +209,8 @@ fn begin(r: const http::Response&, connect: bool) {
     conn::cur.down_left = max(r.length, 0);
     conn::cur.flows[1] = conn::Flow { pipe: -1, bulk: r.length > net::WIRE, .. };
     conn::cur.down_parts = http::Chunks { .. };
+    conn::cur.pauses = 0;
+    conn::cur.dry = 0;
     conn::cur.server_close = r.close;
     let to = if r.body == http::Framing.Chunked && conn::cur.minor == 0 { http::Framing.Close }
         else if r.body == http::Framing.Close && connect && conn::cur.minor > 0 { http::Framing.Chunked }
@@ -283,6 +285,24 @@ fn relay_down() -> i64 {
     return n;
 }
 
+const QUICK = 1048576;
+const NEAR = 5 * 1000000;
+
+// The server's side of the kernel holds little of a large answer until the client has
+// taken QUICK within a second. A server that lets the proxy wait twice is far away, and
+// it needs a buffer that can grow.
+fn pace() {
+    if conn::cur.quick || !conn::cur.flows[1].bulk { return; }
+    if conn::cur.paced == 0 || net::now > conn::cur.paced + conn::SECOND {
+        conn::cur.paced = net::now;
+        conn::cur.taken = conn::cur.client.passed;
+    }
+    if conn::cur.dry > 0 && net::now >= conn::cur.dry + NEAR { conn::cur.pauses += 1; }
+    conn::cur.dry = 0;
+    conn::cur.quick = conn::cur.pauses == 2 || conn::cur.client.passed >= conn::cur.taken + QUICK;
+    net::keep_still(conn::cur.server, !conn::cur.quick);
+}
+
 fn download() -> bool {
     if conn::cur.stage == conn::Stage.Head {
         match listen() {
@@ -297,11 +317,12 @@ fn download() -> bool {
     if net::held(conn::cur.client) > 0 { return false; }
     let waiting = blob::len(conn::cur.back);
     if waiting > 0 { feed_waiting(min(waiting, net::WIRE)); return true; }
+    if conn::cur.server.readable { pace(); }
     let moved = relay_down();
     if moved > 0 { return true; }
     let n = net::receive(conn::cur.server, net::WIRE);
     if n >= pipe::GLANCE { conn::cur.flows[1].bulk = true; }
-    if n == 0 { return false; }
+    if n == 0 { if conn::cur.dry == 0 { conn::cur.dry = net::now; } return false; }
     if n < 0 {
         if conn::cur.down == http::Framing.Close && !conn::cur.server.gone { end_content(); } else { broken(); }
         return false;

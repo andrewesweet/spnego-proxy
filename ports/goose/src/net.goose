@@ -11,6 +11,9 @@ namespace net;
 const WIRE = 65536;
 // The bytes that wait in the kernel for a slow client, beside those under way to it.
 const UNSENT = 131072;
+// A receive buffer that was held has seen its fastest round trip and would not grow by
+// itself. It goes on from this size.
+const GROWN = 1048576;
 // The bytes of the last receive. They are used or kept before the next one.
 // Each new thread gets a copy of every global, so only a loop makes room for them.
 var wire: u8[>..<] = [];
@@ -35,6 +38,7 @@ struct Sock {
     leaving:  bool,         // epoll has told of an end or an error, which a receive has to fetch
     old_tls:  bool,         // TLS 1.2, which cannot end one direction alone
     sparing:  bool,         // the kernel takes at most UNSENT bytes for later
+    still:    bool,         // the receive buffer in the kernel does not grow
     fault:    tls::Fault,
     out:      blob::Blob,   // received, and not yet passed on to this peer
     passed:   i64,          // bytes passed on so far
@@ -65,6 +69,18 @@ fn relent(s: net::Sock&) -> bool {
     // The error is reported once.
     if e != 0 && e != sys::EAGAIN && e != sys::EINTR { fail(s, tls::Fault.Lost); }
     return false;
+}
+
+// Keeps the receive buffer in the kernel as small as it is, or lets it grow again. Linux
+// before 5.14 does not know the option, and the buffer grows there.
+fn keep_still(s: net::Sock&, on: bool) {
+    if s.still == on || s.fd < 0 { return; }
+    s.still = on;
+    if !on {
+        sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_RCVBUF, GROWN);
+        sys::set_option(s.fd, sys::IPPROTO_TCP, sys::TCP_WINDOW_CLAMP, GROWN);
+    }
+    sys::set_option(s.fd, sys::SOL_SOCKET, sys::SO_BUF_LOCK, if on { sys::SOCK_RCVBUF_LOCK } else { 0 });
 }
 
 // Notes what epoll has told.

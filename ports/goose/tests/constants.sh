@@ -24,6 +24,7 @@ cat <<'C'
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <linux/socket.h>
 #include <linux/sockios.h>
 #include <termios.h>
 C

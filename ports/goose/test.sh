@@ -128,6 +128,9 @@ left-password live secrets the password is in memory 1 times
 open-refusal  live refusal assert ("Connection: close" in fields) != stays
 lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
 lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
+no-hold       live slow-answer for a slow client:
+hold-always   live slow-answer for a client that was quick:
+hold-far      live slow-answer from a far server:
 generous      live slow-client for a response:
 stingy        live slow-client for a tunnel on a fresh connection:
 stingy-kept   live slow-client for a tunnel on a kept connection:

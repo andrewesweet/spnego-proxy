@@ -144,6 +144,61 @@ def late_reader(work, use):
     print("  answers of 512 KiB to 2 MiB before an upload of 16 MiB that ends before the first read")
 
 
+def slow_answer(work, use):
+    size = 8 << 20
+    big = os.urandom(size)
+
+    def get(c, head):
+        c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % size)
+        at = 0
+        while "a.test/far" in head and at < 131072:
+            c.sendall(big[at:at + 32768])
+            at += 32768
+            time.sleep(0.03)
+        c.sendall(big[at:])
+
+    up = Upstream(get=get)
+    p = Proxy(use["plain"], Kdc(work), up)
+
+    def ask(c, path):
+        c.sendall(b"GET http://a.test/%s HTTP/1.1\r\nHost: a.test\r\n\r\n" % path)
+
+    def waiting():
+        """The bytes of the upstream proxy that wait in the kernel, for each connection."""
+        facts = subprocess.run(["ss", "-tnHO", f"dport = :{up.port}"], capture_output=True, text=True, check=True).stdout
+        return [int(line.split()[1]) for line in facts.splitlines()]
+
+    def most():
+        seen = 0
+        for _ in range(40):
+            seen = max([seen] + waiting())
+            time.sleep(0.02)
+        return seen
+
+    def drain(c, want):
+        while want > 0:
+            got = c.recv(1 << 20)
+            assert got
+            want -= len(got)
+
+    seen = {}
+    for kind in "slow", "quick", "far":
+        c = p.client()
+        if kind == "quick":
+            for _ in range(2):
+                ask(c, b"")
+                drain(c, size)
+        ask(c, kind.encode())
+        seen[kind] = most()
+        c.close()
+        until("the end of the last connection", lambda: not waiting())
+    p.stop()
+    assert 0 < seen["slow"] <= 131072, f"for a slow client: {seen}"
+    assert seen["quick"] > 150000, f"for a client that was quick: {seen}"
+    assert seen["far"] > 150000, f"from a far server: {seen}"
+    print(f"  waiting in the kernel for the proxy: {seen}")
+
+
 # ---- STD-N1
 
 def early_data(work, use):
@@ -1302,7 +1357,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
-    "slow-client": slow_client, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close,
+    "slow-client": slow_client, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal, "quick-close": quick_close, "slow-answer": slow_answer,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close, "grant": grant,
     "discovery": discovery, "idle": idle, "half-close": half_close, "record": record, "control": control, "last-word": last_word, "calls": calls,
     "refusal": refusal, "hints": hints, "addresses": addresses, "date": date,

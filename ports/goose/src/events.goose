@@ -113,7 +113,11 @@ fn step(k: i64) {
     net::flush(conn::cur.server);
     get_frame(frame, conn::frame_at(k), frame_size as u64);
     let more = resume(frame);
-    if more && net::relent(conn::cur.client) { conn::cur.again = true; }
+    if more && net::relent(conn::cur.client) {
+        conn::cur.again = true;
+        conn::cur.quick = true;
+        net::keep_still(conn::cur.server, false);
+    }
     if more { put_frame(conn::frame_at(k), frame, frame_size as u64); } else { bury(k); }
     if more { follow_up(k); }
     store(k);
