@@ -138,6 +138,33 @@ func TestClientThatSendsLetsGoOfBoth(t *testing.T) {
 	}
 }
 
+func TestStoppedClientLetsTheServerGoBeforeTheBound(t *testing.T) {
+	client, conn := tcpPair(t)
+	_, far := tcpPair(t)
+	defer conn.Close() //nolint:errcheck // the client reads nothing
+	defer far.Close()  //nolint:errcheck // nothing was sent
+	if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+		t.Fatal(err)
+	}
+	r := newSendRoom(conn, newResponseConn(far, 0))
+	defer r.end()
+	if held, _ := bufferHeld(t, far); !held {
+		t.Fatal("the socket from the server is not held at the start")
+	}
+	go func() { _, _ = conn.Write(make([]byte, 1<<20)) }()
+	for end := time.Now().Add(rawIOTimeout); ; time.Sleep(100 * time.Millisecond) {
+		r.mu.Lock()
+		r.since = r.since.Add(-standsFor)
+		r.mu.Unlock()
+		if held, _ := bufferHeld(t, far); !held {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal("the socket from the server is still held")
+		}
+	}
+}
+
 func TestFarServerMayFillItsWindow(t *testing.T) {
 	_, conn := tcpPair(t)
 	defer conn.Close() //nolint:errcheck // nothing was sent

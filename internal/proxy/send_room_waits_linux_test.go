@@ -8,25 +8,37 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const largeBody = 1 << 20
 
-func largeReply(chunked bool) (head, body string) {
-	body = strings.Repeat("a", largeBody)
+func largeReply(chunked bool, size int) (head, body string) {
+	body = strings.Repeat("a", size)
 	if chunked {
-		return "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", largeBody, body)
+		return "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", fmt.Sprintf("%x\r\n%s\r\n0\r\n\r\n", size, body)
 	}
-	return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", largeBody), body
+	return fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n", size), body
 }
 
 func TestClientThatSendsBeforeItReads(t *testing.T) {
 	const upload = 16 << 20
 	for _, chunked := range []bool{false, true} {
-		for name, after := range map[string]time.Duration{"at once": 0, "later": 200 * time.Millisecond} {
-			t.Run(fmt.Sprintf("%s, chunked=%t", name, chunked), func(t *testing.T) {
+		for _, way := range []struct {
+			name   string
+			after  time.Duration
+			urgent bool
+		}{
+			{"at once", 0, false},
+			{"later", 200 * time.Millisecond, false},
+			{"at once after an urgent byte", 0, true},
+			{"later after an urgent byte", 200 * time.Millisecond, true},
+		} {
+			t.Run(fmt.Sprintf("%s, chunked=%t", way.name, chunked), func(t *testing.T) {
 				upstream := startRawTCPServer(t, func(conn net.Conn) {
 					r := bufio.NewReader(conn)
 					for {
@@ -35,7 +47,7 @@ func TestClientThatSendsBeforeItReads(t *testing.T) {
 							return
 						}
 						if req.Method == http.MethodGet {
-							head, body := largeReply(chunked)
+							head, body := largeReply(chunked, largeBody)
 							_, _ = io.WriteString(conn, head+body)
 							continue
 						}
@@ -50,7 +62,10 @@ func TestClientThatSendsBeforeItReads(t *testing.T) {
 				}
 				_ = client.SetDeadline(time.Now().Add(rawIOTimeout))
 				_, _ = io.WriteString(client, "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
-				time.Sleep(after)
+				time.Sleep(way.after)
+				if way.urgent {
+					sendUrgent(t, client.(*net.TCPConn))
+				}
 				_, _ = fmt.Fprintf(client, "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: %d\r\n\r\n", upload)
 				if n, err := client.Write(make([]byte, upload)); err != nil {
 					t.Fatalf("the proxy waits for the client after %d bytes of its upload: %v", n, err)
@@ -69,6 +84,107 @@ func TestClientThatSendsBeforeItReads(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func sendUrgent(t *testing.T, conn *net.TCPConn) {
+	t.Helper()
+	raw, err := conn.SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if werr := raw.Write(func(fd uintptr) bool {
+		err = unix.Sendto(int(fd), []byte("!"), unix.MSG_OOB, nil)
+		return true
+	}); werr != nil || err != nil {
+		t.Fatal(werr, err)
+	}
+}
+
+func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
+	const body = 3 << 20
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%t", chunked), func(t *testing.T) {
+			t.Parallel()
+			firstTaken := make(chan struct{})
+			var oneAtATime sync.Mutex
+			upstream := startRawTCPServer(t, func(conn net.Conn) {
+				_ = conn.(*net.TCPConn).SetWriteBuffer(16 << 10)
+				req, err := http.ReadRequest(bufio.NewReader(conn))
+				if err != nil {
+					return
+				}
+				oneAtATime.Lock()
+				defer oneAtATime.Unlock()
+				if req.URL.Path == "/second" {
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+					return
+				}
+				close(firstTaken)
+				head, large := largeReply(chunked, body)
+				_, _ = io.WriteString(conn, head+large)
+			})
+			addr, _, _ := startServeForTest(t, defaultTestConfig(upstream.Addr(), &stubTokenProvider{token: "tok"}), rawIOTimeout)
+			var clients [2]net.Conn
+			for i, path := range []string{"first", "second"} {
+				clients[i] = dialRawClient(t, addr)
+				if err := clients[i].(*net.TCPConn).SetReadBuffer(64 << 10); err != nil {
+					t.Fatal(err)
+				}
+				_ = clients[i].SetDeadline(time.Now().Add(15 * time.Second))
+				_, _ = fmt.Fprintf(clients[i], "GET http://a.example/%s HTTP/1.1\r\nHost: a.example\r\n\r\n", path)
+				<-firstTaken
+			}
+			start := time.Now()
+			for i, want := range []int64{0, body} {
+				resp, err := http.ReadResponse(bufio.NewReader(clients[1-i]), nil)
+				if err != nil {
+					t.Fatalf("no answer after %v: %v", time.Since(start), err)
+				}
+				n, err := io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				if n != want || err != nil {
+					t.Errorf("got %d bytes, want %d: %v", n, want, err)
+				}
+				if i == 0 {
+					if waited := time.Since(start); waited > 10*time.Second {
+						t.Errorf("the second answer took %v", waited)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestClientThatPausesKeepsTheBound(t *testing.T) {
+	client, conn := tcpPair(t)
+	defer conn.Close() //nolint:errcheck // the client does not read all of it
+	if err := client.(*net.TCPConn).SetReadBuffer(16 << 10); err != nil {
+		t.Fatal(err)
+	}
+	r := newSendRoom(conn, newResponseConn(conn, 0))
+	defer r.end()
+	stands := func() bool {
+		r.since = time.Now().Add(-standsFor)
+		return r.stands()
+	}
+	if stands() {
+		t.Error("a client that has everything counts as one that has stopped")
+	}
+	go func() { _, _ = conn.Write(make([]byte, 1<<20)) }()
+	for end := time.Now().Add(rawIOTimeout); !stands(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("a client that takes nothing is not noticed")
+		}
+	}
+	before, _ := progress(conn)
+	for now := before; now == before; now, _ = progress(conn) {
+		if _, err := io.ReadFull(client, make([]byte, 8<<10)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stands() {
+		t.Error("a client that took a part counts as one that has stopped")
 	}
 }
 
@@ -124,7 +240,7 @@ func TestAnswerAfterAnUploadHasNoBound(t *testing.T) {
 						return
 					}
 					_, _ = io.Copy(io.Discard, req.Body)
-					head, body := largeReply(chunked)
+					head, body := largeReply(chunked, largeBody)
 					_, _ = io.WriteString(upstream, head+body)
 				}()
 				s := newClientSession(t.Context(), near, Config{Pseudonym: testPseudonym})
