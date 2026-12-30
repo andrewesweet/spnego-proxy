@@ -7,4 +7,4 @@ import (
 	"time"
 )
 
-func spliceBody(_, _ net.Conn, n int64, _ time.Duration) (int64, error) { return n, nil }
+func spliceBody(_, _ net.Conn, n int64, _ time.Duration, _ *sendRoom) (int64, error) { return n, nil }

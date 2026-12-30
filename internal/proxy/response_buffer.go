@@ -47,8 +47,7 @@ func (b *responseBuffer) Write(p []byte) (int, error) {
 	}
 	held := b.n
 	b.n = 0
-	parts := net.Buffers{b.buf[:held], p}
-	n, err := parts.WriteTo(b.conn)
+	n, err := writeParts(b.conn, net.Buffers{b.buf[:held], p})
 	b.err = err
 	return max(int(n)-held, 0), err
 }

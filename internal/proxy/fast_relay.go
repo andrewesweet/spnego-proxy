@@ -104,13 +104,15 @@ func (s *ClientSession) relayFast(fr fastRequest) bool {
 		defer relayBufferPool.Put(reply)
 		if rewritten, bodyLen, ok := appendFastResponse((*reply)[:0], head, s.cfg.Pseudonym); ok {
 			_, _ = r.Discard(len(head))
-			return s.sendFastResponse(rewritten, bodyLen)
+			return s.sendFastResponse(rewritten, bodyLen, fr.bodyLen == 0)
 		}
 	}
 	req := parseSentHead((*fr.out)[:headLen])
 	req.Body = http.NoBody
 	if up != nil {
 		req.Body = body
+	} else if fr.bodyLen > 0 {
+		req.Body = &uploadBody{done: true}
 	}
 	return s.relayReply(req, up)
 }
@@ -141,14 +143,14 @@ func (s *ClientSession) sendFastRequest(fr fastRequest) (int64, error) {
 }
 
 func (s *ClientSession) sendFastBody(rest int64) (int64, error) {
-	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0)
+	rest, err := spliceBody(s.proxyConn.Conn, s.conn, rest, 0, nil)
 	if err != nil {
 		return rest, err
 	}
 	return copyExactly(s.proxyConn.Conn, s.reqReader, rest)
 }
 
-func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
+func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64, bodiless bool) bool {
 	closing := s.ctx.Err() != nil
 	if closing {
 		out = append(out, headerConnection+": "+connectionClose+crlf...)
@@ -159,11 +161,16 @@ func (s *ClientSession) sendFastResponse(out []byte, bodyLen int64) bool {
 	_, _ = s.proxyConn.reader.Discard(len(part))
 	_, err := s.conn.Write(out)
 	rest := bodyLen - int64(len(part))
-	if err == nil {
-		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout)
+	var room *sendRoom
+	if bodiless {
+		room = newSendRoom(s.conn, rest, s.proxyConn)
+		defer room.limit(false)
 	}
 	if err == nil {
-		_, err = copyExactly(s.conn, s.proxyConn.reader, rest)
+		rest, err = spliceBody(s.conn, s.proxyConn.Conn, rest, s.cfg.ResponseTimeout, room)
+	}
+	if err == nil {
+		_, err = copyExactly(boundWrites(s.conn, room), s.proxyConn.reader, rest)
 	}
 	if err != nil {
 		logForwardError(err, s.proxyConn.RemoteAddr(), s.conn.RemoteAddr())

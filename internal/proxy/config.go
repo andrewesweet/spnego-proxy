@@ -43,6 +43,7 @@ type ForwardingConfig struct {
 type Config struct {
 	tunnels     *sync.RWMutex
 	force       context.Context
+	patient     func() bool // whether a slow client may keep an answer waiting
 	Upstream    string
 	Provider    TokenProvider
 	Pseudonym   string

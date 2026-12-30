@@ -81,6 +81,7 @@ func (s *ClientSession) forwardDirect(req *http.Request) (*http.Request, bool) {
 
 	boundHost := req.Host
 	targetConn := newResponseConn(conn, s.cfg.ResponseTimeout)
+	targetConn.patient = s.cfg.patient
 
 	for iter := 0; ; iter++ {
 		if iter > 0 {
