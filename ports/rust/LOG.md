@@ -1725,3 +1725,17 @@ The smallest size with a bound was 512 KiB, and it stopped for ever. About 4 MiB
   its own answer. Only a quick client's socket remembers that it needs none.
 
 The tests are `a_client_that_sends_all_before_it_reads_does_not_wait_for_ever` and `the_bound_ends_with_the_answer`. Both fail without the repair.
+
+**What the review found.** One review by another model, on the difference to round six. Each of these is repaired, with a test that was red before:
+
+| Fault | Repair |
+| --- | --- |
+| After an urgent byte Linux counts no waiting bytes, although more come behind the mark. The client above waited for ever again | the look also asks for the mark |
+| A client reads the answer on one connection first, and the server sends it only when the answer on the other is written. Nothing waits in a socket there | the bound goes after 10 s in which the client takes nothing |
+| An answer began during the upload, and got the bound after a short piece, when the copy was entered again | the decision is made once for each answer |
+| A test could wait for ever for a bound that had come and gone | a limit, and a small receive buffer |
+| Two guards had no test of their own, and the upload in `only_a_download_has_a_bound` was too small for a bound | two more tests, and a larger upload |
+
+The 10 s come from a measurement. In S6 a client reads 32 KiB/s, and Linux lets the sender go on only when much of its buffer is free. So
+nothing moves for about 4 s at a time, and a shorter limit would take the bound from the clients that it is for. Seven copies of the source, each without
+one of the guards, fail at least one test each.
