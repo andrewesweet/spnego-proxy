@@ -60,6 +60,9 @@ const TCP_QUICKACK: i32 = 12
 const TCP_NOTSENT_LOWAT: i32 = 25
 const TCPI_LAST_DATA_SENT_MS: u64 = 44
 const TIOCOUTQ: u64 = 0x5411
+/// Since Linux 5.14. An older kernel refuses it, and the buffer grows as before.
+const SO_BUF_LOCK: i32 = 72
+const SOCK_RCVBUF_LOCK: i32 = 2
 const AF_INET: i32 = 2
 const AF_INET6: i32 = 10
 /// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
@@ -999,6 +1002,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
+            l.slots[i].session.server_sent(now)
             l.slots[i].session.progress(now)
         }
     } else {
@@ -1056,6 +1060,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
         if l.slots[i].session.new_unsent() is .Some(most) { limit_unsent(l.slots[i].session.client.fd, most) }
+        if l.slots[i].session.new_hold() is .Some(on) { hold_room(l.slots[i].session.server.fd, on) }
         let up = flush(mut l.slots[i].session.server)
         if up && l.slots[i].session.server.write_failed {
             l.slots[i].session.server.last_words(l.slots[i].session.client.waiting())
@@ -1390,7 +1395,8 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
 }
 
 fn Lane.watch(mut l: Lane, i: u64) -> bool needs { std.sys.Poll, Log } {
-    let reads_client = l.slots[i].session.reads_client()
+    // A client that sends while its answer has a bound ends that bound.
+    let reads_client = l.slots[i].session.reads_client() || l.slots[i].session.is_paced()
     let reads_server = l.slots[i].session.reads_server()
     let connecting = l.slots[i].session.phase is .Dial && l.slots[i].session.server.tls == 0
     let client = watch_wire(mut l.poller, i, mut l.slots[i].session.client, reads_client, false)
@@ -1494,6 +1500,11 @@ fn Lane.at_limit(mut l: Lane, hub: Hub, i: u64, now: u64) -> Limit
         if l.slots[i].session.work[0].dialing[0].next == 0 {
             l.slots[i].session.dial_failed(hub.config, .DnsTimeout, "lookup timed out", now)
         } else { l.attempt_failed(hub, i, .ConnectionTimeout, "i/o timeout", now) }
+        return .Again
+    }
+    if l.slots[i].session.client_look_due() <= now {
+        let left = unacknowledged(l.slots[i].session.client.fd) ?? NEVER
+        l.slots[i].session.looked_at_client(left, hub.extra.load(.SeqCst) > 0, now)
         return .Again
     }
     if l.slots[i].session.still_sending(now) { return .NotYet }
@@ -1601,6 +1612,11 @@ fn limit_unsent(fd: i32, most: u32) needs { Sockets } {
     let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, IntOption { value: most.to_i32() }, 4)
 }
 
+/// Keeps the receive buffer at its present size, or lets the kernel fit it again.
+fn hold_room(fd: i32, on: bool) needs { Sockets } {
+    let _ = Sockets.set_int(fd, SOL_SOCKET, SO_BUF_LOCK, IntOption { value: if on { SOCK_RCVBUF_LOCK } else { 0 } }, 4)
+}
+
 fn Wire.give_up(mut w: Wire) {
     w.lose()
     w.write_failed = true
@@ -1692,12 +1708,16 @@ fn tcp_info(fd: i32, at: u64) -> Option<u64> needs { Sockets } {
     .Some(std.bytes.load_u32_le(info.view_of(), at).to_u64())
 }
 
+fn unacknowledged(fd: i32) -> Option<u64> needs { Sockets } {
+    let count = IntOption { value: 0 }
+    if Sockets.outq(fd, TIOCOUTQ, mut count) != 0 { return .None }
+    .Some(count.value.to_u64())
+}
+
 /// The kernel may still be sending the request to a slow server.
 fn Session.still_sending(mut s: Session, now: u64) -> bool needs { Sockets } {
     if !(s.phase is .Exchange) || s.answered || !s.server.rx.is_empty() || s.setup <= now || s.client.stuck_since != NEVER { return false }
-    let count = IntOption { value: 0 }
-    if Sockets.outq(s.server.fd, TIOCOUTQ, mut count) != 0 { return false }
-    let left = count.value.to_u64()
+    let .Some(left) = unacknowledged(s.server.fd) else { return false }
     if left > 0 && s.work[0].look.mark == s.mark && left >= s.work[0].look.left { return false }
     let .Some(ago) = tcp_info(s.server.fd, TCPI_LAST_DATA_SENT_MS) else { return false }
     let sent = now - std.num.min(now, ago * MILLISECOND)

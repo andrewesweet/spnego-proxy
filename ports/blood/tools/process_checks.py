@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow|refused|forced BINARY
+"""Checks that need the whole process. Usage: process_checks.py prompt|password|agreement|tunnel|tls13|clocks|slow|early|refused|forced BINARY
 
 prompt  FEAT-AUTH-5: the password typed at a terminal is not echoed, and it logs in.
 password  BREAKER-3 and 10: a hung password file cannot strand clients or shutdown.
@@ -15,6 +15,10 @@ refused  a server refuses an upload. Either it waits for the end of the request 
         after the answer has paused for 5 s, or for half of a shorter -response-timeout. It
         never comes if only the end of the connection ends the answer.
 slow    the time in which a server takes a request slowly does not count for -response-timeout.
+early   a client that sends a large request behind its first one, and reads nothing before all of
+        that has gone, gets both answers. So does the client of a server that answers before it
+        reads the body, one that sends an urgent byte before its second request, and one that first
+        reads another answer of a server that handles one request at a time.
 forced  TUNNEL-17: at the end of the drain every open tunnel is reset and logged before the exit.
 """
 import hashlib, multiprocessing, os, pty, re, select, signal, socket, ssl, struct, subprocess, sys, tempfile, threading, time
@@ -812,6 +816,129 @@ def refused(tmp):
     print("PASS refused: a refused upload ends at the server once its answer pauses, and every answer comes through whole")
 
 
+def early(tmp):
+    size, upload, longest = 1 << 20, 16 << 20, 6 << 20
+    with open(os.open(tmp + "/password", os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
+        f.write("unused")
+    with open(tmp + "/krb5.conf", "w") as f:
+        f.write("[libdefaults]\n default_realm = X\n[realms]\n X = {\n  kdc = 127.0.0.1:1\n }\n")
+    ls = socket.create_server(("127.0.0.1", 0))
+    # The answer has to wait in the proxy and not in the server.
+    ls.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 32768)
+    # One segment of the loopback would fill that buffer, and each would wait 40 ms for its acknowledgment.
+    ls.setsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG, 1448)
+    at = f"127.0.0.1:{ls.getsockname()[1]}"
+    turn = threading.Lock()
+
+    def serve(c):
+        while True:
+            head = read_head(c)
+            path = head.split()[1]
+            length = int((re.search(rb"content-length: (\d+)", head.lower()) or [0, 0])[1])
+            if b"alone" in path:
+                with turn:
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % longest + bytes(longest))
+                continue
+            if b"first" not in path:
+                read_exact(c, length)
+            if b"chunked" in path:
+                c.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"%x\r\n" % size + bytes(size) + b"\r\n0\r\n\r\n")
+            else:
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n%s\r\n" % (size, b"Connection: close\r\n" if b"place" in path else b"") + bytes(size))
+            if b"first" in path:
+                read_exact(c, length)
+
+    def serve_quietly(c):
+        try:
+            serve(c)
+        except OSError:
+            pass
+
+    def accept():
+        while True:
+            threading.Thread(target=serve_quietly, args=(ls.accept()[0],), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    port, hasty_port, narrow_port = free_port(), free_port(), free_port()
+    p, hasty, narrow = [subprocess.Popen([binary, "-addr", f"127.0.0.1:{at_port}", "-proxy", "127.0.0.1:1", "-user", "a", "-realm", "X",
+                                  "-config", tmp + "/krb5.conf", "-password-file", tmp + "/password", "-noproxy", "*",
+                                  *more], stderr=subprocess.PIPE)
+                for at_port, more in [(port, []), (hasty_port, ["-response-timeout", "2s"]), (narrow_port, ["-max-conns", "1"])]]
+
+    def read_line(s):
+        line = b""
+        while not line.endswith(b"\r\n"):
+            byte = s.recv(1)
+            assert byte, line
+            line += byte
+        return line
+
+    def request(path, body):
+        return f"POST http://{at}/{path} HTTP/1.1\r\nHost: {at}\r\nContent-Length: {body}\r\n\r\n".encode() + bytes(body)
+
+    def answer(s, size=size):
+        head, got = read_head(s), 0
+        assert b" 200 " in head, head
+        # The proxy may cut a body into other chunks than the server.
+        while b"chunked" in head and (chunk := int(read_line(s), 16)):
+            read_exact(s, chunk + 2)
+            got += chunk
+        read_exact(s, 2 if b"chunked" in head else size)
+        assert got == (size if b"chunked" in head else 0), got
+
+    try:
+        read_until(p.stderr.fileno(), b"listening")
+        read_until(hasty.stderr.fileno(), b"listening")
+        read_until(narrow.stderr.fileno(), b"listening")
+        for body, pause, urgent in [(0, 0, b""), (1000, 0, b""), (0, 0.5, b""), (1000, 0.5, b""), (0, 0.5, b"!")]:
+            for path in ["plain", "chunked"]:
+                s = socket.create_connection(("127.0.0.1", port), 10)
+                s.sendall(request(path, body))
+                time.sleep(pause)
+                s.sendall(urgent, socket.MSG_OOB)
+                s.sendall(request("last", upload))
+                answer(s)
+                answer(s)
+        s = socket.create_connection(("127.0.0.1", port), 10)
+        for path in ["plain", "first"]:
+            s.sendall(request(path, upload))
+            answer(s)
+        for at_port in [port, hasty_port]:
+            waiting, asked = [], time.monotonic()
+            for _ in range(2):
+                waiting.append(socket.create_connection(("127.0.0.1", at_port), 20))
+                waiting[-1].sendall(request("alone", 0))
+                time.sleep(0.5)
+            answer(waiting[1], longest)
+            assert time.monotonic() - asked < 11
+            answer(waiting[0], longest)
+        # The first client has the only place, and the second one waits for it for 3 s at most.
+        waiting = [socket.create_connection(("127.0.0.1", narrow_port), 20)]
+        waiting[0].sendall(request("place", 0))
+        time.sleep(0.5)
+        waiting.append(socket.create_connection(("127.0.0.1", narrow_port), 20))
+        waiting[1].sendall(request("place", 0))
+        answer(waiting[1])
+        answer(waiting[0])
+        # A proxy that stops owes both answers, and does not wait for a client to give up.
+        waiting = []
+        for _ in range(2):
+            waiting.append(socket.create_connection(("127.0.0.1", port), 20))
+            waiting[-1].sendall(request("alone", 0))
+            time.sleep(0.5)
+        stopped = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        answer(waiting[1], longest)
+        assert time.monotonic() - stopped < 4
+        answer(waiting[0], longest)
+        read_until(p.stderr.fileno(), b"all connections drained")
+        print("PASS early: no client waits for a proxy that waits for the client")
+    finally:
+        p.kill()
+        hasty.kill()
+        narrow.kill()
+
+
 def slow(tmp):
     size, rate = 12_000_000, 2_000_000
     with open(os.open(tmp + "/password", os.O_CREAT | os.O_WRONLY, 0o600), "w") as f:
@@ -922,6 +1049,8 @@ with tempfile.TemporaryDirectory() as tmp:
         refused(tmp)
     elif what == "slow":
         slow(tmp)
+    elif what == "early":
+        early(tmp)
     elif what == "forced":
         forced(tmp)
     elif what == "tls13":

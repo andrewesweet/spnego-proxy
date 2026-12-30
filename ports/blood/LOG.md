@@ -1817,3 +1817,222 @@ the pattern in `read_answer` was new and had none.
 
 Seven planted faults, among them no short way for answers, none for requests, no login by key and
 no relay. All fail a test now.
+
+## 30 December: a client that sends before it reads
+
+The review of the Go port found a fault that the bound for slow clients can bring, and Blood had
+it since round five. A client sends a request and then a large one on the same connection. It reads
+nothing until all of that has gone. Without the bound the first answer fits into the sockets. With
+it the proxy waited for the client, the client for the proxy, and no limit ended that.
+
+Each case has a `Content-Length` and a chunked answer, sent at once and with pauses. The client
+sends 16 MiB and reads after that. In the first two rows it does so at once or one second after its
+first request.
+
+| Case | Answer | Round four | Round six | Repaired |
+| --- | --- | --- | --- | --- |
+| GET, then a large POST | 512 KiB, 1 and 2 MiB | 24 of 24 | 0 of 24 | 24 of 24 |
+| POST of 1,000 bytes, then a large POST | the same | 24 of 24 | 0 of 24 | 24 of 24 |
+| Large POST, the server answers beside the body | the same | 12 of 12 | 12 of 12 | 12 of 12 |
+| Large POST, the server answers before it reads the body | 512 KiB to 5 MiB | 24 of 24 | 24 of 24 | 24 of 24 |
+| | 6 and 8 MiB | 8 of 8 | 4 of 8 | 8 of 8 |
+| The same after a long answer on the connection | 512 KiB to 8 MiB | 32 of 32 | 32 of 32 | 32 of 32 |
+
+So an answer to a request with a body was bounded too, and its client could hang as well, after the
+body as in the second row and beside it as in the fifth.
+
+The repair: a client that may still send has no bound on its answer. That is one with an unfinished
+body, with bytes that we have read and not used, or with bytes in its socket. The loop needs no
+timer for the last one. epoll reports such a client, and that lifts a bound that stands. The
+time in which the sockets take an answer without a bound does not count for the speed of the client.
+
+The first form of the repair passed all cases that send at once and none that send a second later.
+A client whose answer waits was watched for writing only, so nobody saw its bytes. The test of the event
+loop found that. While a bound stands, the loop now watches the client for reading too.
+
+Three tests were red before: one of the session, one of the event loop with real sockets, and the
+new check of the whole process, `early`. A client that closes its half of the connection
+after its request has no bound either.
+
+## 30 December: a client that waits for another answer
+
+The review of the Rust port found two more ways to hang with the bound for slow clients.
+
+| Case | Round four | Before | Repaired |
+| --- | --- | --- | --- |
+| The client asks for A and B on two connections and reads B first. The server has small send buffers and handles one request at a time. A has 6 MiB | 3 of 3 | 0 of 3 | 3 of 3 |
+| The same, 512 KiB to 4 MiB | 20 of 20 | 17 of 20 | 20 of 20 |
+| An urgent byte before the second request, at once or after a pause, or inside its body | | 48 of 48, and 0 of 48 before the repair above | 48 of 48 |
+
+The urgent byte was no problem here. epoll counts the bytes behind it too, and the number of waiting bytes,
+which leaves them out, is never asked for.
+
+For the two connections nothing on the first one tells why its client takes nothing. So there is a
+limit. While the client leaves no room, the loop looks every 1.5 s at the bytes that the client has not
+acknowledged. After four looks without a change the bound goes for the rest of this answer, and the hold of
+the receive buffer with it. That is 6 to 7.5 s after the last byte that the client took, and 9 s at most.
+
+**The time since the last write is no measure for this.** That was the first form of the repair. The
+kernel reports room only after a large part of the socket has gone. For a client that takes 32 KiB/s, as in
+S6, up to 30 s passed between two writes, and 4 of 15 clients were above 10 s. They would have lost their
+bound. Their unacknowledged bytes changed at least every 1.8 s, in 48 clients.
+
+**A short `-response-timeout`.** Go found that the second answer is then a 504 before the bound goes. It
+was so here too: 0 of 4 with 1 s and 0 of 4 with 3 s, against 4 of 4 in round four. The first repair took
+more looks for a shorter limit. The review showed a server that waits before it sends the body of A, so that
+B has used most of its time when A stops. No share of the limit is safe from that. So no answer has a
+bound if `-response-timeout` or `-tunnel-setup-timeout` is shorter than a minute. That costs memory, as in
+round four. With a limit of a minute or more, B can come too late only if it has waited for 51 s or more
+before A stops.
+
+A client that reads nothing still acknowledges up to 45 KiB, about 0.2 to 0.4 s after it stopped, when TCP
+asks its closed window. In 45 s nothing more came, on 48 connections. So this starts the count again
+once at most.
+
+Tests that were red before: one of the session, the one of the event loop with real sockets, and the check of the
+whole process, `early`. Eleven planted faults. Four of them passed the tests at first: a client
+that had room was looked at, a write did not count, the wrong socket was read, and what the sockets took
+without a bound counted for the speed of the client. All fail one now.
+
+### The review of the final version
+
+One review of all changes since round six, five findings and a remark, four of them
+reproduced. All were real.
+
+| Finding | Answer |
+| --- | --- |
+| A look can find room for the client and write. The server then still had the old mark, from before the wait, and `-response-timeout` cut a healthy answer at once | Repaired. A look starts the time of the server again |
+| With a limit of 2 s, B still becomes a 504 if the server waits before the body of A | Repaired, see above |
+| With `-max-conns 1`, A keeps the only place, and B gets a 503 after its 3 s in the queue | Repaired. While others wait for a place, the first look ends the bound. A full proxy with a queue holds as much as in round four |
+| A proxy that stops waits for the looks, and `-drain-timeout` may cut B before that | Repaired. A proxy that stops bounds no answer |
+| The limit could be 10.5 s, if the first look writes the last bytes and starts the count again | Repaired. Four looks instead of five, 9 s at most |
+| The body of a refused CONNECT has a bound but no looks | Repaired. It has no bound any more, because its client has a limit of 5 s |
+
+What it said about the tests:
+
+| Test | Answer |
+| --- | --- |
+| The server's room: a wait that starts anew with each write | Repaired |
+| A client that may send: only bodies with a length | Repaired, one in chunks too |
+| The ten seconds: the old mark | Repaired, a new test |
+| The shorter limit: `/12` passes, and no second request | The rule is gone. The new test holds the minute exactly |
+| The loop: a pair of Unix sockets as the server | Repaired. Each test of the loop meets its server by TCP now |
+| The loop: seven to nine looks pass | Repaired, 5 or 6. The test before it shows that the bound comes by itself |
+| `early`: a lost body in chunks passes, an early end spins, 15 s pass | Repaired. 11 s from the first request on, and new parts for the queue and for the stop |
+| A held connection that is parked stays held | True, and left. It is idle, and the hold goes before its next use |
+| The answer that overtakes its request: the end of the body may still wait in the proxy | True, and left. The client has sent all it has, so it waits for nothing but the answer |
+
+All were red before. Thirteen more planted faults, all fail a test.
+
+After the repairs all cases of hanging pass: 160 with early requests, 48 with an urgent byte, 6 with two
+connections, 8.6 s at most, and 8 with a short limit. S6 at a fixed rate peaks at 24.3 to 24.5 MiB, and
+at 58 to 76 without the hold, three runs each.
+
+## The last exchange, 30 December 2026
+
+Two ideas got a race: `hold`, the receive buffer of the server connection, and `setup`, fewer
+system calls for a tunnel. `hold` is in and `setup` is out. The counts are from the development
+machine, the races from the laptop.
+
+### Answers to the ideas of round six
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| The bound for slow clients, and `SO_BUF_LOCK` on the side of the server | The bound is ours, `slow`. The lock is new, tried as `hold` | S6 peak 23.5 to 25.1 MiB, 63 to 76 without it |
+| The bound without the lock, with 64 KiB | Had it | This is the merged program |
+| A room of 32 KiB, and no larger reads | Not taken | Rust's S6 p99 rose by 13 % |
+| Ask the socket once after 256 KiB how much is unsent | Not taken | It chooses who gets the bound. Our room grows with what a client takes, so a quick one loses it by itself |
+| The key that proves the login also opens the reply | Had it | A whole start calls `SHA1_Transform` 16,386 times, which is one derivation of the key |
+| The key of the password with single steps of SHA-1, the pattern with gaps | Ours, `key` and `pattern` | |
+| Conventions as types | Adopted in round six | |
+| No look at an idle connection, loops first, fewer libraries | Ours, ruled out | |
+| `poll` before `accept` | Answered in round six | 20 of 341 calls found nobody |
+| Room that grows in larger steps, or late | Not taken | Rust's buffers grew more often with it |
+| Forget the room of a client after each body | Not taken | Rust's downloads needed 13 % more CPU |
+
+### Answers to the ideas of Goose's first round
+
+| Idea | Answer | Evidence |
+| --- | --- | --- |
+| Head and content in one call, no receive that finds nothing | Had it | A request of S1 takes 3 `recvfrom`, 2 `sendto` and a wait. One of the three is the look at the idle connection |
+| Accepted sockets inherit their options, no call asks for what epoll has told, `close` ends the last direction | Tried in round three, dropped at S2 CPU 0.979 [0.967, 0.999]. Tried again as `setup`, dropped again | We made 43.1 calls for a tunnel, Goose 33.0. Its race gave 0.962 and 0.950, ours 0.964 to 0.997 |
+| `splice` for bodies, pipes opened on demand | Had it | |
+| Smaller slots, fewer globals for each thread | Had it | A slot has 448 bytes at most, and a test holds that |
+| The service ticket is prepared once, with its derived keys | Had it since round three, `token` | It saved 55,000 instructions for a tunnel then. A token takes 33,713 now, and none of them derives a key. The library seals the authenticator in 1.3 to 1.6 µs of the 187 µs of a tunnel |
+| The key of the password from OpenSSL | Ours, `key` | |
+| One pass over a field line, names as numbers, the date once a second | Had it | |
+| `TCP_NOTSENT_LOWAT` of 128 KiB for every client | Ours in another form, `slow` | Only a client that takes little gets it, and it goes with the answer |
+| `malloc_trim`, `TCP_WINDOW_CLAMP`, a smaller receive buffer | Not taken | Goose gave them up. We tried to give memory back in rounds three and four, without a gain |
+
+callgrind counts 155,748 instructions for a tunnel. About 50,000 of them are only the bytes of
+the list of events that each wait clears, which one instruction does, so the number is not
+comparable with Goose's.
+
+### The traps
+
+| Trap | Here |
+| --- | --- |
+| Only downloads take the bound, and none during an upload | Had the first. The repair above adds the second |
+| Take the bound off after the body | Had it, a test holds it |
+| A held buffer slows a server that is far away | `hold` lets go at the first bytes that come after a wait of 1 ms |
+| Little room must not end splicing | Cannot happen. The smallest room has 64 KiB, and a pipe takes what is left of it |
+| The room belongs to the socket | Had it |
+| The key stays in memory when a later step fails | Repaired in round six |
+| A test of a short way counts that it was taken | Repaired in round six |
+| A receive believed to be the last hides the end of a connection | Had it. We look at the connection again before each use |
+| A refused CONNECT with a broken body in the same receive | Had it, "the bad body of a refused CONNECT brings no second answer" |
+| A KDC that names another realm | Had it. Such a reply is an error, so no key outlives a change of the name |
+| A key only for the first encryption type | Had it |
+| Who builds the authenticator checks the end of the ticket | Had it. Each token looks at the end first, also for a request that has waited |
+
+### The two races
+
+12 blocks against the merged program with both repairs, 506 rows, none invalid.
+
+| Idea | Metric | New against old | In |
+| --- | --- | --- | --- |
+| `hold` | S6 peak | 0.402 [0.346, 0.495], from 77 MiB | Yes |
+| | S3 upload, the largest cost with an interval that excludes 1 | 1.019 [1.011, 1.050] | |
+| `setup` | S2 CPU, one core | 0.997 [0.988, 1.002] | No, below 3 % |
+| | S2 CPU, two cores | 0.964 [0.905, 1.073] | |
+| | S2 CPU, over the network with a delay | 0.977 [0.965, 0.984] | |
+
+`setup` made about 35 calls for a tunnel instead of 43. The accepted socket took its options from the
+listener, `accept4` told the address, epoll told of a failed connect, and `close` sent the last end.
+These calls are the cheap ones. The waits, 6.4 to 7.1 for a tunnel, stayed.
+
+## 30 December: the server's room for a slow client
+
+The idea is Rust's. `slow` bounds what the proxy holds for a slow client. What was left of S6 was
+in the receive buffers of the server connections, which the kernel lets grow. `SO_BUF_LOCK`
+keeps such a buffer at its size while the room of the exchange is the smallest one.
+
+| Rule for the hold | S6 peak, MiB | Cost on a fast client |
+| --- | --- | --- |
+| None, as merged | 63 to 76 | |
+| Hold from the first room on, let go after a wait of 5 ms, never hold again | 24 | The first long answer of a connection 5 to 9 % slower at 0.5 ms to the server |
+| Hold only when the client's room is full | 33 to 48 | |
+| Hold from the first room on, let go after a wait of 0.2 ms, hold again when the client is slow | 26 to 46 | The short wait also lets go on a busy machine |
+| **The same with 1 ms** | **23.5 to 25.1**, five runs | See the next table |
+
+The chosen rule against the merged program, single downloads on new connections, mean time:
+
+| Way to the server and back | 300 KiB | 1 MiB | 4 MiB | 16 MiB |
+| --- | --- | --- | --- | --- |
+| 0.5 ms | 1.018 | 1.080 | 1.102 | 1.083 |
+| 2 ms | 1.005 | 0.998 | 1.029 | 0.995 |
+| 10 ms | 1.018 | 1.005 | 1.037 | 0.981 |
+| 10 ms, the old program against itself | 1.026 | 1.000 | 1.046 | 0.982 |
+
+At 0.5 ms this is 0.3 to 0.6 ms, once for each connection to a server. These are times from a shared
+machine. In the race no metric got worse by more than 3 %.
+
+The hold comes and goes with the bound, so it never meets an upload or a client that may still send.
+A kernel before Linux 5.14 refuses the option, and the buffer grows as before.
+
+With the repair for a client that may still send, three runs each: 23.0 to 24.4 MiB, and 62.1 to 69.5
+without the hold.
+
+Eleven planted faults, among them never letting go, letting go at once, never holding again
+and the option on the wrong socket. At first four of them passed the tests. All fail
+one now.
