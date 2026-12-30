@@ -134,6 +134,7 @@ left-key      live secrets parts of the derived key are in memory
 left-password live secrets the password is in memory 1 times
 open-refusal  live refusal assert ("Connection: close" in fields) != stays
 crowd         live spread an even spread of tunnels:
+near-even     live spread an even spread of tunnels:
 lost-count    live spread an even spread of tunnels beside older ones:
 lost-guest    live spread TimeoutError
 lost-turn     live spread many clients for few places:

@@ -19,7 +19,7 @@ fn planted() -> bool {
 """
 
 # Hands each client to the other loop.
-HANDED = ("shared.goose", "    let mine = sys::peek_i32(loop_at(me));\n", "    if h.loops > 1 { return (me + 1) % h.loops; }\n    let mine = sys::peek_i32(loop_at(me));\n")
+HANDED = ("shared.goose", "    var best = me;\n", "    if h.loops > 1 { return (me + 1) % h.loops; }\n    var best = me;\n")
 
 PLANTS = {
     # ---- failed checks
@@ -111,9 +111,10 @@ PLANTS = {
     "short-pipe": [("pipe.goose", "if n > 0 { f.held = n; from.got += n;", "if n > 0 { f.held = n - 1; from.got += n;")],
     "small-pieces": [("pipe.goose", "0, room as u64, SPLICE)", "0, 4096, SPLICE)")],
     "crowd": [("shared.goose", "    for k in h.loops {\n        let n = sys", "    for k in 0 {\n        let n = sys")],
-    "lost-count": [("events.goose", "        shared::count(me, -1);\n", "")],
-    "lost-guest": [("events.goose", "    if passed { sys::wake(hub.wake[host]); }\n", "")],
-    "lost-place": [("events.goose", "        if place != conn::Place.None { release(place); }\n", "")],
+    "near-even": [("shared.goose", "    var least = sys::peek_i32(loop_at(me));\n", "    var least = sys::peek_i32(loop_at(me)) - 1;\n")],
+    "lost-count": [("events.goose", "        if counted { shared::count(me, -1); }\n", "")],
+    "lost-guest": [("events.goose", "    if host != me { sys::wake(hub.wake[host]); }\n", "")],
+    "lost-place": [("events.goose", "        if place != conn::Place.None { release(place, true); }\n", "")],
     "lost-turn": [("shared.goose", "    if n == GUESTS || h.stop_at != 0 { return false; }", "    if !g.served { return true; }")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
     "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
