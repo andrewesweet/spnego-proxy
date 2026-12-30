@@ -505,7 +505,7 @@ def spread(work, use):
         return found
 
     def check(name, clients):
-        until(f"an even spread of {name}: {shares()}", lambda: sum(shares()) == 2 * clients and abs(shares()[0] - shares()[1]) <= 4)
+        until(f"an even spread of {name}: {shares()}", lambda: sum(shares()) == 2 * clients and abs(shares()[0] - shares()[1]) <= 2)
 
     until("two loops", lambda: shares() == [0, 0])
     tunnels, home = [], []

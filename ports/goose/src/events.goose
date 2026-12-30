@@ -218,17 +218,17 @@ fn bury(k: i64) {
     conn::close_client();
     blob::drop(conn::cur.host);
     conn::leave_desk(k);
-    release(conn::cur.place);
+    release(conn::cur.place, true);
     conn::cur.place = conn::Place.None;
     free.push(k);
     live -= 1;
 }
 
-fn release(place: conn::Place) {
+fn release(place: conn::Place, counted: bool) {
     var waiting = false;
     shared::with(hub) {
         if place == conn::Place.Waiting { hub.above -= 1; } else { hub.served -= 1; }
-        shared::count(me, -1);
+        if counted { shared::count(me, -1); }
         waiting = hub.above > 0 || hub.deaf;
         hub.deaf = false;
     };
@@ -260,18 +260,13 @@ fn visit(k: i64) {
 
 enum Room { Served, Waiting, Full, Later }
 
-// Also counts the connection for the loop that should have it.
-fn reserve(host: i64&) -> Room {
+fn reserve() -> Room {
     var room = Room.Full;
     shared::with(hub) {
         if hub.retry_at > net::now { room = Room.Later; relisten = hub.retry_at; }
         else if config::v.max_conns <= 0 || hub.served < config::v.max_conns { hub.served += 1; room = Room.Served; }
         else if hub.above < conn::QUEUE { hub.above += 1; room = Room.Waiting; }
         else { hub.deaf = true; }
-        if room == Room.Served || room == Room.Waiting {
-            host = shared::emptiest(hub, me);
-            shared::count(host, 1);
-        }
     };
     return room;
 }
@@ -287,34 +282,32 @@ fn listen(on: bool) {
 
 fn accept_one() -> bool {
     if free.len == 0 && conn::header.top >= conn::header.slots { listen(false); relisten = net::now + conn::SECOND; return false; }
-    var host = me;
-    let room = reserve(host);
+    let room = reserve();
     if room == Room.Full || room == Room.Later { listen(false); return false; }
     var from = sys::Addr { .. };
     from.len = 28;
     let fd = sys::accept4(listener, from.b[0], from.len, sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC);
-    let e = sys::errno();
-    if host != me && !pass_on(host, fd, from, room) { host = me; }
-    if fd < 0 { refused(e, room); return false; }
-    if host == me { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, net::now); }
+    if fd < 0 { refused(sys::errno(), room); return false; }
+    if !pass_on(fd, from, room) { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, net::now); }
     return true;
 }
 
-// Gives a new client to another loop. False, and counted here, if that has to stay here.
-fn pass_on(host: i64, fd: i32, from: const sys::Addr&, room: Room) -> bool {
-    var passed = false;
+// Counts a new client for the loop that should have it. False if that is this one.
+fn pass_on(fd: i32, from: const sys::Addr&, room: Room) -> bool {
+    var host = me;
     let guest = shared::Guest { fd: fd, served: room == Room.Served, from: from, since: net::now };
     shared::with(hub) {
-        passed = fd >= 0 && shared::send_guest(hub, host, guest);
-        if !passed { shared::count(host, -1); shared::count(me, 1); }
+        host = shared::emptiest(hub, me);
+        if host != me && !shared::send_guest(hub, host, guest) { host = me; }
+        shared::count(host, 1);
     };
-    if passed { sys::wake(hub.wake[host]); }
-    return passed;
+    if host != me { sys::wake(hub.wake[host]); }
+    return host != me;
 }
 
 // Nobody was there, or the process has no descriptor left.
 fn refused(e: i32, room: Room) {
-    release(if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting });
+    release(if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, false);
     if e == sys::EAGAIN || e == sys::EINTR || e == sys::ECONNABORTED || e == sys::EINVAL { return; }
     var wait = 0;
     shared::with(hub) {
@@ -512,7 +505,7 @@ fn adopt() -> i64 {
         conn::cur.seq = seq + 1024;
         conn::store(lost);
         conn::seat(lost, 0);
-        if place != conn::Place.None { release(place); }
+        if place != conn::Place.None { release(place, true); }
     }
     rest_marker();
     var used:  bool[conn::PIPES] = [false; conn::PIPES];

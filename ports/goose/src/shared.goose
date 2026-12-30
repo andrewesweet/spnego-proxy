@@ -123,12 +123,10 @@ fn wake_all(h: const Hub&) { for k in h.loops { sys::wake(h.wake[k]); } }
 fn count(k: i64, change: i32) { sys::poke_i32(loop_at(k), sys::peek_i32(loop_at(k)) + change); }
 
 // The loop that a new connection should go to. epoll wakes the same one of several sleeping
-// loops each time, so without this one loop can get them all. A difference of one is left,
-// because it costs a call to wake another loop.
+// loops each time, so without this one loop can get them all.
 fn emptiest(h: const Hub&, me: i64) -> i64 {
-    let mine = sys::peek_i32(loop_at(me));
     var best = me;
-    var least = mine - 1;
+    var least = sys::peek_i32(loop_at(me));
     for k in h.loops {
         let n = sys::peek_i32(loop_at(k));
         if n < least { least = n; best = k; }
