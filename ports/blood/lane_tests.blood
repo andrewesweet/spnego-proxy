@@ -2066,6 +2066,34 @@ test "a client that came before the options of the listener gets them too" {
     }
 }
 
+test "half a head and a waiting server connection hold no large buffer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = Spares {}
+        let b = std.bytes.Bytes.new()
+        p.lend_to_read(mut b)
+        b.push_str("GET http://example.com/ HTTP/1.1")
+        p.take_back_read(mut b)
+        assert b.to_str()? == "GET http://example.com/ HTTP/1.1" && b.cap() < HEAD_READ && p.roomy.len() == 1
+        let many = std.bytes.Bytes.zeroed(HEAD_READ + 1)
+        many.reserve(READ_SIZE)
+        p.take_back_read(mut many)
+        assert many.len() == HEAD_READ + 1 && many.cap() >= READ_SIZE && p.roomy.len() == 1
+        let r = new_rig()?
+        r.go_back(.Head)
+        say(mut r.client, "GET http://example.com/ HTTP/1.1\r\nHost: exam")
+        r.go_on()
+        assert r.l.slots[0].session.phase is .Head && !r.l.slots[0].session.client.rx.is_empty()
+        assert r.l.slots[0].session.client.rx.cap() < READ_SIZE
+        r.l.slots[0].session.server.rx = std.bytes.Bytes.with_capacity(READ_SIZE)
+        r.l.slots[0].session.leave_server()
+        assert r.l.slots[0].session.has_parked()
+        say(mut r.client, "ple.com\r\n")
+        r.go_on()
+        assert r.l.slots[0].session.phase is .Head && r.l.slots[0].session.work[0].parked[0].rx.cap() == 0
+        r.end()
+    }
+}
+
 test "a dial that nobody answers is refused" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (closed, nobody) = open_door()?

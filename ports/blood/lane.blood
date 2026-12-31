@@ -539,6 +539,19 @@ fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
     } else if p.roomy.len() < ROOMY_SPARES && old.cap() <= LARGEST_SPARE { p.roomy.push(old) }
 }
 
+/// A few bytes that wait for more, such as half a head, do not hold a large buffer.
+fn Spares.take_back_read(mut p: Spares, mut b: std.bytes.Bytes) {
+    if !b.is_empty() && b.len() <= HEAD_READ && b.cap() >= READ_SIZE {
+        let few = std.bytes.Bytes.with_capacity(b.len())
+        few.push_bytes(b.view_of())
+        let old = std.mem.replace(mut b, few)
+        old.clear()
+        p.take_back(mut old)
+        return
+    }
+    p.take_back(mut b)
+}
+
 fn Spares.strip(mut p: Spares, mut w: Wire) {
     w.rx.clear()
     w.tx.clear()
@@ -1122,10 +1135,14 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             if !asked && !up_held && !down_held && (!(up || down) || l.slots[i].session.is_settled()) { break }
         }
     }
-    l.spares.take_back(mut l.slots[i].session.client.rx)
+    l.spares.take_back_read(mut l.slots[i].session.client.rx)
     l.spares.take_back(mut l.slots[i].session.client.tx)
-    l.spares.take_back(mut l.slots[i].session.server.rx)
+    l.spares.take_back_read(mut l.slots[i].session.server.rx)
     l.spares.take_back(mut l.slots[i].session.server.tx)
+    if l.slots[i].session.has_parked() {
+        l.spares.take_back_read(mut l.slots[i].session.work[0].parked[0].rx)
+        l.spares.take_back(mut l.slots[i].session.work[0].parked[0].tx)
+    }
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
     if l.watch(i) { l.arm(hub, i) } else { l.close(hub, i, true) }
