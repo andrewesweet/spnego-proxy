@@ -2112,3 +2112,36 @@ test "a server is quiet if a whole report came without it since then" {
         r.end()
     }
 }
+
+test "what a client sent before its accept needs no report" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for way in ["request", "part", "nothing", "end"] {
+            let r = new_rig()?
+            let (near, side) = socket_pair()
+            let guest = wire_on(near)
+            match way {
+                "request" => say(mut guest, GET_ONE),
+                "part" => say(mut guest, "GET http"),
+                "end" => {
+                    guest.finish = true
+                    let _ = flush(mut guest)
+                },
+                _ => (),
+            }
+            let _ = r.hub.active.fetch_add(1, .SeqCst)
+            r.l.admit(r.hub, side, loopback(0), 0, Place { queued: false })
+            assert (r.l.live == 2) == (way != "end")
+            if r.l.live == 2 {
+                assert r.l.slots[1].session.phase == (if way == "request" { Phase.Token } else { Phase.Head })
+                assert r.l.slots[1].session.client.watched == READ
+            }
+            if way == "part" {
+                say(mut guest, "://a.example/1 HTTP/1.1\r\nHost: a.example\r\n\r\n")
+                r.go_on()
+                assert r.l.slots[1].session.phase is .Token
+            }
+            close_wire(guest)
+            r.end()
+        }
+    }
+}

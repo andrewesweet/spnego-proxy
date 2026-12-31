@@ -994,6 +994,8 @@ fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64
     }
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
+    // Most clients send right after the handshake, and then no wait has to report it.
+    if l.slots[i].session.reads_client() { let _ = l.read_client(i) }
     l.serve(hub, i, now)
 }
 
@@ -1471,7 +1473,8 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
     let want = w.wanted((if read { READ } else { 0 }) | (if connecting { WRITE } else { 0 }))
     if want == w.watched && want != 0 { return true }
     if want & READ != 0 { w.nagged = false } else if w.watched == want | READ && !w.nagged && w.tls == 0 { return true }
-    if want == 0 { want = ERRORS }
+    // A new peer most likely stays silent too.
+    if want == 0 { want = if w.watched == 0 && w.tls == 0 { READ } else { ERRORS } }
     if want == w.watched { return true }
     let token = std.sys.Token { raw: (w.serial << SLOT_BITS) | slot }
     let interest = match want {
