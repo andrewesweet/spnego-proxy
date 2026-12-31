@@ -109,6 +109,12 @@ func (s *loopSocket) SetLinger(seconds int) error {
 
 func (s *loopSocket) RemoteAddr() net.Addr { return net.TCPAddrFromAddrPort(s.remote) }
 
+// remoteAddress is the text of RemoteAddr without a detour. The net package writes a
+// mapped IPv4 address in its short form.
+func (s *loopSocket) remoteAddress() netip.AddrPort {
+	return netip.AddrPortFrom(s.remote.Addr().Unmap(), s.remote.Port())
+}
+
 // The rest of net.Conn. The loop reads and writes the descriptor and never
 // waits, so deadlines do nothing here.
 

@@ -3,16 +3,15 @@
 package proxy
 
 import (
-	"net"
 	"os"
 	"syscall"
 	"time"
 )
 
-func writeTunnelChunk(conn net.Conn, p []byte, timeout time.Duration) (int, error) {
-	sc, ok := conn.(syscall.Conn)
+func writeTunnelChunk(c *tunnelConn, p []byte, until time.Time) (int, error) {
+	sc, ok := c.Conn.(syscall.Conn)
 	if !ok {
-		return writeTunnelBuffered(conn, p, timeout)
+		return writeTunnelBuffered(c, p, until)
 	}
 	raw, err := sc.SyscallConn()
 	if err != nil {

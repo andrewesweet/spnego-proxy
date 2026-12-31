@@ -18,9 +18,7 @@ import (
 )
 
 func init() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
-		Level: proxy.LogLevel,
-	})))
+	slog.SetDefault(slog.New(proxy.NewLogHandler(os.Stderr)))
 }
 
 func main() {

@@ -2,11 +2,8 @@
 
 package proxy
 
-import (
-	"net"
-	"time"
-)
+import "time"
 
-func writeTunnelChunk(conn net.Conn, p []byte, timeout time.Duration) (int, error) {
-	return writeTunnelBuffered(conn, p, timeout)
+func writeTunnelChunk(c *tunnelConn, p []byte, until time.Time) (int, error) {
+	return writeTunnelBuffered(c, p, until)
 }

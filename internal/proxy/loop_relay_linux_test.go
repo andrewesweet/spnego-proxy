@@ -746,3 +746,72 @@ func TestLoopHandsOverAHalfSentRequest(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 }
+
+func TestLoopSeesTheEndOfAnIdleServerConnection(t *testing.T) {
+	const request = "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n"
+	for _, way := range []struct {
+		name         string
+		before, with bool
+	}{{"in an earlier turn", true, false}, {"in the turn of the request", false, true}, {"not at all", false, false}} {
+		t.Run(way.name, func(t *testing.T) {
+			l := newHeldLoop(t)
+			r := l.holdRelay(t, time.Minute)
+			l.turn(0)
+			r.t.halves[1].readable = false // as after an answer
+			if way.before {
+				_ = closeWrite(r.server)
+				waitForEnd(t, r.t.halves[1].src.(*loopSocket))
+				l.turn(0)
+			}
+			r.request(t, request)
+			if way.with {
+				_ = closeWrite(r.server)
+				waitForEnd(t, r.t.halves[1].src.(*loopSocket))
+			}
+			l.turn(0)
+			_ = r.server.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			n, _ := r.server.Read(make([]byte, 1))
+			if ended := way.before || way.with; (n > 0) == ended {
+				t.Errorf("the request went out: %v", n > 0)
+			}
+		})
+	}
+}
+
+func TestLoopLooksAtTheServerWhenNewsIsLeftInEpoll(t *testing.T) {
+	l := newHeldLoop(t)
+	r := l.holdRelay(t, time.Minute)
+	l.turn(0)
+	r.t.halves[1].readable = false // as after an answer
+	r.request(t, "GET http://a.example/ HTTP/1.1\r\nHost: a.example\r\n\r\n")
+	other := &tunnel{}
+	other.loop.slot = l.shared.value.takeSlot(nil)
+	for range eventBatch - 1 {
+		_, conn := tcpPair(t)
+		s, err := takeSocket(conn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+		other.loop.fds[0] = s.number()
+		if err := l.control(syscall.EPOLL_CTL_ADD, other, 0, syscall.EPOLLOUT); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = closeWrite(r.server)
+	waitForEnd(t, r.t.halves[1].src.(*loopSocket))
+	l.turn(0)
+	_ = r.server.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	if n, _ := r.server.Read(make([]byte, 1)); n > 0 {
+		t.Error("the request went to a server connection that had ended")
+	}
+}
+
+func waitForEnd(t *testing.T, s *loopSocket) {
+	t.Helper()
+	for end := time.Now().Add(rawIOTimeout); peekSocket(uintptr(s.fd)) == nil; time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("no end of the server connection")
+		}
+	}
+}

@@ -41,3 +41,12 @@ func TestMemoryIsGivenBackOnceAfterABurst(t *testing.T) {
 		expect("a second burst", 2)
 	})
 }
+
+func TestGivingBackEmptiesThePools(t *testing.T) {
+	spare := new([]byte)
+	copyBufPool.Put(spare)
+	tunnelMemory.collect()
+	if got := copyBufPool.Get().(*[]byte); got == spare {
+		t.Error("the pool still holds a spare buffer")
+	}
+}

@@ -37,6 +37,7 @@ type loopRun struct {
 
 	events       [eventBatch]syscall.EpollEvent
 	batch        [eventBatch]*tunnel
+	moreNews     bool // epoll may hold more than one batch
 	idle         []*idleList
 	watched      []*tunnel
 	nextLook     time.Time
@@ -45,6 +46,8 @@ type loopRun struct {
 	relays       []*idleList
 	buf          *[]byte
 	answer       []byte
+	requests     headPatterns
+	answers      headPatterns
 }
 
 type loopTunnel struct {
@@ -346,12 +349,19 @@ func (l *loopRun) run() {
 func (l *loopRun) turn(uintptr) bool {
 	for {
 		n := l.poll()
+		l.moreNews = n == len(l.events)
 		s := l.shared.lock()
 		joined := s.takeJoined()
 		for i := range n {
 			l.batch[i] = s.slots[l.events[i].Fd]
 		}
 		l.shared.unlock()
+		// First all news, so that a request finds the end of its server connection.
+		for i := range n {
+			if t := l.batch[i]; t != nil {
+				t.note(int(l.events[i].Pad), l.events[i].Events)
+			}
+		}
 		l.admit(joined)
 		for i := range n {
 			t := l.batch[i]
@@ -360,14 +370,6 @@ func (l *loopRun) turn(uintptr) bool {
 				continue
 			}
 			side, events := int(l.events[i].Pad), l.events[i].Events
-			if events&(epollIn|epollGone) != 0 {
-				h := &t.halves[side]
-				h.readable = true
-				h.readToEnd = h.readToEnd || events&^(syscall.EPOLLIN|syscall.EPOLLOUT) != 0
-			}
-			if events&(syscall.EPOLLOUT|epollGone) != 0 {
-				t.halves[1-side].writable = true
-			}
 			switch phase := t.loop.phase.(type) {
 			case *loopSetup:
 				l.setUp(t, phase, side, events)
@@ -378,12 +380,23 @@ func (l *loopRun) turn(uintptr) bool {
 			}
 		}
 		l.arm()
-		if n < len(l.events) {
+		if !l.moreNews {
 			return false
 		}
 		if l.due() {
 			l.clocks()
 		}
+	}
+}
+
+func (t *tunnel) note(side int, events uint32) {
+	if events&(epollIn|epollGone) != 0 {
+		h := &t.halves[side]
+		h.readable = true
+		h.readToEnd = h.readToEnd || events&^(syscall.EPOLLIN|syscall.EPOLLOUT) != 0
+	}
+	if events&(syscall.EPOLLOUT|epollGone) != 0 {
+		t.halves[1-side].writable = true
 	}
 }
 

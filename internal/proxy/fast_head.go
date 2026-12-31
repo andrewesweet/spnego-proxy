@@ -328,29 +328,33 @@ func isPlainAuthority(p []byte) bool {
 }
 
 func appendFastResponse(dst, head []byte, pseudonym string) (out []byte, bodyLen int64, ok bool) {
+	out, bodyLen, needsDate, ok := appendResponseHead(dst, head, pseudonym)
+	if needsDate {
+		out = appendDate(out)
+	}
+	return out, bodyLen, ok
+}
+
+func appendResponseHead(dst, head []byte, pseudonym string) (out []byte, bodyLen int64, needsDate, ok bool) {
 	line, rest, ok := nextLine(head)
 	const version = "HTTP/1.1 "
 	if !ok || len(line) < len(version)+4 || string(line[:len(version)]) != version || line[len(version)+3] != ' ' ||
 		!valueBytes.containsAll(line) {
-		return dst, 0, false
+		return dst, 0, false, false
 	}
 	status, ok := parseLength(line[len(version) : len(version)+3])
 	switch {
 	case !ok, status < 200, status > 599, status == http.StatusNoContent, status == http.StatusNotModified,
 		status == http.StatusProxyAuthRequired:
-		return dst, 0, false
+		return dst, 0, false, false
 	}
 	out = append(dst, line...)
 	out = append(out, crlf...)
 	out, seen, bodyLen, ok := responseRules.appendFields(out, rest, pseudonym)
 	if !ok || seen&fieldContentLength == 0 {
-		return dst, 0, false
+		return dst, 0, false, false
 	}
-	out = appendVia(out, pseudonym)
-	if seen&fieldDate == 0 {
-		out = appendDate(out)
-	}
-	return out, bodyLen, true
+	return appendVia(out, pseudonym), bodyLen, seen&fieldDate == 0, true
 }
 
 type dateLine struct {

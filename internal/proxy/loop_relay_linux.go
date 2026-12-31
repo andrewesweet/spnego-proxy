@@ -78,6 +78,7 @@ func (s *ClientSession) joinsLoop() bool {
 func (t *tunnel) joinRelay(r *loopRelay, done func()) {
 	l := nextTunnelLoop()
 	r.waitBegan = time.Now()
+	t.halves[1].readable = true // nobody has asked epoll about it yet
 	s := l.shared.lock()
 	t.loop.slot, t.loop.done = s.takeSlot(t), done
 	for side := range t.halves {
@@ -155,15 +156,16 @@ func (l *loopRun) takeRequest(t *tunnel, r *loopRelay) {
 		return
 	}
 	t.halves[0].readable = len(got) == len(*l.buf) || t.halves[0].readToEnd
-	head := headEnd(got)
-	if head == 0 || head > loopHeadMost || isHeadRequest(got) || isConnectHead(got) || !rewriteRequest(&r.s.cfg, got[:head], &r.fast) {
+	head := l.rewriteRequest(r, got)
+	if head == 0 {
 		r.fromClient = bytes.Clone(got)
 		l.returnRelay(t, r)
 		return
 	}
 	whole := int64(len(got)-head) == r.fast.bodyLen
-	if whole {
-		r.notReusable = peekSocket(uintptr(server.fd))
+	if server := &t.halves[1]; whole && (server.readable || l.moreNews) {
+		r.notReusable = peekSocket(uintptr(t.loop.fds[1]))
+		server.readable = server.readToEnd
 	}
 	if !whole || r.notReusable != nil {
 		r.fast.release()
@@ -187,6 +189,37 @@ func (l *loopRun) takeRequest(t *tunnel, r *loopRelay) {
 	}
 }
 
+// rewriteRequest gives the length of the head, or 0 if the loop cannot serve it.
+func (l *loopRun) rewriteRequest(r *loopRelay, got []byte) int {
+	buf := relayBufferPool.Get().(*[]byte)
+	if out, head, bodyLen, ok := l.requests.apply(&r.s.cfg, (*buf)[:0], got); ok {
+		*buf = out
+		r.fast = fastRequest{out: buf, headLen: head, bodyLen: bodyLen}
+		return head
+	}
+	relayBufferPool.Put(buf)
+	head := headEnd(got)
+	if head == 0 || head > loopHeadMost || isHeadRequest(got) || isConnectHead(got) || !rewriteRequest(&r.s.cfg, got[:head], &r.fast) {
+		return 0
+	}
+	l.requests.learn(&r.s.cfg, got[:head], rewriteForPattern)
+	return head
+}
+
+// rewriteAnswer puts what goes on for the head in got into l.answer.
+func (l *loopRun) rewriteAnswer(r *loopRelay, got []byte) (head int, ok bool) {
+	if l.answer, head, r.bodyLeft, ok = l.answers.apply(&r.s.cfg, l.answer[:0], got); ok {
+		return head, true
+	}
+	if head = headEnd(got); head == 0 || head > loopHeadMost {
+		return head, false
+	}
+	if l.answer, r.bodyLeft, ok = appendFastResponse(l.answer[:0], got[:head], r.s.cfg.Pseudonym); ok {
+		l.answers.learn(&r.s.cfg, got[:head], rewriteAnswerForPattern)
+	}
+	return head, ok
+}
+
 func (l *loopRun) takeAnswer(t *tunnel, r *loopRelay) {
 	client, server := t.halves[0].src.(*loopSocket), t.halves[1].src.(*loopSocket)
 	got, errno := l.readOnce(server.fd)
@@ -205,10 +238,10 @@ func (l *loopRun) takeAnswer(t *tunnel, r *loopRelay) {
 	t.halves[1].readable = len(got) == len(*l.buf) || t.halves[1].readToEnd
 	out := got
 	if !r.answering {
-		head := headEnd(got)
-		var ok bool
-		if head > 0 && head <= loopHeadMost && r.s.ctx.Err() == nil {
-			l.answer, r.bodyLeft, ok = appendFastResponse(l.answer[:0], got[:head], r.s.cfg.Pseudonym)
+		var head int
+		ok := r.s.ctx.Err() == nil
+		if ok {
+			head, ok = l.rewriteAnswer(r, got)
 		}
 		if !ok || r.bodyLeft-int64(len(got)-head) >= spliceWorthwhile {
 			r.fromServer = bytes.Clone(got)

@@ -216,13 +216,6 @@ func (u *loopSetup) send() {
 
 func (u *loopSetup) failed() bool { return u.dialErr != nil || u.sendErr != nil }
 
-func earlier(a, b time.Time) time.Time {
-	if a.IsZero() || !b.IsZero() && b.Before(a) {
-		return b
-	}
-	return a
-}
-
 func (l *loopRun) setUp(t *tunnel, u *loopSetup, side int, events uint32) {
 	if !u.hasRequest() {
 		l.readRequest(t, u)

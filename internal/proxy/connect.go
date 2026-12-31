@@ -347,6 +347,9 @@ func (t *tunnel) coordinate() {
 }
 
 func (t *tunnel) logClosed() {
+	if h, ok := slog.Default().Handler().(*LogHandler); ok && h.tunnelClosed(t) {
+		return
+	}
 	client := t.halves[0].src.RemoteAddr()
 	attrs := []any{"client_addr", client.String(), "target", t.target, "reason", t.reason, "bytes_up", t.halves[0].sent, "bytes_down", t.halves[1].sent}
 	if t.upstream != "" {
@@ -454,8 +457,9 @@ func (t *tunnel) replyTLS12() {
 	tc := t.halves[1].src.(*upstreamTLSConn)
 	t.closed[1] = true
 	t.tlsReply = make(chan struct{})
-	_ = tc.transport.SetWriteDeadline(time.Now())
+	cutWrites(tc, time.Now())
 	tc.transport.clock.Store(nil)
+	tc.transport.replying.Store(true)
 	ctx, cancel := context.WithDeadline(t.force, t.cutAt.Add(lingerTimeout))
 	go func() {
 		defer close(t.tlsReply)
@@ -509,7 +513,7 @@ func (t *tunnel) cut(reason string) {
 		if reason == abortReason(1-i) {
 			until = until.Add(lingerTimeout)
 		}
-		_ = transportOf(t.halves[i].src).SetWriteDeadline(until)
+		cutWrites(t.halves[i].src, until)
 	}
 }
 
