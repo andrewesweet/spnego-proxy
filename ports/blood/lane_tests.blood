@@ -2003,7 +2003,9 @@ test "an accepted client brings its address and the options of the listener" {
         for (door_at, client_at) in [("127.0.0.1", "127.0.0.1"), ("::1", "::1"), ("::", "127.0.0.1")] {
             for period in [0u64, 7 * SECOND] {
                 let any = std.sys.SocketAddr.parse_ip(door_at, 0)?
-                let listener = std.sys.Net.listen(any, std.sys.ListenOptions {}) catch {
+                let mapped = door_at == "::"
+                let options = std.sys.ListenOptions { v6_only: if mapped { .Some(false) } else { .None } }
+                let listener = std.sys.Net.listen(any, options) catch {
                     // Not every machine has IPv6.
                     std.sys.IoError { .. } => continue,
                 }
@@ -2012,12 +2014,12 @@ test "an accepted client brings its address and the options of the listener" {
                 prepare_listener(listener, period)
                 let door = std.os.into_raw(move listener)
                 let backoff = Backoff {}
-                assert backoff.accept(door, 0) is .Nobody
+                assert backoff.accept(door, period, 0) is .Nobody
                 let client = std.sys.Net.connect(std.sys.SocketAddr.parse_ip(client_at, port.ok() ?? 0)?, .None)?
                 let own = try std.sys.Net.local_port(client)
                 std.sys.Net.close_quiet(move client)
                 let shown = std.sys.SocketAddr.parse_ip(client_at, own.ok() ?? 0)?
-                let got = backoff.accept(door, 0)
+                let got = backoff.accept(door, period, 0)
                 assert got is .Client { .. }
                 if got is .Client { fd, peer } {
                     assert peer == shown
@@ -2032,6 +2034,35 @@ test "an accepted client brings its address and the options of the listener" {
                 close_raw(door)
             }
         }
+    }
+}
+
+test "a client that came before the options of the listener gets them too" {
+    provide { std.sys.Net.Live, Sockets, OpenSsl } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+        let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let guests: Vec<i32> = []
+        for early in [true, true, false, false] {
+            if !early && guests.len() == 2 { prepare_listener(listener, 7 * SECOND) }
+            let guest = try std.sys.Net.connect(loopback(port), .None)
+            if move guest is .Ok(fd) { guests.push(std.os.into_raw(move fd)) }
+        }
+        let door = std.os.into_raw(move listener)
+        assert guests.len() == 4
+        let backoff = Backoff {}
+        for n in 0..4 {
+            let got = backoff.accept(door, 7 * SECOND, 0)
+            assert got is .Client { .. }
+            if got is .Client { fd, .. } {
+                assert option_of(fd, IPPROTO_TCP, TCP_NODELAY) == 1 && option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 1
+                assert option_of(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 7 && option_of(fd, IPPROTO_TCP, TCP_KEEPINTVL) == 7
+                close_raw(fd)
+            }
+            assert backoff.inherited == (n >= 2)
+        }
+        for fd in guests { close_raw(fd) }
+        close_raw(door)
     }
 }
 

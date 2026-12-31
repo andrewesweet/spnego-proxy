@@ -169,6 +169,8 @@ pub struct NameAsk {
 struct Backoff {
     retry_at: u64 = 0
     delay: u64 = 0
+    /// A client brought the options of the listener, so all later ones do.
+    inherited: bool = false
 }
 
 @derive(Copy)
@@ -179,13 +181,17 @@ enum Accepted {
     Failed { kind: std.sys.IoKind, delay: u64 }
 }
 
-fn Backoff.accept(mut b: Backoff, listener: i32, now: u64) -> Accepted needs { Sockets } {
+fn Backoff.accept(mut b: Backoff, listener: i32, keepalive: u64, now: u64) -> Accepted needs { Sockets } {
     if b.retry_at > now { return .Wait(b.retry_at) }
     let addr = std.bytes.Bytes.zeroed(SOCKADDR_SIZE)
     let len = AddrLen { value: SOCKADDR_SIZE.to_u32() }
     match try Sockets.accept(listener, mut addr.slice_mut(0, SOCKADDR_SIZE), mut len, ACCEPT_FLAGS) {
         .Ok(fd) => {
             b.delay = 0
+            if !b.inherited {
+                b.inherited = sends_at_once(fd)
+                if !b.inherited { prepare(fd, keepalive) }
+            }
             .Client { fd, peer: peer_address(addr.view_of()) }
         },
         .Err(errno) => {
@@ -918,7 +924,7 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     }
     let .Some(place) = hub.take_place() else { return false }
     // Whoever holds the lock takes this client, and the poller reports the next one again.
-    let outcome = hub.backoff.try_with { mut b => b.accept(hub.listener, now) } ?? .Nobody
+    let outcome = hub.backoff.try_with { mut b => b.accept(hub.listener, hub.config.keepalive, now) } ?? .Nobody
     if outcome is .Client { fd, peer } {
         l.admit(hub, fd, peer, now, place)
         return true
@@ -1700,11 +1706,19 @@ fn close_wire(move w: Wire) needs { std.sys.Net, OpenSsl } {
 fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
 
 /// A client connection takes over what is set on its listener, which saves a call for each option.
-/// One that comes earlier goes without.
-pub fn prepare_listener(listener: std.os.Fd, keepalive: u64) needs { Sockets } {
-    let fd = listener.borrow().raw_fd()
-    send_at_once(fd)
+/// Clients that connect before that are the first in the queue, and `Backoff.accept` prepares them.
+pub fn prepare_listener(listener: std.os.Fd, keepalive: u64) needs { Sockets } { prepare(listener.borrow().raw_fd(), keepalive) }
+
+/// The option that `sends_at_once` asks for comes last, so a client that has it has them all.
+fn prepare(fd: i32, keepalive: u64) needs { Sockets } {
     set_keepalive(fd, keepalive)
+    send_at_once(fd)
+}
+
+fn sends_at_once(fd: i32) -> bool needs { Sockets } {
+    let found = std.bytes.Bytes.zeroed(4)
+    let len = AddrLen { value: 4 }
+    Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NODELAY, mut found.slice_mut(0, 4), mut len) == 0 && std.bytes.load_u32_le(found.view_of(), 0) != 0
 }
 
 fn send_at_once(fd: i32) needs { Sockets } {
