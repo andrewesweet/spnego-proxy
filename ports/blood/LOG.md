@@ -2165,11 +2165,25 @@ an interval of 95 %. For CPU less is better, for S1max more.
 - `setup` holds five commits with related ideas. The race cannot tell which of them did it.
 - `lto` ran 1,040 instructions fewer for a request and gained no time. `wide` halved the `splice` calls and
   gained none either. Fewer instructions or calls alone say little.
-- Where an answer below names `lto`, `wide`, `hand` or `asked`, the idea was tried and is not in the program.
+- Where an answer below names `lto`, `wide`, `hand`, `asked` or `first`, the idea was tried and is not in the program.
 
 The same race compared the two steps of the move. The compiler alone gave S1max 1.004 [0.996, 1.011] and S2 CPU
 0.993 [0.983, 1.000], on two cores 0.963 [0.917, 0.994]. The p99 of S6 was 1.074 [1.016, 1.156]. Log lines without
 the signal mask gave S2 CPU 1.003 [0.973, 1.047], so they are written with `eprintln` again.
+
+### Second race
+
+`6870099e` with `first` against `3f75cfb6` without it, 16 blocks, 459 rows. The rule asked for a gain of 3 % on
+one or two cores, with an interval that excludes 1.
+
+| S2 CPU | Gain | Ratio |
+| --- | --- | --- |
+| One core | 0.3 % | [0.989, 1.001] |
+| Two cores | -0.5 % | [0.990, 1.016] |
+| Over a LAN | 0.3 % | [0.988, 1.010] |
+
+`first` goes. The 1.9 waits that it saves for a tunnel cost almost nothing on the race laptop. The largest loss
+with an interval that excludes 1 was 0.8 % in S1 CPU on two cores, [1.002, 1.013].
 
 ### Review
 
@@ -2190,6 +2204,12 @@ Six more findings were about `setup` and the tests:
 - Two tests did not check enough: the late refusal never used the connection, and the relay model did not
   notice a byte lost before the close.
 - One test wanted a listener for both families and got it only where the system allows that by default.
+
+Two more findings were about `first`, which is out: a client that had reset still started a dial, and the time
+of a request started before its accept.
+
+After the repairs a tunnel takes 89,800 instructions, and 93,300 in the raced program. Both numbers come from
+one load, with 100 tunnels more in the second run. No race has measured the repairs yet.
 
 ### Requests
 
