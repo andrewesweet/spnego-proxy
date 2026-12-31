@@ -2148,6 +2148,29 @@ Counted on the shared Linux host. Two runs of `callgrind` or one of `strace` wit
 | `hand` | A loop that accepts a client hands it to one with at least two fewer | S4 on two cores | 16 tunnels at once, 25 times: the smaller part was 0 to 8 before, 5 in the middle, and is 7 or 8 now |
 | `lto` | Link-time optimisation over the whole program, `--lto full` | S1max, S2 CPU | 8,696 instructions for a request instead of 9,738, 96,500 for a tunnel instead of 102,400 |
 
+### First race
+
+16 blocks on the race laptop, against the second program of the move, `46d3a256`. Ratios are new to old, with
+an interval of 95 %. For CPU less is better, for S1max more.
+
+| Name | Target | Ratio | What happens |
+| --- | --- | --- | --- |
+| `setup` | S2 CPU, one core | 0.921 [0.888, 0.949] | It stays. Two cores 0.887, over a LAN 0.934, S1 CPU 0.986 |
+| `asked` | S1max | 1.036 [1.023, 1.048] | It stays. With a changing field 1.021, S1 over a LAN 0.969 |
+| `first` | S2 CPU, one core | 0.973 [0.940, 0.989] | The bundle, as its only idea |
+| `lto` | S1max | 0.996 [0.993, 1.005] | It goes. S2 CPU 1.004 [0.932, 1.037] |
+| `wide` | S3 CPU | 1.007 [0.970, 1.040] down, 0.984 [0.959, 1.020] up | It goes |
+| `hand` | S4 on two cores | 1.000 [0.980, 1.018] | It goes |
+
+- `setup` holds five commits with related ideas. The race cannot tell which of them did it.
+- `lto` ran 1,040 instructions fewer for a request and gained no time. `wide` halved the `splice` calls and
+  gained none either. Fewer instructions or calls alone say little.
+- Where an answer below names `lto`, `wide` or `hand`, the idea was tried and is not in the program.
+
+The same race compared the two steps of the move. The compiler alone gave S1max 1.004 [0.996, 1.011] and S2 CPU
+0.993 [0.983, 1.000], on two cores 0.963 [0.917, 0.994]. The p99 of S6 was 1.074 [1.016, 1.156]. Log lines without
+the signal mask gave S2 CPU 1.003 [0.973, 1.047], so they are written with `eprintln` again.
+
 ### Requests
 
 | Idea | From | Answer |
