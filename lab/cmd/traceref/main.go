@@ -39,6 +39,10 @@ var faults = map[string]string{
 	"head-no-clock":       "TUNNEL-16: ignores the write clock for the agreement",
 	"head-stale":          "TUNNEL-16: passing part of the agreement does not restart the write clock",
 	"head-idle":           "TUNNEL-16: passing part of the agreement restarts the idle clock",
+	"head-holds-idle":     "TUNNEL-16: the idle clock ends no tunnel while the agreement is held",
+	"head-end-idle":       "TUNNEL-16: the same, but only when the client has ended its sending",
+	"cut-own-clock":       "TUNNEL-16: a blocked write goes on after the cut by another clock until its own clock reaches T",
+	"drain-renew":         "TUNNEL-15: a byte passed on after an abort starts F again",
 	"head-abort":          "TUNNEL-4: abandons the held agreement on far abort",
 	"empty-refresh":       "BREAKER-6: starts a refresh that can replace nothing",
 	"expiry-again":        "BREAKER-16: gives a cold request a second attempt after expiry",
@@ -911,8 +915,14 @@ func (x *exchange) abort(p *peer) {
 }
 
 func (x *exchange) end(reason string) {
-	if x.reason == "" {
-		x.reason, x.cut = reason, time.Now()
+	if x.reason != "" {
+		return
+	}
+	x.reason, x.cut = reason, time.Now()
+	for i, p := range []*peer{x.far, x.client} {
+		if x.done(i) {
+			_ = p.raw.SetWriteDeadline(x.cut) // A TLS record that waits for room is discarded too.
+		}
 	}
 }
 
@@ -1747,14 +1757,14 @@ func (x *exchange) write(from, to *peer, first string) {
 	for !x.s.over() {
 		x.mu.Lock()
 		// TLS 1.2 would turn the client's end into the end of the answer, so it is held here.
-		for first == "" && !to.closed && !x.done() && x.reason == "" {
+		for first == "" && !to.closed && !x.done(dir) && x.reason == "" {
 			wait := len(from.held) == 0 && (!from.ended || holdEnd)
 			if !wait && !(saveLast && len(from.held) == 1 && !from.ended) {
 				break
 			}
 			x.cond.Wait()
 		}
-		if to.closed || x.done() {
+		if to.closed || x.done(dir) {
 			x.mu.Unlock()
 			return
 		}
@@ -1811,6 +1821,9 @@ func (x *exchange) write(from, to *peer, first string) {
 					x.last = time.Now()
 				}
 			}
+			if x.s.fault == "drain-renew" && strings.HasSuffix(x.reason, "_aborted") {
+				x.cut = time.Now()
+			}
 			if x.s.fault != "head-stale" || !x.head {
 				x.wrote[dir] = time.Now()
 			}
@@ -1824,7 +1837,15 @@ func (x *exchange) write(from, to *peer, first string) {
 	}
 }
 
-func (x *exchange) done() bool { return x.timed() && x.s.fault != "late-room" }
+func (x *exchange) done(dir int) bool {
+	ownClock := x.s.fault == "cut-own-clock" && time.Since(x.wrote[dir]) < x.s.idle
+	return x.timed() && x.s.fault != "late-room" && !ownClock
+}
+
+func (x *exchange) idles(now time.Time) bool {
+	held := x.head && (x.s.fault == "head-holds-idle" || x.s.fault == "head-end-idle" && x.client.ended)
+	return now.Sub(x.last) >= x.s.idle && !held
+}
 
 func (x *exchange) timed() bool {
 	return x.reason == "idle_timeout" || x.reason == "write_timeout" || x.reason == "shutdown"
@@ -1883,7 +1904,7 @@ func (x *exchange) watch() {
 			switch {
 			case (len(c.held) > 0 && now.Sub(x.wrote[0]) >= patience) || (len(f.held) > 0 || x.head && s.fault != "head-no-clock") && now.Sub(x.wrote[1]) >= patience:
 				x.end("write_timeout")
-			case now.Sub(x.last) >= s.idle:
+			case x.idles(now):
 				x.end("idle_timeout")
 			}
 		}
@@ -1901,7 +1922,7 @@ func (x *exchange) watch() {
 				if p == c {
 					from = f
 				}
-				if x.done() || !from.gone && s.fault != "late-room" {
+				if x.done(i) || !from.gone && s.fault != "late-room" && s.fault != "cut-own-clock" {
 					from.held = nil
 				}
 				waits := len(from.held) > 0 || x.busy[i] || p == c && x.head && !x.timed()
