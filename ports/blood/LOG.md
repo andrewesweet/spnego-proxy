@@ -2156,7 +2156,7 @@ an interval of 95 %. For CPU less is better, for S1max more.
 | Name | Target | Ratio | What happens |
 | --- | --- | --- | --- |
 | `setup` | S2 CPU, one core | 0.921 [0.888, 0.949] | It stays. Two cores 0.887, over a LAN 0.934, S1 CPU 0.986 |
-| `asked` | S1max | 1.036 [1.023, 1.048] | It stays. With a changing field 1.021, S1 over a LAN 0.969 |
+| `asked` | S1max | 1.036 [1.023, 1.048] | It passed the race. With a changing field 1.021, S1 over a LAN 0.969. The review took it out |
 | `first` | S2 CPU, one core | 0.973 [0.940, 0.989] | The bundle, as its only idea |
 | `lto` | S1max | 0.996 [0.993, 1.005] | It goes. S2 CPU 1.004 [0.932, 1.037] |
 | `wide` | S3 CPU | 1.007 [0.970, 1.040] down, 0.984 [0.959, 1.020] up | It goes |
@@ -2165,11 +2165,31 @@ an interval of 95 %. For CPU less is better, for S1max more.
 - `setup` holds five commits with related ideas. The race cannot tell which of them did it.
 - `lto` ran 1,040 instructions fewer for a request and gained no time. `wide` halved the `splice` calls and
   gained none either. Fewer instructions or calls alone say little.
-- Where an answer below names `lto`, `wide` or `hand`, the idea was tried and is not in the program.
+- Where an answer below names `lto`, `wide`, `hand` or `asked`, the idea was tried and is not in the program.
 
 The same race compared the two steps of the move. The compiler alone gave S1max 1.004 [0.996, 1.011] and S2 CPU
 0.993 [0.983, 1.000], on two cores 0.963 [0.917, 0.994]. The p99 of S6 was 1.074 [1.016, 1.156]. Log lines without
 the signal mask gave S2 CPU 1.003 [0.973, 1.047], so they are written with `eprintln` again.
+
+### Review
+
+The review found that `asked` breaks STD-I3: bytes that a server sends while no request is open must never
+pass for the answer to a later one. `asked` trusted the last report of the poller. A server can send in the
+time between that report and the next request. The program would then take those bytes as the answer. A
+shorter trust would only make the gap smaller, so the look is back, and S1max loses the 3.6 % again.
+
+Six more findings were about `setup` and the tests:
+
+- Half a head kept the 64 KiB of its read, and a server connection that waits beside the current one kept an
+  empty buffer of that size. Now a few bytes move to a buffer of their own size.
+- A loop that missed the accept lock asked again at once. If the holder waits for a processor, that burns
+  one. After a miss the loop now sleeps on the lock for the next 100 µs.
+- A client that connects between `listen` and the options of the listener got no keepalive and no
+  `TCP_NODELAY`. Such clients come first in the queue. The loop now asks each client until one has the
+  options, and sets them on those before it.
+- Two tests did not check enough: the late refusal never used the connection, and the relay model did not
+  notice a byte lost before the close.
+- One test wanted a listener for both families and got it only where the system allows that by default.
 
 ### Requests
 
@@ -2199,7 +2219,7 @@ the signal mask gave S2 CPU 1.003 [0.973, 1.047], so they are written with `epri
 | Wait in the own epoll set for 200 or 100 µs | Five, Go | Not for this language. Our loop has no runtime between it and epoll, so a wait costs one call and not three |
 | A plain first answer goes the short way too | Five, Go | Had it. The body of any plain answer takes the same way |
 | `io_uring` | Five, Rust | Not taken. Rust's toy gained nothing |
-| No look whether an idle server connection lives | Six, Blood, and Goose's trap | `asked`. Round six turned it down on a count of 1.7 % |
+| No look whether an idle server connection lives | Six, Blood, and Goose's trap | `asked`. It breaks STD-I3, see the review |
 | Head and content in one call, no receive that finds nothing | Goose one | Had it |
 | One pass over a field line, names as numbers | Goose one | Had it |
 
