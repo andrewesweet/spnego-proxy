@@ -1338,3 +1338,118 @@ Both were there in Go. The new tests were red on the last head, and round five p
 Two costs stay. From half of `-max-conns` on, slow clients take as much memory as before round six. If the
 other half of the places fills within about 3 s, a new client can still get a 503. With `-drain-timeout 0`
 the process ends at the signal, so nothing can go into the sockets then.
+
+## The closing round
+
+All four programs get the same pool of ideas once more. The first race takes each idea by itself, against
+the head with the repair below. An idea with 3 % stays, one with 1 to 3 % goes into a bundle that has to bring 3 % in all.
+
+### Repair: a slow client and the 200
+
+With TLS to the upstream proxy, goroutines carry a tunnel. Each part of the 200 that a client took gave
+the write a new idle time, so a client could still get bytes long after `-idle-timeout`. The write of the
+200 now ends at the idle limit of the tunnel. A write could also replace the deadline of a cut with its
+own. All writes of a tunnel now set it in one place, which puts that of the cut back. Both repairs and
+their tests come from the released proxy (#475 and `9da24e4`).
+
+### The first race
+
+16 blocks on the laptop, new over old with 95 % intervals. The other metrics had no harm unless named.
+
+| Idea | Target | Effect | Result |
+| --- | --- | --- | --- |
+| Pattern with gaps for the heads | S1max | 1.054 [1.042, 1.061], with a changing field 1.056, S1 CPU 0.974, with the LAN delay 0.962 | Stays |
+| No look at an idle server connection without news | S1max | 1.031 [1.025, 1.038], with a changing field 1.029, S1 CPU 0.989 | Stays |
+| The loop waits in its own epoll set after every event | S1 CPU | 0.924 [0.919, 0.926], with the LAN delay 0.898 [0.882, 0.915] | Goes, for harm in S2: CPU 1.021 [1.004, 1.033], with the LAN delay 1.033 [1.025, 1.042], p99 there 1.125 [1.112, 1.126] |
+| The line of a closed tunnel written directly | S2 CPU | 0.986 [0.974, 1.010], with the LAN delay 0.978 [0.971, 0.985] | Bundle |
+| The base64 of the fixed part of a token kept | S2 CPU | 0.990 [0.977, 0.995], with the LAN delay 0.979 [0.973, 0.993] | Bundle |
+| Buffer pools emptied after a burst | S5 | 0.985 [0.972, 0.995] | Bundle |
+
+**The trade of the own wait.** It is the largest gain of the round and it does not go in.
+
+| Metric | Without the LAN delay | With it |
+| --- | --- | --- |
+| S1 CPU | 7.6 % less | 10.2 % less |
+| S2 CPU | 2.1 % more | 3.3 % more |
+
+The limit for harm is 3 % on any headline metric with an interval that excludes 1, and S2 CPU with the LAN
+delay is over it. The operator saw the trade and decided by the rule. S2 paid although a tunnel took 15
+polls in place of 22, so once more the CPU did not fall in step with the calls.
+
+### The second race
+
+The last three ideas race together, against the program with the first two. The result is not in yet.
+
+### Answers to the pool
+
+The answers of the earlier rounds were read again, with their reasons. A line without a round below
+names an answer that has changed or is new.
+
+| Idea | Answer | Reason |
+| --- | --- | --- |
+| Pattern with gaps for the heads, shared by the connections of a loop (rounds five and six, Goose two) | Adopted | Dropped before on a count alone. Both heads of a request take 130 ns now, 423 before |
+| The loop waits in its own epoll set (round five) | Tried, harm in S2 | Dropped at 4.5 % before. This form also waited between the events of tunnels |
+| No look at an idle server connection (round six) | Adopted | Dropped on a guess. Epoll tells the loop of an end or a byte. All news of a turn is marked before the first request goes out, so no more requests than before meet a dead connection that the loop knows of. After a full batch of 128 events the loop still looks |
+| Empty the buffer pools after a burst (round four) | Bundle | 2 % before, too little alone |
+| Profile of the lab's scenarios for the compiler (rounds one to three, Goose two) | The earlier answer stands | Built again with 60 s of new samples, nine tenths of them in system calls. It had 1.017 and 1.012 before, both with 1 in the interval. The race took six programs at most, and the others promised more |
+| Pipes of 1 MiB for bodies as well (round two, Goose two) | Tried again without a gain | See `splice` below |
+| `poll` before `accept` (rounds two and six) | Tried again without a gain | An `accept4` in vain takes 1.25 µs and a `ppoll` 0.16. That is 0.6 % of a tunnel |
+| No `ppoll` for what epoll has told, the last end left to `close` (Goose one, Blood) | Not practical | 0.3 % of a tunnel. A reset between the last event and the end would be logged as `completed`, and that weakens a rule |
+| Record of an open tunnel split, the part for the exchange in a pool (Goose two) | Had it | Round three. The record has about 512 bytes, the size that Goose reached |
+| A client goes to a loop with at least two fewer (rounds one and two, Goose two) | Had it in another form | The loops take turns, so 16 tunnels on two loops are 8 and 8 |
+| 32 pipes, the first ones with 1 MiB (Goose two) | Had it | All pipes ask for 1 MiB and fall back to smaller ones. Four spare ones are kept |
+| Half as many pipes, all of 1 MiB (Goose two) | Not taken | Go makes a new pipe if no spare one is there, so none has to copy |
+| The hold on the receive buffer, and its forms (round six, last exchange) | Had it | Go's form of the last exchange starts with the answer |
+| The hold forgotten after each body (Goose two) | Not taken | Go decides once for each connection to a server whether its buffer may grow |
+| Last ACK with the first data | Had it | Round three |
+| Optimisation level 3, link-time optimisation | Not practical | The Go compiler has no such switch |
+| Accepted socket takes its options from the listener, `accept4` gives the address, epoll tells of a failed connect (Blood) | Had it | Round three |
+| Single steps of SHA-1 for the key of the password (Goose one, round six) | Not practical | 2 % of the start at most, and it needs the layout of a saved state that Go does not document |
+| All other ideas of rounds one to six and of Goose's round one | The earlier answer stands | See the tables of [round three](#answers-to-the-shared-ideas) to the last exchange |
+
+### Where another program needs 10 % less
+
+From the [counts](docs/plans/port-comparison/counts-before-closing-round.md) of `199638a`.
+
+| Line | Go, least of the others | Why | What we did |
+| --- | --- | --- | --- |
+| S1max and S1, heads | 6,949, 1,931 instructions | Each head went through all rules | Pattern with gaps |
+| S1max, a read that finds nothing | 1.0, 0 for a request | The look at the idle server connection | Only after news from epoll |
+| S1, polls | 5.0, 1.8 for a request | Go's poller waits, the loop asks, the poller looks again | Nothing stays. The own wait saved 8 to 10 % here and cost 2 to 3 % in S2 |
+| S1 and S2, loop and scheduling | 4,172 and 18,900, 2,333 and 9,800 | The same | The same |
+| S2, polls | 17.9, 7.2 for a tunnel | The same | Nothing stays. With the own wait it was 15 and no gain |
+| S2, log | 13,300, 2,600 | `slog` finds the caller, boxes each value and escapes each string | The line is put together in one buffer (bundle) |
+| S2, token | 12,800, 2,200 | base64 of the whole token, 9,558 | The base64 of the fixed part is kept (bundle) |
+| S2, memory | 12,900, 2,900 | The runtime allocates and collects. A tunnel has a record, a setup and a token | 6 of the allocations go with the line, 2 with the token. The rest is the language |
+| S1max and S2, clocks | 614 and 6,500, 118 and 1,100 | Two readings for a request, for the limits. One for a whole turn would start a limit up to a turn early | Nothing |
+| S2, `ppoll` and `shutdown` | 2.0 and 2.0, 0 and 1.0 | They find a reset that came after the last event | Nothing, see above |
+| S2, `accept4` | 2.0, 1.0 | The second finds nobody | Nothing, 0.6 % at most |
+| S2, `setsockopt` | 6.0, 4.0 | Four for the keep-alive, one for `TCP_NODELAY` and one for the last ACK of the handshake | Nothing. About 0.2 % |
+| S3, `splice` | 4,169, 2,124 for a GiB | A pipe of 1 MiB has 256 pages. That is 15 segments of loopback, 955 KiB. Rust and Goose send the first part with the head. Go sends 4 KiB with it, so 66 KiB are left over | Nothing. In a small program with one thread, one round for a body cost no less CPU than two: medians 121 and 102 µs for each MiB |
+| S3, reads that find nothing | 1,987, 1,024 for a GiB | A goroutine reads before it waits | Nothing. A body of 1 MiB takes 100 µs, the read 0.2 |
+| S4, `epoll_ctl` | 227, 0 for a GiB | The loop asks for room only when a socket is full | Nothing, 0.1 % |
+| S5, program memory | 1,180, 582 bytes for a tunnel | About 512 are the record. The rest is what Go's runtime notes about its heap | Empty the pools after a burst (bundle) |
+| Without load, two cores | 73,047, 131 instructions a second | The watcher thread of the runtime | Nothing, 20 µs a second |
+
+### The review
+
+It found three faults, all in the new code. Each has a test now that failed before.
+
+- **The end behind a full batch.** Epoll gives at most 128 events at once. The end of an idle server
+  connection could still wait there, and the request got a 502. After a full batch the loop looks as before.
+- **An upload after the reply over TLS 1.2.** A write that was about to set its deadline could put that of
+  an older cut back, so its bytes still went out (TUNNEL-14). The reply is a cut like the others now.
+- **The zone of a client in the log line (bundle).** It names a network interface and may hold a quote. Such
+  a line goes through `slog`.
+
+`TestClientThatReadsAnotherAnswerFirst` failed in 18 of 48 runs, on the base as often as on the new
+programs. Its answer of 3 MiB did not always fit into the socket buffers. It has 2 MiB now, and 96 of 96 passed.
+
+### Ideas that are not from the pool
+
+They did not go in, by the rules of the round.
+
+- Write the lines of several closed tunnels with one call.
+- Set up tunnels with buffers smaller than 16 KiB.
+- Read the clock once for each turn of the loop. It would save about 90 ns of a request, but a limit would
+  start up to a turn too early.
