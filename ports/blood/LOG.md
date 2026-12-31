@@ -2129,3 +2129,188 @@ From an empty store, three builds of each in turn, on 8 cores of the shared Linu
 One unit test failed once in about 40 runs, with 0.0.25 as well: "both sockets of a long answer get their limits". It
 wanted at most the room of the client in hand. The proxy reads while it holds less than that, so the last
 read may come on top. The test now allows that read.
+
+## 31 December: the closing round
+
+The pool is closed, so each idea gets its last answer here. An answer that names a round stands as it was
+written there. Six ideas went to a race. Their programs start from the second program of the move.
+
+### Candidates
+
+Counted on the shared Linux host. Two runs of `callgrind` or one of `strace` with the same load each.
+
+| Name | Idea | Target | Counted |
+| --- | --- | --- | --- |
+| `setup` | Options from the listener, `accept4` tells the address, epoll tells of a failed connect, `close` sends the last end, no wait for another loop's accept, buffers go back at the end | S2 CPU | 42.6 system calls for a tunnel instead of 50.2, on two cores 40.1 instead of 52.6. 88,100 instructions instead of 103,900 |
+| `first` | A first read right after the accept | S2 CPU | 7.2 waits for a tunnel before, 5.3 now |
+| `asked` | No look at an idle server connection if the poller has watched it since | S1max | 2 `recvfrom` for a request, 3 before |
+| `wide` | Pipes of 1 MiB for bodies too, and the start of a body leaves with its head on a used connection as well | S3 CPU | 2.4 `splice` for an answer of 1 MiB, 4.2 before. 3.3 waits, 4.1 before. 2 `sendto` for an upload, 3 before |
+| `hand` | A loop that accepts a client hands it to one with at least two fewer | S4 on two cores | 16 tunnels at once, 25 times: the smaller part was 0 to 8 before, 5 in the middle, and is 7 or 8 now |
+| `lto` | Link-time optimisation over the whole program, `--lto full` | S1max, S2 CPU | 8,696 instructions for a request instead of 9,738, 96,500 for a tunnel instead of 102,400 |
+
+### Requests
+
+| Idea | From | Answer |
+| --- | --- | --- |
+| Status line, fields and body in one buffer and one call | One, Go | Had it |
+| Plain messages without the general parser | One and two, Go | Had it. `pattern` goes further |
+| Fields as offsets, one buffer for heads | One, Rust | Had it |
+| A bit for each known name, a bitmap for tokens, Date by hand | One, Blood | Had it, ours |
+| A silent connection stays registered | One, Blood | Had it, ours |
+| Direct system calls that cannot block | Two, Go | Had it, round three |
+| Everything on the main thread with one core | Two, Rust | Had it in effect, round three |
+| A profile of the lab's load | Two, Blood | Had it, ours |
+| A head in fewer passes, one call less | Two, Blood | Had it, ours |
+| Heads without the general formatter, Date once a second | Two, Rust | Had it |
+| One lazy timer, no two-way exchange without a body | Three, Rust | Had it in effect, round four |
+| One pass for a usual head | Three, Rust | Had it |
+| A runtime for each thread | One and three, Rust | Had it. Each loop is one |
+| The poller reports changes and not states | Three, Blood | Tried again on paper, not taken. See below |
+| Groups of 16 requests | Three, Blood | Tried without a gain: 1.005 |
+| Only spare buffers that take a whole read | Three, Blood | Tried without a gain: S2 CPU 0.985 with 1 inside, and S1max lost 2 % |
+| A look at the next connections | Three, Blood | Tried without a gain |
+| Plain requests move to a loop after four | Four, Go | Had it. Every connection lives in a loop |
+| A pattern with gaps, for requests and answers | Five, Rust | Had it since round six |
+| Equal field lines are not parsed again | Five, Blood | Had it. The pattern took its place |
+| All connections of a loop share the patterns | Goose two | Ruled out by a count. See below |
+| Wait in the own epoll set for 200 or 100 µs | Five, Go | Not for this language. Our loop has no runtime between it and epoll, so a wait costs one call and not three |
+| A plain first answer goes the short way too | Five, Go | Had it. The body of any plain answer takes the same way |
+| `io_uring` | Five, Rust | Not taken. Rust's toy gained nothing |
+| No look whether an idle server connection lives | Six, Blood, and Goose's trap | `asked`. Round six turned it down on a count of 1.7 % |
+| Head and content in one call, no receive that finds nothing | Goose one | Had it |
+| One pass over a field line, names as numbers | Goose one | Had it |
+
+### Bulk data
+
+| Idea | From | Answer |
+| --- | --- | --- |
+| Splice for tunnels and bodies | One, all | Had it |
+| Pipes of 256 and 512 KiB, the first of each loop | Two, Rust and Blood | Had it |
+| Pipes of 1 MiB for tunnels | Two, Go | Had it since round three |
+| Pipes of 1 MiB for bodies, as far as half of the user's 64 MiB | Goose two | `wide`. Ours take 48 MiB at most |
+| Half as many pipes, all of 1 MiB | Goose two | Not taken. Tunnels without a pipe copy |
+| 16 KiB with the first read | Two, Blood | Had it, ours |
+| The start of a body leaves with the head, splice at once | Three and four, Rust | Had it for a new connection only. `wide` does it for a used one too |
+| Fewer wake-ups between two loops, a pause before the wait | Four, Go and Blood | Tried without a gain |
+| Send only when the poller reports room | Four, Blood | Not taken. Bytes wait too long |
+| A busy loop hands tunnels to one that sleeps | Four, Blood | Had it, ours |
+| A client goes to a loop with at least two fewer | Goose two | `hand`. The older form, always the loop with the fewest, failed in rounds one and two |
+
+### Open tunnels
+
+| Idea | From | Answer |
+| --- | --- | --- |
+| No buffer for an idle tunnel, a small stock for each loop | One, all | Had it |
+| All tunnels in one loop, only the descriptors | Two, Go | Had it |
+| State exists only while it is used, a split record | Two to four, Goose two | Had it. A slot has 448 bytes at most |
+| Quiet tunnels rest in a table | Three and four, Rust | Had it in effect. Every tunnel is an entry of a table |
+| A small task for each tunnel | Three, Rust | Not for this design |
+| Memory of a burst goes back, `malloc_trim`, empty the pools | Two to four, Go and Rust | Tried again. S5 has 8.21 MiB in the control group, 8.11 without any spare buffer and 8.10 with `MALLOC_TRIM_THRESHOLD_=0`. Two runs of one program differ by 0.01, and 1.3 % is all there is |
+| Give the pages of the program file back | Three and four, Go | Not taken. It frees nothing |
+| One processor while it is enough | Three, Go | Not for this language |
+| Fewer globals for each thread | Goose one | Had it |
+
+### New tunnels and tokens
+
+| Idea | From | Answer |
+| --- | --- | --- |
+| A token from the fixed parts of the first | One, Go | Had it since round three |
+| AP-REQ by libkrb5, SPNEGO by hand | One, Rust | Had it |
+| A plain CONNECT without the general parser | One, Go | Had it. There is one parser, and it is short |
+| The token on the serving thread | One, Rust and Blood | Had it |
+| Fewer allocations, one watcher, options from the listener | Two, Go and Rust | `setup` |
+| `accept4` and no second wake-up | Two, Blood | `setup` |
+| A first read after the accept | Two, Blood | `first`. Round two raced it with other steps, before tokens came from the loop |
+| Accept on a worker thread | Two, Rust | Had it |
+| Tunnels and clients live in the loop from the accept on | Three, Go | Had it |
+| Closing log lines in one place | Three, Go | Had it. One call for each line |
+| The last ACK leaves with the first data | Three | Had it, against resets |
+| One timer that rings before all limits | Four, Rust | Had it in effect |
+| A new connection wakes one loop | Five, Blood | Tried without a gain |
+| `poll` before `accept` | Five, Rust | Had it in effect, round six |
+| One `getrandom` for subkey and sequence number | Five, Rust | Had it |
+| Accepted sockets inherit their options, `close` ends the last direction | Goose one and the last exchange | `setup` |
+| The ticket is prepared once, with the derived keys | Goose one | Had it. The library keeps the derived keys with its key. The encryption takes 1.3 to 1.6 µs of the 187 µs of a tunnel, so an own one could gain 0.8 % at best and would support fewer types |
+
+### Slow clients, start and build
+
+| Idea | From | Answer |
+| --- | --- | --- |
+| Room of 64 KiB that follows the client | Five, Blood | Had it, ours |
+| The receive buffer of the server is held | Six, Rust | Had it since the last exchange |
+| Room of 32 KiB, larger steps, late growth, forget after each body | Six, Rust, and Goose two | Not taken. Each cost Rust more than it gave |
+| Ask the socket once after 256 KiB | Six, Go | Not needed. A quick client loses our bound by itself |
+| `TCP_NOTSENT_LOWAT` of 128 KiB for everyone | Goose one | Ours is smaller and goes away |
+| `TCP_WINDOW_CLAMP`, a smaller receive buffer | Goose one | Not taken, given up by Goose |
+| No Multipath TCP | One, Go | Never had it |
+| Random bytes from the kernel | Two, Rust | Had it |
+| The key of the password from OpenSSL, single steps of SHA-1 | Five and six | Had it, ours |
+| The key that proves the login opens the reply | Six, Go | Had it. One derivation for a start |
+| PBKDF2 and AES from OpenSSL's public API | Four, Blood | Dropped in round four, `key` took its place |
+| Loops before other tasks, fewer libraries | Six, Blood | Tried without a gain |
+| Whole-program optimisation at link time | One, Rust | `lto`. Never tried in this form. Round one raced `thin` |
+| Optimisation level 3 | One and Goose two | Had it. It is what a release build of 0.0.28 does, to the last byte |
+| Conventions as types | Six | Had it |
+
+### Two ideas that stay out
+
+**The poller reports changes.** Round three measured 1.018 [1.003, 1.025] for S1max. That form took a read
+that came back short for the end of what the socket holds. Round four showed that it is not: a read also ends
+at an urgent mark, with bytes behind it. A loop that hears of each change only once would forget them.
+The kernel can tell about such a mark, but the poller of `std` cannot ask for it. To ask again after each
+short read costs the call that the idea saves. With states the next wait reports those bytes.
+
+**Patterns for a whole loop.** With 64 connections in turn a request has 33.7 misses in the first cache, and
+1 connection has almost none. At most 17 of them belong to comparing and copying heads. All are found in the
+second cache, so they take 70 ns at most of the 6 µs of a request, without counting that the processor
+fetches such rows ahead. A new connection would save one or two parsed heads. No scenario counts that.
+
+### The counts of the four programs
+
+The page counts `d9b00dae` with 0.0.25. These are the lines where another program needs at least 10 % less.
+The two steps of the move had already taken the cleared bytes and two calls of a tunnel. Our numbers behind
+an answer come from own loads, so they compare with each other and not with the page.
+
+| Line | Blood, least | Why | What we did |
+| --- | --- | --- | --- |
+| S1max instructions, S1 too | 7,801, 5,083 | The loop, the lending of buffers, clocks and the glue around calls. Our heads take the fewest of all four | `lto` takes 1,040 of them away. `asked` saves one call more |
+| Loop, S1max | 3,326, 957 | Each event runs through the general steps of a session, 732 instructions in one function | `lto` |
+| Loop, S1 | 5,018, 2,333 | Before and after a wait the runtime gives its worker away and takes it back. The code is in `std` | Written down for the report |
+| Around the calls, S1max and S1 | 983, 247 | One call more, and each goes through a check of `std` for blocking | `asked`, `lto` |
+| Clocks, S1max and S1 | 462, 118 | Each request sets its limits anew, in a heap | Nothing. It is 1 % of the CPU of a request at best |
+| Memory, S1max and S1 | 728, 17 | Four buffers are lent for a turn and given back, so an idle connection holds none | `lto`. Buffers that stay would cost memory in S5 and S6 |
+| Bodies | 274, 0 | One copy into the outgoing buffer, so head and body leave together | Nothing. Goose has 156 |
+| Bytes cleared | 300 to 94,000, 0 | `Poll.wait` cleared 8 KiB for each wait | Gone with 0.0.28 |
+| Bytes copied, S2 | 31,000, 0 | A spare buffer that is too small for a read moves when it grows | `setup`: fewer buffers are new and small |
+| S2 instructions | 95,500, 51,600 | Memory, loop and heads, see below | `setup`, `first`, `lto` |
+| Crypto, S2 | 22,300, 13,600 | The plain SHA-1 of `libk5crypto`. Go has its own | Nothing. It is 1.6 µs of 187 at most, and own code would support fewer types |
+| Loop, S2 | 23,900, 9,800 | More waits, and the general steps | `first` saves 1.9 waits for a tunnel |
+| Memory, S2 | 19,400, 2,900 | A request that ended inside its turn freed its buffers, and the next one took new ones | `setup` keeps them |
+| Token, S2 | 6,100, 2,200 | The ASN.1 is written octet by octet, backwards | Nothing. It is 0.3 % of a tunnel. Written down for the report |
+| Heads, S2 | 6,800, 3,000 | A CONNECT takes the parser for all requests, with every check | Nothing. A second parser is a second place for a fault |
+| Log, S2 | 3,000, 2,600 | Not looked into | Nothing. 400 instructions are 0.1 % of a tunnel |
+| Clocks, S2 | 2,800, 1,100 | A new limit for each step of the set-up | Nothing. Each step has its own rule |
+| Calls around, S2 | 7,700, 2,700 | More calls | `setup`, `first` |
+| `recvfrom`, S1max and S1 | 3, 2 | A look at the idle server connection before it is used again | `asked` |
+| `setsockopt`, S2 | 9, 4 | Every client got four options of its own | `setup`: 5 |
+| `epoll_ctl`, S2 | 4, 2 | Each side changes its interest once: the server after its connect, the client after its end | Nothing. Two calls are 0.3 % of a tunnel, and with states an unwanted interest would wake the loop again and again |
+| `shutdown`, `getsockopt`, `fcntl`, `getpeername`, S2 | 5, 1 | Asked for what the kernel had told already | `setup`: 1 |
+| `getrandom`, S2 | 2, 1 | The library asks for its own bytes, beside the subkey | Nothing. The bytes belong to the encryption of the library |
+| `epoll_wait`, S2 | 8.26, 7.19 | One wait before the first read | `first` |
+| `accept4` and `futex` on two cores, S2 | 1.92 and 2.70, 1.00 and 0 | Every loop wakes for a client. All wanted the lock around the accept, and each but one slept for it | `setup`: a loop that finds the lock taken goes on. 1.3 and 0 |
+| `madvise` on two cores, S2 | 0.70, 0 | The allocator of a second loop gave each freed buffer back to the system | `setup`: 0 |
+| `splice`, S3 | 4,118, 2,094 | Bodies got pipes of 512 KiB | `wide` |
+| `sendto`, S3 up | 3,073, 2,048 | On a used connection the head went out alone, and the start of the body behind it | `wide`: 2 for an upload |
+| `epoll_wait`, S3 | 342, 154 | A body needs two rounds with 512 KiB | `wide` |
+| `epoll_wait` and `epoll_ctl` on two cores, S4 | 303 and 235, 16 and 0 | One loop has more tunnels than the other. The emptier one runs dry and waits, and takes over tunnels | `hand`: 381 and 370 waits for a GiB instead of 553 and 466, 19 and 15 `epoll_ctl` instead of 59 and 31 |
+| Program memory of an idle tunnel | 881 and 811, 582 | A slot has 448 bytes, and the spare buffers of the loop are 100 for each tunnel. The rest is names, limits and pages in part use | Nothing. Without spare buffers S5 has 1.2 % less. The kernel holds 5,700 bytes for the same tunnel |
+| Instructions without load | 1,751 a second, 134 | One look at the limits each second | Nothing. It is 0.0001 % of a core |
+
+### For the report
+
+Ideas that are not in the pool, so they are not built:
+
+- Write a token front to back. All its lengths are known after the first one, since only the time, the
+  numbers and the encrypted part change.
+- Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
+- A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
