@@ -409,7 +409,7 @@ changes and framing conflicts.
 | `room` | how much waits in a socket for a slow reader |
 | `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |
-| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5, and the key of the password) |
+| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5, the key of the password, and the encryption of tokens for the AES types) |
 
 Every Kerberos call that needs the KDC happens on the one thread in `auth::queue`. So logins cannot
 overlap, and no worker thread waits for the KDC. That thread lends its tickets to the workers, which
