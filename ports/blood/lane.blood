@@ -42,7 +42,7 @@ pub shareable extern service Sockets {
     fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
     fn poll(mut one: Polled, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
-    fn peer(fd: i32, @ptr mut addr: [u8], mut len: AddrLen) -> i32 = "getpeername";
+    fn accept(fd: i32, @ptr mut addr: [u8], mut len: AddrLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
     fn clock(id: i32, mut at: TimeSpec) -> i32 = "clock_gettime";
 }
 
@@ -53,6 +53,7 @@ const SOL_SOCKET: i32 = 1
 const SO_KEEPALIVE: i32 = 9
 const SO_LINGER: i32 = 13
 const IPPROTO_TCP: i32 = 6
+const TCP_NODELAY: i32 = 1
 const TCP_KEEPIDLE: i32 = 4
 const TCP_KEEPINTVL: i32 = 5
 const TCP_INFO: i32 = 11
@@ -72,6 +73,10 @@ const EINTR: i32 = 4
 
 /// O_NONBLOCK with O_CLOEXEC.
 const PIPE_FLAGS: i32 = 0o4000 | 0o2000000
+/// SOCK_NONBLOCK with SOCK_CLOEXEC.
+const ACCEPT_FLAGS: i32 = 0o4000 | 0o2000000
+/// The size of a sockaddr_storage.
+const SOCKADDR_SIZE: u64 = 128
 const F_SETPIPE_SZ: i32 = 1031
 const F_GETPIPE_SZ: i32 = 1032
 /// SPLICE_F_MOVE with SPLICE_F_NONBLOCK.
@@ -164,27 +169,34 @@ pub struct NameAsk {
 struct Backoff {
     retry_at: u64 = 0
     delay: u64 = 0
+    /// A client brought the options of the listener, so all later ones do.
+    inherited: bool = false
 }
 
 @derive(Copy)
 enum Accepted {
-    Client { fd: i32 }
+    Client { fd: i32, peer: std.sys.SocketAddr }
     Nobody
     Wait { until: u64 }
     Failed { kind: std.sys.IoKind, delay: u64 }
 }
 
-fn Backoff.accept(mut b: Backoff, listener: i32, now: u64) -> Accepted needs { std.sys.Net } {
+fn Backoff.accept(mut b: Backoff, listener: i32, keepalive: u64, now: u64) -> Accepted needs { Sockets } {
     if b.retry_at > now { return .Wait(b.retry_at) }
-    let f = std.os.from_raw(listener)
-    let accepted = try std.sys.Net.accept_nonblocking(f)
-    let _ = std.os.into_raw(move f)
-    match move accepted {
+    let addr = std.bytes.Bytes.zeroed(SOCKADDR_SIZE)
+    let len = AddrLen { value: SOCKADDR_SIZE.to_u32() }
+    match try Sockets.accept(listener, mut addr.slice_mut(0, SOCKADDR_SIZE), mut len, ACCEPT_FLAGS) {
         .Ok(fd) => {
             b.delay = 0
-            .Client(std.os.into_raw(move fd))
+            if !b.inherited {
+                b.inherited = sends_at_once(fd)
+                if !b.inherited { prepare(fd, keepalive) }
+            }
+            .Client { fd, peer: peer_address(addr.view_of()) }
         },
-        .Err(e) => {
+        .Err(errno) => {
+            if errno.code == EINTR { return .Nobody }
+            let e = std.sys.io_of(errno.code, "")
             if e.kind is .WouldBlock { return .Nobody }
             b.delay = if b.delay == 0 { RETRY_FIRST } else { std.num.min(b.delay * 2, SECOND) }
             b.retry_at = now + b.delay
@@ -503,18 +515,48 @@ struct Due {
 
 const SPARES: u64 = 16
 const LARGEST_SPARE: u64 = 4 * READ_SIZE
+/// One turn reads into two buffers at most.
+const ROOMY_SPARES: u64 = 4
 
-struct Spares { held: Vec<std.bytes.Bytes> }
+/// A buffer that grows for a read copies what it held before, so reads get those with room for a whole one.
+struct Spares { held: Vec<std.bytes.Bytes> = [], roomy: Vec<std.bytes.Bytes> = [] }
 
 fn Spares.lend(mut p: Spares, mut b: std.bytes.Bytes) {
     if b.cap() != 0 { return }
     if (try p.held.pop()).ok() is .Some(spare) { b = spare }
 }
 
+fn Spares.lend_to_read(mut p: Spares, mut b: std.bytes.Bytes) {
+    if b.cap() != 0 { return }
+    b = (try p.roomy.pop()).ok() ?? std.bytes.Bytes.with_capacity(READ_SIZE)
+}
+
 fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
     if !b.is_empty() || b.cap() == 0 { return }
     let old = std.mem.replace(mut b, std.bytes.Bytes.new())
-    if p.held.len() < SPARES && old.cap() <= LARGEST_SPARE { p.held.push(old) }
+    if old.cap() < READ_SIZE {
+        if p.held.len() < SPARES { p.held.push(old) }
+    } else if p.roomy.len() < ROOMY_SPARES && old.cap() <= LARGEST_SPARE { p.roomy.push(old) }
+}
+
+/// A few bytes that wait for more, such as half a head, do not hold a large buffer.
+fn Spares.take_back_read(mut p: Spares, mut b: std.bytes.Bytes) {
+    if !b.is_empty() && b.len() <= HEAD_READ && b.cap() >= READ_SIZE {
+        let few = std.bytes.Bytes.with_capacity(b.len())
+        few.push_bytes(b.view_of())
+        let old = std.mem.replace(mut b, few)
+        old.clear()
+        p.take_back(mut old)
+        return
+    }
+    p.take_back(mut b)
+}
+
+fn Spares.strip(mut p: Spares, mut w: Wire) {
+    w.rx.clear()
+    w.tx.clear()
+    p.take_back(mut w.rx)
+    p.take_back(mut w.tx)
 }
 
 const PIPES: u64 = 64
@@ -626,12 +668,13 @@ struct Lane {
     stopping: bool
     accepting: bool
     accept_at: u64
+    patient_until: u64 = 0
 }
 
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
-        timers: std.BinaryHeap.new(), spares: Spares { held: [] }, pipes: Pipes { empty: [], open: 0 }, load: Load {}
+        timers: std.BinaryHeap.new(), spares: Spares {}, pipes: Pipes { empty: [], open: 0 }, load: Load {}
         serial: 1, stopping: false, accepting: false, accept_at: NEVER
     }
 }
@@ -882,6 +925,8 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
     l.slots[slot].is_live() && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
 }
 
+const SO_SOON: u64 = MILLISECOND / 10
+
 /// Whether another client may wait.
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -894,14 +939,14 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         return false
     }
     let .Some(place) = hub.take_place() else { return false }
-    let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
-    if outcome is .Client(fd) {
-        l.admit(hub, fd, now, place)
+    let outcome = l.next_client(hub, now)
+    if outcome is .Client { fd, peer } {
+        l.admit(hub, fd, peer, now, place)
         return true
     }
     hub.give_back(place)
     match outcome {
-        .Client(_) | .Nobody => (),
+        .Client { .. } | .Nobody => (),
         .Wait(until) => l.pause_accepting(hub, until),
         .Failed { kind, delay } => {
             Log.event(.Error, "accept error", [attr("error", io_text(kind)), attr("retry_in", show_duration(delay.to_i64()))])
@@ -909,6 +954,16 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         },
     }
     false
+}
+
+/// Whoever holds the lock takes this client, and the poller reports the next one again. If the lock is
+/// taken a second time so soon, its holder may wait for a processor, and to sleep beats asking again.
+fn Lane.next_client(mut l: Lane, hub: Hub, now: u64) -> Accepted needs { Sockets } {
+    if now < l.patient_until { return hub.backoff.with { mut b => b.accept(hub.listener, hub.config.keepalive, now) } }
+    let tried = hub.backoff.try_with { mut b => b.accept(hub.listener, hub.config.keepalive, now) }
+    if tried is .Some(outcome) { return outcome }
+    l.patient_until = now + SO_SOON
+    .Nobody
 }
 
 fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {
@@ -947,9 +1002,8 @@ fn Lane.promote(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool {
     true
 }
 
-fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, now: u64, move place: Place)
+fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64, move place: Place)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let peer = peer_of(fd)
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
     Log.event(.Debug, "new client", [attr("client_addr", peer.text())])
@@ -1000,7 +1054,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
-            l.connected(hub, i, now)
+            l.connected(hub, i, can_read, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
             l.slots[i].session.server_sent(now)
             l.slots[i].session.progress(now)
@@ -1021,7 +1075,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
             return n > 0
         }
     }
-    l.spares.lend(mut l.slots[i].session.client.rx)
+    l.spares.lend_to_read(mut l.slots[i].session.client.rx)
     let most = if l.slots[i].session.phase is .Head { HEAD_READ } else { READ_SIZE }
     read_some(mut l.slots[i].session.client, most)
 }
@@ -1035,7 +1089,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
             return n > 0
         }
     }
-    l.spares.lend(mut l.slots[i].session.server.rx)
+    l.spares.lend_to_read(mut l.slots[i].session.server.rx)
     read_some(mut l.slots[i].session.server, if l.slots[i].session.awaits_head() { HEAD_READ } else { READ_SIZE })
 }
 
@@ -1093,10 +1147,14 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             if !asked && !up_held && !down_held && (!(up || down) || l.slots[i].session.is_settled()) { break }
         }
     }
-    l.spares.take_back(mut l.slots[i].session.client.rx)
+    l.spares.take_back_read(mut l.slots[i].session.client.rx)
     l.spares.take_back(mut l.slots[i].session.client.tx)
-    l.spares.take_back(mut l.slots[i].session.server.rx)
+    l.spares.take_back_read(mut l.slots[i].session.server.rx)
     l.spares.take_back(mut l.slots[i].session.server.tx)
+    if l.slots[i].session.has_parked() {
+        l.spares.take_back_read(mut l.slots[i].session.work[0].parked[0].rx)
+        l.spares.take_back(mut l.slots[i].session.work[0].parked[0].tx)
+    }
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
     if l.watch(i) { l.arm(hub, i) } else { l.close(hub, i, true) }
@@ -1164,6 +1222,8 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
     l.pipes.drop(mut session.server)
     let down = session.client.passed
     let up = session.server.passed
+    l.spares.strip(mut session.client)
+    l.spares.strip(mut session.server)
     close_wire(session.client)
     close_wire(session.server)
     if !(session.ending is .Open) {
@@ -1332,10 +1392,16 @@ fn connect_quietly(to: std.sys.SocketAddr) -> std.os.TcpConnectStart needs { std
     .InProgress { fd: std.os.from_raw(fd) }
 }
 
-fn Lane.connected(mut l: Lane, hub: Hub, i: u64, now: u64)
+/// The poller reports a failed attempt as readable too.
+fn Lane.connected(mut l: Lane, hub: Hub, i: u64, may_have_failed: bool, now: u64)
     needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
     if l.slots[i].session.server.tls != 0 {
         l.shake(hub, i, now)
+        return
+    }
+    if !may_have_failed {
+        send_at_once(l.slots[i].session.server.fd)
+        l.tcp_open(hub, i, now)
         return
     }
     let f = std.os.from_raw(l.slots[i].session.server.fd)
@@ -1386,10 +1452,7 @@ fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, no
 }
 
 fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
-    if hub.config.keepalive > 0 {
-        set_keepalive(l.slots[i].session.client.fd, hub.config.keepalive)
-        set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive)
-    }
+    set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive)
     l.slots[i].session.work[0].dialing = []
     l.slots[i].session.server_ready(hub.config, now)
 }
@@ -1671,7 +1734,28 @@ fn close_wire(move w: Wire) needs { std.sys.Net, OpenSsl } {
 
 fn close_raw(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
 
+/// A client connection takes over what is set on its listener, which saves a call for each option.
+/// Clients that connect before that are the first in the queue, and `Backoff.accept` prepares them.
+pub fn prepare_listener(listener: std.os.Fd, keepalive: u64) needs { Sockets } { prepare(listener.borrow().raw_fd(), keepalive) }
+
+/// The option that `sends_at_once` asks for comes last, so a client that has it has them all.
+fn prepare(fd: i32, keepalive: u64) needs { Sockets } {
+    set_keepalive(fd, keepalive)
+    send_at_once(fd)
+}
+
+fn sends_at_once(fd: i32) -> bool needs { Sockets } {
+    let found = std.bytes.Bytes.zeroed(4)
+    let len = AddrLen { value: 4 }
+    Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NODELAY, mut found.slice_mut(0, 4), mut len) == 0 && std.bytes.load_u32_le(found.view_of(), 0) != 0
+}
+
+fn send_at_once(fd: i32) needs { Sockets } {
+    let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_NODELAY, IntOption { value: 1 }, 4)
+}
+
 fn set_keepalive(fd: i32, period: u64) needs { Sockets } {
+    if period == 0 { return }
     let seconds = IntOption { value: std.num.clamp((period + SECOND - 1) / SECOND, 1, 32767).to_i32() }
     let _ = Sockets.set_int(fd, SOL_SOCKET, SO_KEEPALIVE, IntOption { value: 1 }, 4)
     let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_KEEPIDLE, seconds, 4)
@@ -1679,12 +1763,7 @@ fn set_keepalive(fd: i32, period: u64) needs { Sockets } {
 }
 
 /// An IPv4 client of an IPv6 socket is shown as IPv4.
-fn peer_of(fd: i32) -> std.sys.SocketAddr needs { Sockets } {
-    let raw = std.bytes.Bytes.zeroed(128)
-    let len = AddrLen { value: 128 }
-    let rc = Sockets.peer(fd, mut raw.slice_mut(0, 128), mut len)
-    if rc != 0 { return std.sys.SocketAddr.unspecified(0) }
-    let b = raw.view_of()
+fn peer_address(b: [u8]) -> std.sys.SocketAddr {
     let port = std.bytes.load_u16_be(b, 2)
     if std.bytes.load_u16_le(b, 0) == 2 {
         return std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(b, 4)), port)
