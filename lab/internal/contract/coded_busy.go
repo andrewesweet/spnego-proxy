@@ -21,7 +21,7 @@ const (
 	busyTol = 3 * time.Second
 )
 
-func busyShare() (int, error) {
+func busyShare(least int) (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return 0, notMeasured("a loopback connection: %w", err)
@@ -51,7 +51,7 @@ func busyShare() (int, error) {
 		}
 		best = min(best, time.Since(start)/transfers)
 	}
-	return max(5, int(best*busyTunnels*2*7/10/time.Millisecond)), nil
+	return max(least, int(best*busyTunnels*2*7/10/time.Millisecond)), nil
 }
 
 type busyPair struct {
@@ -76,9 +76,9 @@ func (b *busyPair) close() {
 	_ = b.kdc.Stop()
 }
 
-func startBusyPair(ctx context.Context, cc *CaseContext, flags ...string) (*busyPair, error) {
+func startBusyPair(ctx context.Context, cc *CaseContext, least int, flags ...string) (*busyPair, error) {
 	b := &busyPair{quit: make(chan struct{})}
-	share, err := busyShare()
+	share, err := busyShare(least)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +162,7 @@ func (b *busyPair) pester(tunnels []*busyTunnel) {
 
 func runPtRuleTunnel16Busy(ctx context.Context, cc *CaseContext) error {
 	const T = 2 * time.Second
-	b, err := startBusyPair(ctx, cc, "-idle-timeout", T.String())
+	b, err := startBusyPair(ctx, cc, 5, "-idle-timeout", T.String())
 	if err != nil {
 		return err
 	}
@@ -234,7 +234,7 @@ func quietEnd(t *tunnel, limit time.Duration) (time.Duration, error) {
 
 func runPtRuleTunnel17Busy(ctx context.Context, cc *CaseContext) error {
 	const D = 2 * time.Second
-	b, err := startBusyPair(ctx, cc, "-drain-timeout", D.String())
+	b, err := startBusyPair(ctx, cc, 10, "-drain-timeout", D.String())
 	if err != nil {
 		return err
 	}
