@@ -151,7 +151,7 @@ fn reply_data(reply: const u8[:]) -> krb::Data {
 // Logs in with the password. A new TGT goes into the hub.
 fn login(h: shared::Hub&) -> Got {
     var client: u64 = 0;
-    var code = principal(config::v.user, config::v.realm, client);
+    var code = principal(blob::text(config::v.user), blob::text(config::v.realm), client);
     if code != 0 { local(code); return Got.Refused; }
     defer krb::krb5_free_principal(ctx, client);
     var opt: u64 = 0;
@@ -381,7 +381,7 @@ fn service(h: shared::Hub&) -> Got {
         let sent = exchange(h, request, realm, false, false, false, reply);
         if sent != Got.Ticket { return sent; }
         let answer = judge(reply);
-        let home = ffi::bytes(realm.data, realm.length) == config::v.realm;
+        let home = ffi::bytes(realm.data, realm.length) == blob::text(config::v.realm);
         if home && (answer == 20 || answer == 32) {
             shared::with(h) { h.state.tgt.held = false; };
             return Got.Refused;
@@ -429,12 +429,13 @@ fn grant(h: shared::Hub&, creds: krb::Creds&) -> Got {
 fn service_name() -> u8[>..], u8[>..] {
     var name:  u8[>..] = [];
     var realm: u8[>..] = [];
-    let given, own, explicit = split_once(config::v.spn, '@');
+    let spn = blob::text(config::v.spn);
+    let given, own, explicit = split_once(spn, '@');
     name.append(given);
     if explicit { realm.append(own); }
     let slash = position(given, '/');
     if realm.len == 0 && slash >= 0 { realm.append(krb::realm_of(ctx, given[slash + 1..])); }
-    if realm.len == 0 { realm.append(config::v.realm); }
+    if realm.len == 0 { realm.append(blob::text(config::v.realm)); }
     return name, realm;
 }
 

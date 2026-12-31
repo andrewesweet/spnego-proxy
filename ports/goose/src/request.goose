@@ -72,7 +72,7 @@ fn note_target(r: const http::Request&) {
     var name: u8[..256] = [];
     for c in bare[..min(bare.len, 255)] { name.push(http::lower(c)); }
     blob::refill(conn::cur.host, name);
-    conn::cur.port = if port < 0 { 80 } else { port };
+    conn::cur.port = (if port < 0 { 80 } else { port }) as! i32;
 }
 
 fn log_client(level: const u8[:], message: const u8[:]) {
@@ -104,7 +104,7 @@ fn log_bypass(pattern: const u8[:]) {
 
 // ---- requests like the last one
 
-struct Shape { form: pattern::Form, r: http::Request, host: u8[..256], port: i64, direct: bool }
+struct Shape { form: pattern::Form, r: http::Request, host: u8[..256], port: i32, direct: bool }
 
 // Connections share these, so that they cost the same for a thousand as for one.
 const SHAPES = 16;

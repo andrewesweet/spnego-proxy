@@ -489,6 +489,47 @@ def guests(work, use):
     print(f"  a late loop refuses its guest after {took:.1f} s, serves none after the signal, and a lost one gives the place back")
 
 
+def places(work, use):
+    """A loop fails between two states of one client. Then the places are as many as before."""
+    kdc, up = Kdc(work), Upstream()
+    trigger = work / "trigger"
+    for spot in ("sent", "new", "given", "taken"):
+        p = Proxy(use["places"], kdc, up, "-max-conns", "1", loops=2, env={"PLANT": str(trigger)})
+        plant = Path(f"{trigger}{spot}")
+        if spot == "taken":
+            kept = p.client()
+            assert p.get(c=kept)[0] == 200
+            c = p.client()
+            time.sleep(0.2)
+            plant.touch()
+            kept.close()
+            assert ending(c)[1] == "reset", spot
+        elif spot == "given":
+            c = p.client()
+            assert p.get(c=c)[0] == 200
+            plant.touch()
+            c.close()
+        else:
+            plant.touch()
+            c = p.client()
+            if spot == "sent":
+                assert p.get(c=c)[0] == 200, "a guest is not served after the loss of the loop that sent it"
+                c.close()
+            else:
+                assert ending(c)[1] == "reset", spot
+        until("a lost loop", lambda: len(p.said(LOST)) == 1)
+        assert not plant.exists()
+        kept = p.client()
+        first = p.get(c=kept)[0]
+        begin = time.monotonic()
+        second = answer(p.client())[0]
+        took = time.monotonic() - begin
+        assert (first, second) == (200, 503) and took > 2.9, f"{spot}: one place gave {first} and {second} after {took:.1f} s"
+        kept.close()
+        p.stop()
+    print("  lost while a guest is sent, a client is new, a place is given back and one is taken: one place stays one")
+
+
 def spread(work, use):
     """epoll wakes the same one of two sleeping loops each time, so without help it gets all clients."""
     kdc = Kdc(work)
@@ -505,7 +546,7 @@ def spread(work, use):
         return found
 
     def check(name, clients):
-        until(f"an even spread of {name}: {shares()}", lambda: sum(shares()) == 2 * clients and abs(shares()[0] - shares()[1]) <= 4)
+        until(f"an even spread of {name}: {shares()}", lambda: sum(shares()) == 2 * clients and abs(shares()[0] - shares()[1]) <= 2)
 
     until("two loops", lambda: shares() == [0, 0])
     tunnels, home = [], []
@@ -1731,7 +1772,7 @@ def adoption_of_login(work, use):
 
 
 lab.run({
-    "slow-client": slow_client, "stalled": stalled, "guests": guests, "spread": spread, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal,
+    "slow-client": slow_client, "stalled": stalled, "guests": guests, "spread": spread, "places": places, "late-reader": late_reader, "referral": referral, "broken-refusal": broken_refusal,
     "quick-close": quick_close, "slow-answer": slow_answer, "two-connections": two_connections,
     "early-data": early_data, "terminal": terminal, "rejection": rejection, "burst": burst, "close": close,
     "grant": grant, "discovery": discovery, "idle": idle, "half-close": half_close, "record": record,

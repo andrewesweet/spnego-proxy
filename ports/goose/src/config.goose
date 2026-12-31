@@ -2,6 +2,7 @@
 // the flag package of Go, because they are a part of the contract.
 import std;
 import os;
+import blob;
 namespace config;
 
 const SECOND = 1000000000;
@@ -43,15 +44,16 @@ let FLAGS: Flag[>..] = [
     Flag { "x-forwarded-for", Kind.Switch, "add X-Forwarded-For, -Proto and -Host on the upstream route", "" },
 ];
 
+// The texts are in the C heap, because each thread copies all of this.
 struct Values {
-    addr:           u8[..1024],
-    proxy:          u8[..1024],
-    spn:            u8[..1024],
-    user:           u8[..1024],
-    realm:          u8[..1024],
-    config:         u8[..4096],
-    password_file:  u8[..4096],
-    upstream_ca:    u8[..4096],
+    addr:           blob::Blob,
+    proxy:          blob::Blob,
+    spn:            blob::Blob,
+    user:           blob::Blob,
+    realm:          blob::Blob,
+    config:         blob::Blob,
+    password_file:  blob::Blob,
+    upstream_ca:    blob::Blob,
     cb_threshold:   i64,
     max_conns:      i64,
     password_tries: i64,
@@ -73,7 +75,6 @@ struct Values {
 }
 
 var v = Values {
-    addr:           "127.0.0.1:8080",
     cb_threshold:   3,
     max_conns:      512,
     password_tries: 4,
@@ -217,17 +218,17 @@ fn store_text(name: const u8[:], value: const u8[:]) -> bool {
     if name == "connect-ports" { connect_ports = str(value); return true; }
     if name == "config" || name == "password-file" || name == "upstream-ca" {
         if value.len > 4095 { return false; }
-        if name == "config" { v.config = value; }
-        else if name == "password-file" { v.password_file = value; }
-        else { v.upstream_ca = value; }
+        if name == "config" { blob::set(v.config, value); }
+        else if name == "password-file" { blob::set(v.password_file, value); }
+        else { blob::set(v.upstream_ca, value); }
         return true;
     }
     if value.len > 1023 { return false; }
-    if name == "addr" { v.addr = value; }
-    else if name == "proxy" { v.proxy = value; }
-    else if name == "spn" { v.spn = value; }
-    else if name == "user" { v.user = value; }
-    else { v.realm = value; }
+    if name == "addr" { blob::set(v.addr, value); }
+    else if name == "proxy" { blob::set(v.proxy, value); }
+    else if name == "spn" { blob::set(v.spn, value); }
+    else if name == "user" { blob::set(v.user, value); }
+    else { blob::set(v.realm, value); }
     return true;
 }
 

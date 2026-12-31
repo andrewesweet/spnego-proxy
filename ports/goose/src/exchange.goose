@@ -85,7 +85,7 @@ fn log_response(level: const u8[:], message: const u8[:], error: const u8[:]) {
     log::text("error", error);
     log::text("error_type", "http_protocol_error");
     log::text("client_addr", conn::address());
-    if !conn::cur.direct { log::text("upstream_addr", config::v.proxy); }
+    if !conn::cur.direct { log::text("upstream_addr", blob::text(config::v.proxy)); }
     log::end();
 }
 
@@ -483,7 +483,7 @@ fn log_dial(c: answer::Cause) {
         log::text("target", str(conn::host(), ":", conn::cur.port));
         log::text("path", if conn::cur.method == http::Method.Connect { "CONNECT" } else { "HTTP" });
     } else {
-        log::text("upstream_addr", config::v.proxy);
+        log::text("upstream_addr", blob::text(config::v.proxy));
     }
     log::end();
 }
@@ -493,7 +493,7 @@ fn log_token(c: answer::Cause) {
     log::text("error", ticket::detail);
     log::text("error_type", answer::text(c).error);
     log::text("client_addr", conn::address());
-    log::text("upstream_addr", config::v.proxy);
+    log::text("upstream_addr", blob::text(config::v.proxy));
     log::text("method", conn::cur.name);
     log::text("host", conn::host());
     log::end();
@@ -505,7 +505,7 @@ fn log_forward(c: answer::Cause) {
     log::text("error_type", answer::text(c).error);
     log::text("from", conn::address());
     if conn::cur.direct { log::text("to", str(conn::host(), ":", conn::cur.port)); }
-    else { log::text("to", config::v.proxy); }
+    else { log::text("to", blob::text(config::v.proxy)); }
     log::end();
 }
 

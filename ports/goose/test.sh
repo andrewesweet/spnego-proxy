@@ -67,6 +67,7 @@ planted() {
 	adoption-of-login) echo login login-locked ;;
 	refusal) echo login ;;
 	guests) echo guest-late guest-lost ;;
+	places) echo places ;;
 	quick-close) echo pause ;;
 	esac
 }
@@ -134,10 +135,13 @@ left-key      live secrets parts of the derived key are in memory
 left-password live secrets the password is in memory 1 times
 open-refusal  live refusal assert ("Connection: close" in fields) != stays
 crowd         live spread an even spread of tunnels:
+near-even     live spread an even spread of tunnels:
 lost-count    live spread an even spread of tunnels beside older ones:
 lost-guest    live spread TimeoutError
 lost-turn     live spread many clients for few places:
 lost-place    live adoption bads = [p.connect("burst.test:443") for _ in range(3)]
+left-open     live places timed out
+unwoken       live places timed out
 lost-mutex    live adoption-of-login assert [answer(c)[0] for c in clients] == [503] * 3
 no-hold       live slow-answer for a slow client:
 hold-always   live slow-answer for a client that was quick:

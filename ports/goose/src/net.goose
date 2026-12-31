@@ -9,15 +9,18 @@ import tls;
 namespace net;
 
 const WIRE = 65536;
+const FIRST = 16384;
 // The bytes that wait in the kernel for a slow client, beside those under way to it.
 const UNSENT = 131072;
 // A receive buffer that was held has seen its fastest round trip and would not grow by
 // itself. It goes on from this size.
 const GROWN = 1048576;
 // The bytes of the last receive. They are used or kept before the next one.
-// Each new thread gets a copy of every global, so only a loop makes room for them.
+// Each new thread gets a copy of every global, so only a loop makes room for them. Most
+// loops never fill the first part, and one that does gets the rest.
 var wire: u8[>..<] = [];
-fn make_room() { wire.resize(WIRE, 0); }
+fn make_room() { wire.resize(FIRST, 0); }
+fn widen() { wire.resize(WIRE, 0); }
 // Counts the times that this loop has asked epoll.
 var turn: i32 = 1;
 // Monotonic nanoseconds at the start of the running step.
@@ -43,7 +46,7 @@ struct Sock {
     out:      blob::Blob,   // received, and not yet passed on to this peer
     passed:   i64,          // bytes passed on so far
     got:      i64,          // bytes received so far
-    wire:     i64,          // bytes of TLS that the transport had brought at the last look
+    wire:     u32,          // bytes of TLS that the transport had brought at the last look, the low half
     part:     i64,          // when the last bytes of an unfinished TLS record came, 0 without one
 }
 
@@ -126,7 +129,7 @@ fn doubt(s: Sock&) { if s.turn == turn { s.readable = true; } }
 fn receive(s: Sock&, room: i64) -> i64 {
     if s.fd < 0 || s.ended || s.gone { return -1; }
     if !s.readable { return 0; }
-    let n = min(room, WIRE);
+    let n = min(room, wire.len);
     if s.ssl != 0 { return receive_tls(s, n); }
     loop {
         let got = sys::recv(s.fd, wire[0], n as u64, 0);
@@ -135,6 +138,7 @@ fn receive(s: Sock&, room: i64) -> i64 {
             s.got += got;
             s.readable = got == n || s.leaving || s.urgent;
             if !s.readable { s.turn = turn; }
+            if got == wire.len && got < room { widen(); }
             return got;
         }
         if got == 0 { s.ended = true; return -1; }
@@ -149,7 +153,7 @@ fn receive(s: Sock&, room: i64) -> i64 {
 fn receive_tls(s: Sock&, n: i64) -> i64 {
     tls::ERR_clear_error();
     let got = tls::SSL_read(s.ssl, wire[0], n as! i32);
-    if got > 0 { s.got += got; return got; }
+    if got > 0 { s.got += got; s.wire = from_wire(s); return got; }
     let went, fault = tls::judge(s.ssl, got, false);
     match went {
         On, Wait => { s.readable = false; look_at_part(s); return 0; },
@@ -158,10 +162,13 @@ fn receive_tls(s: Sock&, n: i64) -> i64 {
     }
 }
 
+// The low half of the count is enough: it is noted again after each record.
+fn from_wire(s: const Sock&) -> u32 { (tls::BIO_number_read(tls::SSL_get_rbio(s.ssl)) & 0xffffffff) as! u32 }
+
 // A record can take long, and each part of it is progress (TUNNEL-16). A record without
 // payload, such as a session ticket, is none, which shows only when it is complete.
 fn look_at_part(s: Sock&) {
-    let wire = tls::BIO_number_read(tls::SSL_get_rbio(s.ssl)) as i64;
+    let wire = from_wire(s);
     if !tls::in_record(s.ssl) { s.part = 0; } else if wire != s.wire { s.part = now; }
     s.wire = wire;
 }

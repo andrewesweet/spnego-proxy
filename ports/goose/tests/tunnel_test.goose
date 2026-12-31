@@ -191,7 +191,7 @@ fn look(k: i64) {
 }
 
 fn judge() {
-    if alive { abort(str("alive, mode ", conn::cur.mode, " reason ", conn::cur.reason, " idle ", conn::cur.idle - net::now, " c ", conn::cur.client.fd, " s ", conn::cur.server.fd)); }
+    if alive { abort(str("alive, mode ", conn::cur.mode, " reason ", tunnel::shown(conn::cur.reason), " idle ", conn::cur.idle - net::now, " c ", conn::cur.client.fd, " s ", conn::cur.server.fd)); }
     assert(!alive && conn::cur.client.fd < 0 && conn::cur.server.fd < 0);
     var line: u8[>..] = [];
     format(line, "\"reason\":\"", reason, "\",\"bytes_up\":", peers[1].wants, ",\"bytes_down\":", peers[0].wants, "}\n");
@@ -227,8 +227,8 @@ fn test_blocked() {
     shift += T / 4 + conn::SECOND;
     talk(0);
     run();
-    if conn::cur.mode != conn::Mode.Cut || conn::cur.reason != "write_timeout" {
-        abort(str("mode ", conn::cur.mode, ", reason ", conn::cur.reason, ", from the client ", conn::cur.server.passed, " of ", peers[0].sent));
+    if conn::cur.mode != conn::Mode.Cut || conn::cur.reason != conn::Reason.WriteTimeout {
+        abort(str("mode ", conn::cur.mode, ", reason ", tunnel::shown(conn::cur.reason), ", from the client ", conn::cur.server.passed, " of ", peers[0].sent));
     }
     assert(conn::cur.flows[1].held == 0 && net::held(conn::cur.client) == 0);
     // The client acknowledges nothing more, so its reset comes after F.
