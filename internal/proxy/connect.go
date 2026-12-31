@@ -454,7 +454,7 @@ func (t *tunnel) replyTLS12() {
 	tc := t.halves[1].src.(*upstreamTLSConn)
 	t.closed[1] = true
 	t.tlsReply = make(chan struct{})
-	_ = tc.transport.SetWriteDeadline(time.Now())
+	_ = tc.transport.Conn.SetWriteDeadline(time.Now())
 	tc.transport.clock.Store(nil)
 	ctx, cancel := context.WithDeadline(t.force, t.cutAt.Add(lingerTimeout))
 	go func() {
@@ -509,7 +509,7 @@ func (t *tunnel) cut(reason string) {
 		if reason == abortReason(1-i) {
 			until = until.Add(lingerTimeout)
 		}
-		_ = transportOf(t.halves[i].src).SetWriteDeadline(until)
+		cutWrites(t.halves[i].src, until)
 	}
 }
 
