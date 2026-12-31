@@ -21,11 +21,17 @@ of the same change add 52.
 
 ## Open: a busy reference proxy that stops too late
 
-On a VPS with 8 cores the plain reference proxy sometimes fails
+On a VPS with 8 cores the plain reference proxy often fails
 `rule-promise-tunnel-17-busy`: with 600 busy tunnels it still runs 5 s after
-the signal, with D at 2 s. This is a fault of the reference proxy. The one of
-v2.3.12 failed 2 of 3 runs there. The one of v2.3.13 failed 4 of 7, and passed
-3 of 3 on a machine with 4 cores. The cause is not found yet.
+the signal, with D at 2 s. The one of v2.3.12 failed 2 of 3 runs there. The one
+of v2.3.13 failed 4 of 7, and passed 3 of 3 on a machine with 4 cores.
+
+The case measures how fast the machine moves data and gives the proxy a share
+of a CPU to match, but at least 5 %. The VPS would get 3 to 4 %, so the 5 %
+apply. The reference proxy starts to reset its tunnels at D. With 3,600
+goroutines on 5 % of a CPU that takes too long. With at least 10 % it passed 3
+of 3 there, and the fault `busy-clocks` still failed 3 of 3. The case is
+unchanged.
 
 ## Authenticated connections and authenticator times
 
