@@ -302,11 +302,40 @@ the development machine, and the race on the laptop decides.
 | Name | Idea of the pool | Technique | Counts |
 | --- | --- | --- | --- |
 | `even` | The loop with the fewest connections | A loop hands a new client over at a difference of one, and counts a client only after it has accepted it | 16 tunnels of S4 on two loops: 9 and 7 in 11 of 12 runs before, 8 and 8 in 60 of 60 now. S2 keeps its calls and instructions |
-| `lean` | What only rare steps need leaves the record | Smaller fields in a slot, 424 bytes in place of 528. The texts of the settings and the bitmap of the ports leave the globals, which each thread copies. The receive buffer starts at 16 KiB and grows when a read fills it | S5 from 8.07 to 8.18 down to 7.75 to 7.79 MiB |
-| `o3` | Optimisation level 3 | `-O3` for the C compiler | A request takes 5,272 to 5,365 instructions in place of 5,482 to 5,492 |
+| `lean` | What only rare steps need leaves the record | Smaller fields in a slot, 424 bytes in place of 528. The texts of the settings and the bitmap of the ports leave the globals, which each thread copies. The receive buffer starts at 16 KiB and grows when a read fills it | S5 from 8.16 to 8.18 down to 7.71 to 7.79 MiB |
+| `pipes` | Pipes of 1 MiB, and the counts of S4 on two cores | With two loops 14 pipes of each take 1 MiB in place of 10. The others keep the 64 KiB that Linux gives them, and had 256 | S4 on two cores: 2,064 and 1,551 splices for a GiB in place of 2,200 to 2,595 and 1,829 to 2,080. The small pipes had carried 9 to 16 % of the bytes |
+| `start` | The start of a body leaves with its head, and the counts of S3 up | The first bytes of an upload, up to 16 KiB, go out in one call with the head. Only answers did that before | S3 up: one send fewer for each body that came with its head |
+| `state` | The counts of S1max: loop and state of a connection | A step saves the two fields of the header that it changes, and not all of it. The stride of the slots is computed once | A request takes 4,918 instructions in place of 5,455, a tunnel 49,722 in place of 51,552 |
+| `compare` | The counts of S1max: comparing a head | The bytes of a gap are checked in a loop over a slice, which needs no bounds checks | A request takes 5,071 to 5,197 instructions in place of 5,455. Eight bytes at a time took no fewer |
+
+`o3`, optimisation level 3, takes 5,272 to 5,365 instructions for a request in place of 5,482 to 5,492. It was the weakest of seven and stayed
+out of the race, which takes six.
 
 `even` found a fault of its own check. A loop that lost the race for a client counted it for a moment, and another loop then
 handed its next client to the wrong side: 12 and 8 sockets in one run of `live spread`. Now a client counts from its accept on.
+
+### Where another program needs 10 % less
+
+The [counts](../../docs/plans/port-comparison/counts-before-closing-round.md) of all four, line by line where Goose is not within 10 % of the best.
+
+| Line | Goose | The best | Why, and what we did |
+| --- | --- | --- | --- |
+| S1max and S1, loop and state | 2,174 and 2,333 | 957 (Go), and Rust has 1,830 in S1max | The state is copied from shared memory and back for each event, so that a failed check costs one connection. `state` copies less of it |
+| S1max and S1, around the system calls | 536 and 647 | 247 and 496 (Go) | Each call goes through a table of the libraries, because Goose links none. No idea of the pool changes that |
+| S1max and S1, bodies | 156 | 0 (Go, Rust) | Both count that work in another group. All together Goose needs the fewest |
+| Comparing a head | 1,285 | 816 (Blood) | `compare` |
+| S2, crypto | 19,700 | 13,600 (Go) | Go has a library of its own. Ours is that of the system, and AES from OpenSSL cost more memory than it saved, see below |
+| S2, reading and writing heads | 3,700 | 3,000 (Rust) | Under 2 % of the instructions of a tunnel. Not tried |
+| S2, around the system calls | 3,000 | 2,700 (Go) | As in S1 |
+| S2, set-up and end | 4,300 | 400 (Blood) | The groups end in different places: loop and set-up together are 14,100 here and 24,300 in Blood. Not tried apart from `state` |
+| S2, all others | 2,300 | 500 (Go) | As above |
+| S2, waits that may sleep | 7.19 | 4.49 (Go) | Go has 13.45 looks on top, so its calls to epoll are 2.5 times ours |
+| S3 down, calls to epoll | 313 and 384 | 154 and 223 (Rust) | 160 calls of 7,677. A pause before a wait gained nothing in the other three |
+| S3 up, all calls | 8,222 and 8,546 | 7,270 and 7,460 (Rust) | The head and the start of a body took two sends. `start` |
+| S3 up, reads that found nothing | 1,024 | 823 and 671 (Rust) | The look at the server's connection before a request, after an event that named it. |
+| S4 on one core, calls to epoll | 183 with 2.0 events | 6 (Rust) with 19.1 | It depends on the run: 55 with 11.4 events in ours. It seems that the proxy sleeps more often when it is quicker than the two ends. We did not prove it. At 183, waits are one of 15 calls |
+| S4 on two cores, `splice` | 3,334 of 666 KiB | 2,394 of 919 KiB (Go) | Only 10 of 32 pipes of a loop had 1 MiB. `pipes`, and `even` for the tunnels |
+| Instructions without load | 656 | 134 (Rust) | The main thread looks once a second whether a password that was rejected has changed in its source. No scenario measures it |
 
 ### Answers to every idea of the pool
 
