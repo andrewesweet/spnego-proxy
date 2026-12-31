@@ -298,8 +298,7 @@ fn main() {
     let slots = if config::v.max_conns > 0 { min(config::v.max_conns + conn::QUEUE, SLOTS_WITHOUT_LIMIT) }
         else { SLOTS_WITHOUT_LIMIT };
     let pipes = clamp(min(files / (32 * n), pipe::PAGES / (16 * n)), 1, conn::PIPES);
-    let pipe_size = pipe::size_for(pipes * n);
-    let large = pipe::large_for(pipes, n, pipe_size);
+    let pipe_size, large = pipe::sizes_for(pipes, n);
     announce(bound);
     for k in n { thread_spawn(events::guardian, listener, conn::new_memory(slots, pipes, pipe_size, large), h.wake[k]); }
     wait_for_stop(h, signals);

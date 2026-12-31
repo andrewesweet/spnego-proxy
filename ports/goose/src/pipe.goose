@@ -12,6 +12,9 @@ const SIZE = 262144;
 // Large ones save calls. They come first and take only what the others leave over, so a
 // loop that gets all the bulk still has as many pipes as the others.
 const LARGE = 1048576;
+const SPARE = 65536;
+// So many large ones are worth more than a middle size for the others.
+const ENOUGH = 12;
 const PAGES = 8192;
 const PAGE = 4096;
 // So many bytes at once make a direction bulky.
@@ -20,17 +23,17 @@ const SPLICE = 3;       // SPLICE_F_MOVE | SPLICE_F_NONBLOCK
 
 var free: i64[>..<] = [];
 
-// The bytes that each pipe may hold, a power of two.
-fn size_for(pipes: i64) -> i64 {
+// The bytes that each pipe may hold, a power of two, and how many of a loop's pipes may be large.
+fn sizes_for(pipes: i64, loops: i64) -> i64, i64 {
+    let large = large_for(pipes, loops, SPARE);
+    if large >= ENOUGH { return SPARE, large; }
     var size = SIZE;
-    while size > 16 * PAGE && pipes * (size / PAGE) > PAGES { size /= 2; }
-    return size;
+    while size > SPARE && pipes * loops * (size / PAGE) > PAGES { size /= 2; }
+    return size, if size < SIZE { 0 } else { large_for(pipes, loops, SIZE) };
 }
 
-// How many of a loop's pipes may be large.
 fn large_for(pipes: i64, loops: i64, size: i64) -> i64 {
-    if size < SIZE { return 0; }
-    return clamp((PAGES / loops - pipes * (SIZE / PAGE)) / ((LARGE - SIZE) / PAGE), 0, pipes);
+    return clamp((PAGES / loops - pipes * (size / PAGE)) / ((LARGE - size) / PAGE), 0, pipes);
 }
 
 // Without a new pipe the bytes are copied.
@@ -42,7 +45,7 @@ fn open() -> i64 {
     conn::header.pipes[k] = conn::Pipe { fds[0], fds[1] };
     conn::save_header();
     let size = if k < conn::header.pipes_large { LARGE } else { conn::header.pipe_size };
-    if size > 16 * PAGE { sys::set_pipe_size(fds[1], size); }
+    if size > SPARE { sys::set_pipe_size(fds[1], size); }
     return k;
 }
 
