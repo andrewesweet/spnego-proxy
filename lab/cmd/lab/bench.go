@@ -171,7 +171,7 @@ func runBench(args []string) int {
 			return 1
 		}
 		v.Env = c.Env
-		entries = append(entries, v.Contestant)
+		entries = append(entries, v)
 	}
 	if len(variants) > 0 {
 		names = nil
@@ -188,7 +188,7 @@ func runBench(args []string) int {
 			fmt.Fprintln(os.Stderr, "bench:", err)
 			return 1
 		}
-		entries = append(entries, bench.Contestant{Name: c.Name, Bin: outBin, Env: c.Env})
+		entries = append(entries, bench.Contestant{Name: c.Name, Settings: name, Bin: outBin, Env: c.Env})
 	}
 	for _, p := range contrasts {
 		for _, name := range p {
@@ -213,11 +213,6 @@ func runBench(args []string) int {
 	return 0
 }
 
-type variant struct {
-	bench.Contestant
-	Settings string
-}
-
 func parsePairs(list string) ([][2]string, error) {
 	var out [][2]string
 	for _, item := range splitList(list) {
@@ -230,8 +225,8 @@ func parsePairs(list string) ([][2]string, error) {
 	return out, nil
 }
 
-func parseBins(list string) ([]variant, error) {
-	var out []variant
+func parseBins(list string) ([]bench.Contestant, error) {
+	var out []bench.Contestant
 	for _, item := range splitList(list) {
 		name, path, ok := strings.Cut(item, "=")
 		if !ok || name == "" || path == "" {
@@ -241,7 +236,7 @@ func parseBins(list string) ([]variant, error) {
 		if who, rest, ok := strings.Cut(path, ":"); ok && !strings.Contains(who, "/") {
 			settings, path = who, rest
 		}
-		if slices.ContainsFunc(out, func(v variant) bool { return v.Name == name }) {
+		if slices.ContainsFunc(out, func(c bench.Contestant) bool { return c.Name == name }) {
 			return nil, fmt.Errorf("-bins: the name %q appears twice", name)
 		}
 		abs, err := filepath.Abs(path)
@@ -253,7 +248,7 @@ func parseBins(list string) ([]variant, error) {
 		} else if st.IsDir() || st.Mode()&0o111 == 0 {
 			return nil, fmt.Errorf("-bins: %s is not an executable file", abs)
 		}
-		out = append(out, variant{bench.Contestant{Name: name, Bin: abs}, settings})
+		out = append(out, bench.Contestant{Name: name, Settings: settings, Bin: abs})
 	}
 	return out, nil
 }

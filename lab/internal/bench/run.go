@@ -245,7 +245,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		return nil, err
 	}
 
-	revision, versions := collectVersions(ctx, root)
+	revision, versions := collectVersions(ctx, root, opts.Contestants...)
 	r := &runner{
 		root:         root,
 		cpus:         cpus,

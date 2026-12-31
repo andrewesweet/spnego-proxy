@@ -20,7 +20,7 @@ func TestCheckNativeNeedsProofThatTheTestRan(t *testing.T) {
 		{"command failed", env.NativeCheck{Run: "echo '--- PASS: TestA '; exit 1", Expect: []string{"--- PASS: TestA "}}, false},
 		{"no proof asked for", env.NativeCheck{Run: "true"}, false},
 	} {
-		if err := checkNative(t.Context(), t.TempDir(), tc.check); (err == nil) != tc.ok {
+		if err := checkNative(t.Context(), t.TempDir(), nil, tc.check); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want ok = %v", tc.name, err, tc.ok)
 		}
 	}

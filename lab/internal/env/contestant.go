@@ -22,8 +22,11 @@ type Contestant struct {
 	EditFrom string            `json:"edit_from"`
 	EditTo   string            `json:"edit_to"`
 
-	Clang int    `json:"-"`
-	CC    string `json:"-"`
+	Port        string            `json:"-"`
+	Toolchain   string            `json:"toolchain"`
+	CompilerEnv map[string]string `json:"-"`
+	Clang       int               `json:"-"`
+	CC          string            `json:"-"`
 
 	Check []Step `json:"check"`
 
@@ -40,21 +43,31 @@ type NativeCheck struct {
 	Expect []string `json:"expect"`
 }
 
+// LoadContestant takes the name of a file in lab/contestants. With name@version
+// the contestant has another toolchain than its file says.
 func LoadContestant(name string) (Contestant, error) {
 	var c Contestant
+	port, version, chosen := strings.Cut(name, "@")
+	if chosen && version == "" {
+		return c, fmt.Errorf("contestant %s: no version after the @", name)
+	}
 	root, err := repoRoot()
 	if err != nil {
 		return c, err
 	}
-	data, err := os.ReadFile(filepath.Join(root, "lab", "contestants", name+".json"))
+	data, err := os.ReadFile(filepath.Join(root, "lab", "contestants", port+".json"))
 	if err != nil {
 		return c, err
 	}
 	if err := json.Unmarshal(data, &c); err != nil {
 		return c, fmt.Errorf("contestant %s: %w", name, err)
 	}
-	if c.Name == "" {
+	c.Port = port
+	if c.Name == "" || chosen {
 		c.Name = name
+	}
+	if chosen {
+		c.Toolchain = version
 	}
 	if c.Dir == "" {
 		c.Dir = "."
@@ -62,12 +75,21 @@ func LoadContestant(name string) (Contestant, error) {
 	if len(c.Build) == 0 {
 		return c, fmt.Errorf("contestant %s: no build profiles", name)
 	}
-	pin, _, err := PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), name)
+	pin, _, err := PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), port, c.Toolchain)
 	if err != nil {
 		return c, err
 	}
-	c.Clang, c.CC = pin.Clang, pin.CC
+	c.Clang, c.CC, c.CompilerEnv = pin.Clang, pin.CC, pin.Env
 	return c, nil
+}
+
+// Environ is the environment for a command that runs the compiler of the contestant.
+func (c Contestant) Environ() []string {
+	out := os.Environ()
+	for k, v := range c.CompilerEnv {
+		out = append(out, k+"="+v)
+	}
+	return out
 }
 
 func (c Contestant) BuildTo(ctx context.Context, profile, out string) error {
@@ -98,7 +120,7 @@ func (c Contestant) BuildTo(ctx context.Context, profile, out string) error {
 	}
 	cmd := exec.CommandContext(ctx, "sh", "-c", cmdStr)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "OUT="+outAbs)
+	cmd.Env = append(c.Environ(), "OUT="+outAbs)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("contestant %s build %s: %w: %s", c.Name, profile, err, strings.TrimSpace(string(out)))
 	}

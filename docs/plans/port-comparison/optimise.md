@@ -6,7 +6,8 @@ implementation for each language still cannot separate the two; the report speak
 are the same for all three threads. Round two has a first part of its own, without a race: see
 [round-two.md](round-two.md). [Round six](round-six.md) was the last one for Go, Rust and Blood:
 [results](results-round-six.md), [ideas](ideas-round-six.md). The last exchange of these three and both rounds of
-Goose are finished too: [results](results-last-exchange.md). The final race follows.
+Goose are finished too: [results](results-last-exchange.md). The four then ran [one race together](results-before-closing-round.md). One
+[closing round](closing-round.md) for all four follows, with the shared ideas only.
 
 ## When a thread stops
 

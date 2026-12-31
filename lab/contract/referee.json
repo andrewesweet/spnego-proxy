@@ -291,6 +291,26 @@
     "head-idle": [
       "rule-held-head-idle"
     ],
+    "head-holds-idle": [
+      "rule-held-head-slow-ended-tls",
+      "rule-held-head-slow-ended-upstream",
+      "rule-held-head-slow-open-tls",
+      "rule-held-head-slow-open-upstream"
+    ],
+    "head-end-idle": [
+      "rule-held-head-slow-ended-tls",
+      "rule-held-head-slow-ended-upstream"
+    ],
+    "cut-own-clock": [
+      "rule-cut-other-clock-direct",
+      "rule-cut-other-clock-tls",
+      "rule-cut-other-clock-upstream"
+    ],
+    "drain-renew": [
+      "rule-cut-abort-slow-direct",
+      "rule-cut-abort-slow-tls",
+      "rule-cut-abort-slow-upstream"
+    ],
     "head-abort": [
       "rule-held-head-abort"
     ],
