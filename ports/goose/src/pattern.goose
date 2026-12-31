@@ -59,19 +59,22 @@ fn note_length(put: i64) {
     for i in spots.len { if spots[i].rule == Rule.Length { spots[i].put = put; } }
 }
 
+// How many of the first bytes are all in the set.
+fn span(set: const bool[256]&, s: const u8[:]) -> i64 {
+    for c, i in s { if !set[c] { return i; } }
+    return s.len;
+}
+
 // Where the content of a gap ends that begins at the offset, -1 if it does not fit.
 fn end_of(rule: Rule, s: const u8[:], from: i64) -> i64 {
-    var i = from;
-    if rule == Rule.Path {
-        while i < s.len && http::VISIBLE[s[i]] { i += 1; }
-        return i;
-    }
+    if rule == Rule.Path { return from + span(http::VISIBLE, s[from..]); }
     if rule == Rule.Length {
+        var i = from;
         while i < s.len && ascii::is_digit(s[i]) { i += 1; }
         return if i == from || i - from > 15 || s[from] == '0' { -1 } else { i };
     }
-    while i < s.len && http::TEXT[s[i]] { i += 1; }
-    return if i > from && (http::is_blank(s[from]) || http::is_blank(s[i - 1])) { -1 } else { i };
+    let end = from + span(http::TEXT, s[from..]);
+    return if end > from && (http::is_blank(s[from]) || http::is_blank(s[end - 1])) { -1 } else { end };
 }
 
 // The content of the gaps of the last head that did fit.
