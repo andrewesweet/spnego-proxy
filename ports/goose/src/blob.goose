@@ -15,6 +15,9 @@ fn drop(b: Blob&) {
     b = Blob { .. };
 }
 
+// The next size, which leaves room for more as long as it fits.
+fn grown(cap: i64, need: i64) -> i64 { max(need, min(min(cap * 2, cap + 262144), MOST)) }
+
 fn reserve(b: Blob&, more: i64) {
     assert(more >= 0 && b.at <= b.end && b.end <= b.cap);
     let cap = b.cap as i64;
@@ -23,7 +26,7 @@ fn reserve(b: Blob&, more: i64) {
     if b.at > 0 && held + more <= cap && b.at >= held {
         sys::memmove_raw(b.p, b.p + b.at as u64, held as u64);
     } else {
-        let room = max(held + more, min(cap * 2, cap + 262144));
+        let room = grown(cap, held + more);
         assert(room <= MOST);
         let p = sys::malloc(room as u64);
         if p == 0 { abort("out of memory"); }

@@ -28,7 +28,7 @@ These belong to the design. They were not chosen by measurement of the finished 
 
 Goose has no `unsafe`. Its counterpart is a call into a library, where no check of the compiler reaches.
 The sources declare 169 functions in six libraries: libc 89, libkrb5 40, libk5crypto 4, libssl 24, libcrypto 11, libresolv 1.
-They call them at 268 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
+They call them at 269 places. There is no C in the proxy. `tests/layout.c` and `tests/constants.sh` compare the
 declared structures and numbers with the C headers. `tests/signatures.py` compares the
 result and the parameters of each function with the headers, by size and as a number or a pointer.
 
@@ -318,6 +318,22 @@ No idea came into the range of 1 to 3 % that leads to a bundle, so there was no 
 
 `even` found a fault of its own check. A loop that lost the race for a client counted it for a moment, and another loop then
 handed its next client to the wrong side: 12 and 8 sockets in one run of `live spread`. Now a client counts from its accept on.
+
+### The review of the closing round
+
+Astra reviewed commit eb1a21ce against 697ca0d1 once. It reproduced each finding, those of the last two rows with made-up numbers.
+
+| Finding | Repair | Test |
+| --- | --- | --- |
+| A loop is lost after it has sent a client to another loop and before it has counted it. That loop then counts one client too few for good. New with `even` | Each loop counts only the clients that it owns, and a queue counts for itself. The worker that takes a loop over counts them anew from what it finds, and wakes all loops | `live places` |
+| A loop is lost while a client gets the place it waited for. The place stays taken for good. Older than this round | The same: no count is kept beside those of the loops | `live places` |
+| A loop is lost while it gives a place back. The place is given back twice, and `-max-conns` admits one too many. Older than this round | The same | `live places` |
+| A loop is lost before a new client is in a slot. The client stays open without service, and its place stays taken. Older than this round | The loop notes the descriptor right after the accept, and the next worker resets that client | `live places` |
+| Exactly 4 GiB over TLS between two looks at the count were no progress for the idle clock. New with `lean` | The count is noted after each record | None. The case `live record` covers the clock itself |
+| Bytes that wait for a client could not grow from just below 2 GiB, although the size fits. New with `lean` | The next size ends at the largest one | `unit limits_test` |
+
+The first four need a check that fails in a few lines that have none. The test plants one there. It found no fault in the lengths of bodies
+and tunnels, in the buffer that grows, in the settings as bytes in the C heap, or in the texts of the log.
 
 ### Where another program needs 10 % less
 

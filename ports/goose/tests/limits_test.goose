@@ -1,6 +1,7 @@
 // Values at the edges: durations, Max-Forwards, the bytes beside the content of a
 // chunked body, and the order of many addresses.
 import std;
+import blob;
 import os;
 import sys;
 import config;
@@ -131,7 +132,17 @@ fn test_turns() {
     print("ok turns of the families");
 }
 
+// A size that fits is given, however little room it leaves for more.
+fn test_growth() {
+    let most = blob::MOST;
+    assert(blob::grown(0, 10) == 10 && blob::grown(100, 101) == 200 && blob::grown(1000000, 1000001) == 1262144);
+    assert(blob::grown(most - 262143, most - 100000) == most && blob::grown(most - 1, most) == most);
+    assert(blob::grown(most - 1, most + 1) == most + 1);
+    print("ok growth");
+}
+
 fn main() {
+    test_growth();
     request::pseudonym = "spnego-proxy-test";
     test_durations();
     test_hops();

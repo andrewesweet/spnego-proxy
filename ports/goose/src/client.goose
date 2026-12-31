@@ -25,9 +25,10 @@ var hub = shared::Hub { .. };
 fn take_place() -> bool {
     var taken = false;
     shared::with(hub) {
-        if hub.served < config::v.max_conns && hub.stop_at == 0 {
-            hub.served += 1;
-            hub.above -= 1;
+        let served, _ = shared::places(hub);
+        if served < config::v.max_conns && hub.stop_at == 0 {
+            shared::change(shared::me, shared::WAITING, -1);
+            shared::change(shared::me, shared::SERVED, 1);
             taken = true;
         }
     };

@@ -49,7 +49,6 @@ var listener:  i32         = -1;
 var listening: bool        = false;
 var relisten:  i64         = 0;
 var live:      i64         = 0;
-var me:        i64         = 0;     // the number of this loop
 
 // ---- timers, a heap with the next one at 0
 
@@ -218,21 +217,27 @@ fn bury(k: i64) {
     conn::close_client();
     blob::drop(conn::cur.host);
     conn::leave_desk(k);
-    release(conn::cur.place, true);
+    release(conn::cur.place);
     conn::cur.place = conn::Place.None;
     free.push(k);
     live -= 1;
 }
 
-fn release(place: conn::Place, counted: bool) {
-    var waiting = false;
+fn release(place: conn::Place) {
+    var wanted = false;
     shared::with(hub) {
-        if place == conn::Place.Waiting { hub.above -= 1; } else { hub.served -= 1; }
-        if counted { shared::count(me, -1); }
-        waiting = hub.above > 0 || hub.deaf;
-        hub.deaf = false;
+        shared::change(shared::me, shared::kind(place == conn::Place.Served), -1);
+        wanted = is_wanted();
     };
-    if waiting { shared::wake_all(hub); }
+    if wanted { shared::wake_all(hub); }
+}
+
+// Whether somebody may wait for the place that is free now. Needs the mutex.
+fn is_wanted() -> bool {
+    let _, waiting = shared::places(hub);
+    let wanted = waiting > 0 || hub.deaf;
+    hub.deaf = false;
+    return wanted;
 }
 
 // An event names a slot and one registration in it. An old one finds nobody.
@@ -263,10 +268,14 @@ enum Room { Served, Waiting, Full, Later }
 fn reserve() -> Room {
     var room = Room.Full;
     shared::with(hub) {
+        let served, waiting = shared::places(hub);
         if hub.retry_at > net::now { room = Room.Later; relisten = hub.retry_at; }
-        else if config::v.max_conns <= 0 || hub.served < config::v.max_conns { hub.served += 1; room = Room.Served; }
-        else if hub.above < conn::QUEUE { hub.above += 1; room = Room.Waiting; }
+        else if config::v.max_conns <= 0 || served < config::v.max_conns { room = Room.Served; }
+        else if waiting < conn::QUEUE { room = Room.Waiting; }
         else { hub.deaf = true; }
+        shared::set(shared::me, shared::TAKING, match room {
+            Served => shared::ONE_SERVED, Waiting => shared::ONE_WAITING, _ => shared::NOBODY,
+        });
     };
     return room;
 }
@@ -288,26 +297,41 @@ fn accept_one() -> bool {
     from.len = 28;
     let fd = sys::accept4(listener, from.b[0], from.len, sys::SOCK_NONBLOCK | sys::SOCK_CLOEXEC);
     if fd < 0 { refused(sys::errno(), room); return false; }
+    hold_fresh(fd);
     if !pass_on(fd, from, room) { welcome(fd, from, if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, net::now); }
     return true;
 }
 
+// Notes a client that no slot has yet, so that a lost worker does not leave it open.
+fn hold_fresh(fd: i32) {
+    conn::header.fresh = fd;
+    conn::save_header();
+}
+
 // Counts a new client for the loop that should have it. False if that is this one.
 fn pass_on(fd: i32, from: const sys::Addr&, room: Room) -> bool {
-    var host = me;
+    var host = shared::me;
     let guest = shared::Guest { fd: fd, served: room == Room.Served, from: from, since: net::now };
     shared::with(hub) {
-        host = shared::emptiest(hub, me);
-        if host != me && !shared::send_guest(hub, host, guest) { host = me; }
-        shared::count(host, 1);
+        host = shared::emptiest(hub, shared::me);
+        // The queue owns the client before the other loop can see it.
+        if host != shared::me { hold_fresh(-1); }
+        if host != shared::me && !shared::send_guest(hub, host, guest) { host = shared::me; hold_fresh(fd); }
+        if host == shared::me { shared::change(host, shared::kind(guest.served), 1); }
+        shared::set(shared::me, shared::TAKING, shared::NOBODY);
     };
-    if host != me { sys::wake(hub.wake[host]); }
-    return host != me;
+    if host != shared::me { sys::wake(hub.wake[host]); }
+    return host != shared::me;
 }
 
 // Nobody was there, or the process has no descriptor left.
 fn refused(e: i32, room: Room) {
-    release(if room == Room.Served { conn::Place.Served } else { conn::Place.Waiting }, false);
+    var wanted = false;
+    shared::with(hub) {
+        shared::set(shared::me, shared::TAKING, shared::NOBODY);
+        wanted = is_wanted();
+    };
+    if wanted { shared::wake_all(hub); }
     if e == sys::EAGAIN || e == sys::EINTR || e == sys::ECONNABORTED || e == sys::EINVAL { return; }
     var wait = 0;
     shared::with(hub) {
@@ -342,9 +366,10 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place, since: i64) {
     conn::cur.since = since;
     live += 1;
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
-    // Whoever takes over after a failure finds the place in the slot.
-    conn::store(k);
+    // Whoever takes over after a failure finds the client in the marker or in the slot.
+    conn::header.fresh = -1;
     run_marker(k);
+    conn::store(k);
     conn::cur.tags[conn::CLIENT] = conn::watch(conn::CLIENT, fd, sys::EPOLL_CTL_ADD);
     conn::take_desk(k);
     let start = serve::session {};
@@ -373,7 +398,10 @@ fn woken() {
         var guest = shared::Guest { .. };
         var came = false;
         // One at a time, so that the loss of this worker costs only one.
-        shared::with(hub) { came = shared::take_guest(me, guest); };
+        shared::with(hub) {
+            came = shared::take_guest(shared::me, guest);
+            if came { hold_fresh(guest.fd); }
+        };
         if !came { break; }
         welcome(guest.fd, guest.from, if guest.served { conn::Place.Served } else { conn::Place.Waiting }, guest.since);
     }
@@ -491,30 +519,45 @@ fn watch_again(k: i64) {
     rest_marker();
 }
 
+// The lost worker may have left the counts of this loop between two states, or a client in a
+// queue without a wake-up.
+fn count_anew(served: i64) {
+    shared::with(hub) {
+        shared::set(shared::me, shared::SERVED, served);
+        shared::set(shared::me, shared::WAITING, live - served);
+        shared::set(shared::me, shared::TAKING, shared::NOBODY);
+        hub.deaf = false;
+    };
+    shared::wake_all(hub);
+}
+
 // Goes on with the connections of a worker that was lost, all but the running one.
 fn adopt() -> i64 {
     let lost = conn::header.running as i64;
-    if conn::header.epoll < 0 { conn::header.epoll = sys::epoll_create1(sys::SOCK_CLOEXEC); }
+    let again = conn::header.epoll >= 0;
+    if !again { conn::header.epoll = sys::epoll_create1(sys::SOCK_CLOEXEC); }
     sys::check(conn::header.epoll >= 0, "epoll_create1");
     if lost >= 0 {
         for fd in conn::header.hot { if fd >= 0 { sys::close_with_reset(fd); } }
         conn::load(lost);
-        let place = conn::cur.place;
         let seq = conn::cur.seq;
         conn::cur = conn::fresh();
         conn::cur.seq = seq + 1024;
         conn::store(lost);
         conn::seat(lost, 0);
-        if place != conn::Place.None { release(place, true); }
     }
+    if conn::header.fresh >= 0 { sys::close_with_reset(conn::header.fresh); }
+    conn::header.fresh = -1;
     rest_marker();
     var used:  bool[conn::PIPES] = [false; conn::PIPES];
     var taken: i64[>..]          = [];
+    var served = 0;
     for k in conn::header.top {
         conn::load(k);
         if conn::desk > 0 { taken.push(conn::desk); conn::desk_top = max(conn::desk_top, conn::desk); }
         if conn::cur.place == conn::Place.None { free.push(k); continue; }
         live += 1;
+        if conn::cur.place == conn::Place.Served { served += 1; }
         for f in conn::cur.flows { if f.pipe >= 0 { used[f.pipe] = true; } }
         conn::cur.listed = false;
         conn::cur.armed = 0;
@@ -524,6 +567,7 @@ fn adopt() -> i64 {
     }
     for d in conn::desk_top { if position(taken, d + 1) < 0 { conn::desks.push(d + 1); } }
     for p in conn::PIPES { if !used[p] && conn::header.pipes[p].r >= 0 { pipe::renew(p); pipe::put_back(p); } }
+    if again { count_anew(served); }
     return lost;
 }
 
@@ -536,7 +580,7 @@ fn begin(from: i32, memory: u64, wake: i32) {
     conn::get_header(conn::header, memory, conn::header_size as u64);
     ticket::create();
     shared::with(hub) {};
-    me = find_index(hub.wake[..hub.loops]) { it == wake };
+    shared::me = find_index(hub.wake[..hub.loops]) { it == wake };
     adopt();
     unregister(wake);
     unregister(from);

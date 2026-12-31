@@ -153,7 +153,7 @@ fn receive(s: Sock&, room: i64) -> i64 {
 fn receive_tls(s: Sock&, n: i64) -> i64 {
     tls::ERR_clear_error();
     let got = tls::SSL_read(s.ssl, wire[0], n as! i32);
-    if got > 0 { s.got += got; return got; }
+    if got > 0 { s.got += got; s.wire = from_wire(s); return got; }
     let went, fault = tls::judge(s.ssl, got, false);
     match went {
         On, Wait => { s.readable = false; look_at_part(s); return 0; },
@@ -162,10 +162,13 @@ fn receive_tls(s: Sock&, n: i64) -> i64 {
     }
 }
 
+// The low half of the count is enough: it is noted again after each record.
+fn from_wire(s: const Sock&) -> u32 { (tls::BIO_number_read(tls::SSL_get_rbio(s.ssl)) & 0xffffffff) as! u32 }
+
 // A record can take long, and each part of it is progress (TUNNEL-16). A record without
 // payload, such as a session ticket, is none, which shows only when it is complete.
 fn look_at_part(s: Sock&) {
-    let wire = (tls::BIO_number_read(tls::SSL_get_rbio(s.ssl)) & 0xffffffff) as! u32;
+    let wire = from_wire(s);
     if !tls::in_record(s.ssl) { s.part = 0; } else if wire != s.wire { s.part = now; }
     s.wire = wire;
 }

@@ -18,6 +18,9 @@ fn planted() -> bool {
 }
 """
 
+# The same with a file for each place in the sources: $PLANT and the name.
+TRIGGERS = TRIGGER.replace("fn planted()", "fn planted(name: const u8[:])").replace("    path.push(0);", "    path.append(name);\n    path.push(0);")
+
 # Hands each client to the other loop.
 HANDED = ("shared.goose", "    var best = me;\n", "    if h.loops > 1 { return (me + 1) % h.loops; }\n    var best = me;\n")
 
@@ -40,6 +43,15 @@ PLANTS = {
     "guest-late": [HANDED, ("events.goose", "fn woken() {\n", TRIGGER + "fn woken() {\n    if planted() { sleep_ms(1000); net::now = clock_ns(); }\n")],
     "guest-lost": [HANDED, ("events.goose", "fn welcome(", TRIGGER + "fn welcome("),
                    ("events.goose", "    conn::cur.tags[conn::CLIENT] = conn::watch(", "    assert(!planted());\n    conn::cur.tags[conn::CLIENT] = conn::watch(")],
+
+    # A loop fails between two states of the same client: a guest that is sent and not yet woken for,
+    # a place that is taken or given back and not yet noted, and a client that is in no slot.
+    "places": [HANDED, ("events.goose", "fn pass_on(", TRIGGERS + "fn pass_on("),
+               ("events.goose", "        shared::set(shared::me, shared::TAKING, shared::NOBODY);\n    };\n    if host", "        assert(!planted(\"sent\"));\n        shared::set(shared::me, shared::TAKING, shared::NOBODY);\n    };\n    if host"),
+               ("events.goose", "    release(conn::cur.place);\n", "    release(conn::cur.place);\n    assert(!planted(\"given\"));\n"),
+               ("events.goose", "place: conn::Place, since: i64) {\n", "place: conn::Place, since: i64) {\n    assert(!planted(\"new\"));\n"),
+               ("client.goose", "// Takes a free place.", TRIGGERS + "// Takes a free place."),
+               ("client.goose", "    if taken { conn::cur.place", "    assert(!taken || !planted(\"taken\"));\n    if taken { conn::cur.place")],
 
     # ---- each event of a server waits before it is handled
     "pause": [("events.goose", "    step(k);\n}\n\nfn visit", "    if tag == conn::cur.tags[conn::SERVER] { sleep_ms(60); }\n    step(k);\n}\n\nfn visit")],
@@ -103,19 +115,21 @@ PLANTS = {
     "cut-next": [("serve.goose", "if net::held(conn::cur.client) > 0 && !conn::client_gone() { client::linger(conn::DRAIN); }", "")],
     "guest-anew": [("events.goose", "    conn::cur.since = since;\n", "    conn::cur.since = net::now;\n")],
     "guest-admitted": [("events.goose", "    // Nothing that this client sends after the signal is served.\n    client::stop_at = hub.stop_at;\n", "")],
-    "guest-unseen": [("events.goose", "    conn::store(k);\n    run_marker(k);\n", "    run_marker(k);\n")],
+    "guest-unseen": [("events.goose", "    if again { count_anew(served); }\n", "    if again { count_anew(served + (if lost >= 0 { 1 } else { 0 })); }\n")],
     "cut-last": [("client.goose", "    if net::held(conn::cur.client) > 0 { net::ease(conn::cur.client); net::flush(conn::cur.client); }\n", "")],
     "cut-refusal": [("tunnel.goose", "        net::ease(conn::cur.client);\n", "")],
     "hold-on": [("events.goose", "        conn::cur.quick = true;\n        net::keep_still(conn::cur.server, false);\n        net::make_wide(conn::cur.server);\n", "")],
     "relenting": [("net.goose", "    if n > 0 { ease(s);", "    if n != 0 { ease(s);")],
     "short-pipe": [("pipe.goose", "if n > 0 { f.held = n as! i32; from.got += n;", "if n > 0 { f.held = (n - 1) as! i32; from.got += n;")],
     "small-pieces": [("pipe.goose", "0, room as u64, SPLICE)", "0, 4096, SPLICE)")],
-    "crowd": [("shared.goose", "    for k in h.loops {\n        let n = sys", "    for k in 0 {\n        let n = sys")],
-    "near-even": [("shared.goose", "    var least = sys::peek_i32(loop_at(me));\n", "    var least = sys::peek_i32(loop_at(me)) - 1;\n")],
-    "lost-count": [("events.goose", "        if counted { shared::count(me, -1); }\n", "")],
-    "lost-guest": [("events.goose", "    if host != me { sys::wake(hub.wake[host]); }\n", "")],
-    "lost-place": [("events.goose", "        if place != conn::Place.None { release(place, true); }\n", "")],
+    "crowd": [("shared.goose", "    for k in h.loops {\n        let n = clients", "    for k in 0 {\n        let n = clients")],
+    "near-even": [("shared.goose", "    var least = clients(me);\n", "    var least = clients(me) - 1;\n")],
+    "lost-count": [("events.goose", "        shared::change(shared::me, shared::kind(place == conn::Place.Served), -1);\n", "")],
+    "lost-guest": [("events.goose", "    if host != shared::me { sys::wake(hub.wake[host]); }\n", "")],
+    "lost-place": [("events.goose", "    if again { count_anew(served); }\n", "")],
     "lost-turn": [("shared.goose", "    if n == GUESTS || h.stop_at != 0 { return false; }", "    if !g.served { return true; }")],
+    "left-open": [("events.goose", "    if conn::header.fresh >= 0 { sys::close_with_reset(conn::header.fresh); }\n", "")],
+    "unwoken": [("events.goose", "        hub.deaf = false;\n    };\n    shared::wake_all(hub);\n", "        hub.deaf = false;\n    };\n")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
     "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
     "any-interim": [("exchange.goose", "!conn::cur.up_begun && !conn::cur.told;", "!conn::cur.up_begun && !conn::cur.started;")],

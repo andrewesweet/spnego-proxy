@@ -150,6 +150,7 @@ struct Header {
     top:         i32,           // slots that were ever used
     slots:       i32,
     told:        bool,           // the loop knows of the stop
+    fresh:       i32,           // a client that is in no slot yet, -1 for none
     hot:         i32[2 + TRIES], // the descriptors of the running connection
     pipes_room:  i32,            // how many it may open
     pipe_size:   i32,
@@ -199,7 +200,7 @@ fn desk_stride() -> i64 { (conn_size - slot_part + ROOM + 15) / 16 * 16 }
 fn new_memory(slots: i64, pipes: i64, pipe_size: i64, large: i64) -> u64 {
     assert(header_size <= HEADER);
     let p = sys::shared_memory(HEADER + slots * (stride() + desk_stride()));
-    let h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
+    let h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, fresh: -1, hot: [-1; 2 + TRIES],
                        pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes_large: large as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
     put_header(p, h, header_size as u64);
     return p;
