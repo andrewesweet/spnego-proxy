@@ -1,6 +1,7 @@
 # Checking the referee
 
-The table has 601 expected failures and 6,425 expected passes. See the
+The table has 613 expected failures and 6,705 expected passes. See the
+[v2.3.13 cases and faults](V2313.md), the
 [v2.3.12 cases, fault and variants](V2312.md), the
 [v2.3.11 case and fault](V2311.md), the
 [v2.3.10 case and faults](V2310.md), the
@@ -17,6 +18,14 @@ Cases that need the machine for themselves run last, one after the other.
 They judge only the plain reference and the faults, not the variants. That
 takes 456 expected passes out of the 5,446 before, and four cases
 of the same change add 52.
+
+## Open: a busy reference proxy that stops too late
+
+On a VPS with 8 cores the plain reference proxy sometimes fails
+`rule-promise-tunnel-17-busy`: with 600 busy tunnels it still runs 5 s after
+the signal, with D at 2 s. This is a fault of the reference proxy. The one of
+v2.3.12 failed 2 of 3 runs there. The one of v2.3.13 failed 4 of 7, and passed
+3 of 3 on a machine with 4 cores. The cause is not found yet.
 
 ## Authenticated connections and authenticator times
 

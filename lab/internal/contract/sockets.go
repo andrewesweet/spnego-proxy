@@ -9,8 +9,12 @@ import (
 
 const (
 	tcpEstablished = 1
+	tcpFinWait1    = 4
+	tcpFinWait2    = 5
+	tcpTimeWait    = 6
 	tcpCloseWait   = 8
 	tcpListen      = 10
+	tcpClosing     = 11
 )
 
 type tcpRow struct {

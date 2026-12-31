@@ -12,6 +12,13 @@ import (
 )
 
 func init() {
+	for _, route := range []string{"upstream", "tls"} {
+		for form, client := range map[string]string{"open": "", "ended": " and has ended its sending"} {
+			registerCoded(CodedCase{ID: "rule-held-head-slow-" + form + "-" + route, Catalogue: "FEAT-RULE-41", Parallel: true,
+				Catches: "keeps a silent tunnel past T while the client reads the agreement slowly" + client,
+				Run:     func(ctx context.Context, cc *CaseContext) error { return heldAgreementOn(ctx, cc, "slow-"+form, route) }})
+		}
+	}
 	registerCoded(CodedCase{ID: "rule-agreement-large", Catalogue: "FEAT-RULE-19", Parallel: true,
 		Catches: "drops lines from a large agreement that fits below 1 MiB",
 		Run:     func(ctx context.Context, cc *CaseContext) error { return heldAgreement(ctx, cc, "large") }})
@@ -45,10 +52,18 @@ func headLine(i int) string { return fmt.Sprintf("%04d", i) + strings.Repeat("h"
 
 // TCP queue counts bound how much data could have been passed on, independent of socket buffer sizes.
 func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
-	prime := mode != "large"
+	return heldAgreementOn(ctx, cc, mode, "upstream")
+}
+
+func heldAgreementOn(ctx context.Context, cc *CaseContext, mode, route string) error {
+	prime, slow, ended := mode != "large", strings.HasPrefix(mode, "slow-"), mode == "slow-ended"
+	conf, flags, err := farLink(route)
+	if err != nil {
+		return err
+	}
 	ready := make(chan *ptConn, 1)
 	var before time.Time
-	srv, err := ptStartServer(nil, func(pc *ptConn) {
+	srv, err := ptStartServer(conf, func(pc *ptConn) {
 		br := bufio.NewReader(pc.conn)
 		r, err := ReadRequest(br, true)
 		if err == nil && r.Method == "GET" {
@@ -82,12 +97,12 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	}
 	defer srv.Close()
 	limit := "0"
-	if mode == "clock" {
+	if mode == "clock" || slow {
 		limit = headT.String()
 	} else if mode == "idle" {
 		limit = headIdleT.String()
 	}
-	p, err := cc.startProxy(ctx, cc.KDC, srv.Addr(), nil, "-idle-timeout", limit)
+	p, err := cc.startProxy(ctx, cc.KDC, srv.Addr(), nil, append(flags, "-idle-timeout", limit)...)
 	if err != nil {
 		return err
 	}
@@ -124,6 +139,11 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 	if _, err := io.WriteString(c, directConnectRequest("example.com:443")); err != nil {
 		return err
 	}
+	if ended {
+		if err := c.(*net.TCPConn).CloseWrite(); err != nil {
+			return err
+		}
+	}
 	var far *ptConn
 	for left > 0 && far == nil {
 		select {
@@ -147,7 +167,7 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 		}
 	}
 	opened := time.Now()
-	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{conn: c, br: br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock"}
+	b := &blockedTunnel{name: "held agreement", taker: &tunnelEnd{conn: c, br: br}, here: c.LocalAddr().(*net.TCPAddr).Port, there: c.RemoteAddr().(*net.TCPAddr).Port, buffered: int64(br.Buffered() - left), passed: -1, moved: opened, still: opened, sampled: opened, quiet: mode != "clock", ended: ended}
 	if left > 0 {
 		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
 		for left > 0 {
@@ -171,18 +191,20 @@ func heldAgreement(ctx context.Context, cc *CaseContext, mode string) error {
 		}
 	}
 	_ = c.SetReadDeadline(time.Now().Add(15 * time.Second))
-	if mode == "clock" || mode == "idle" {
+	if mode == "clock" || mode == "idle" || slow {
 		b.reply = ptStartStream(far.conn)
 	}
 	if err := b.watch(ctx, func() bool { return time.Since(b.still) > 220*time.Millisecond }); err != nil {
 		return err
 	}
 	held := b.passed >= lineSize && b.unacked > 0 && b.passed < int64(headLines*lineSize) && !b.takerGone
-	if mode == "clock" || mode == "idle" || mode == "reverse" || mode == "drain" {
+	if mode == "clock" || mode == "idle" || mode == "reverse" || mode == "drain" || slow {
 		if !held {
 			return notMeasured("no blocked agreement in TCP queues (%d passed, %d unacknowledged)", b.passed, b.unacked)
 		}
 		switch mode {
+		case "slow-open", "slow-ended":
+			return heldHeadSlow(ctx, b, before)
 		case "idle":
 			return heldHeadIdle(ctx, b, far.conn, left, before)
 		case "reverse":
@@ -347,6 +369,50 @@ func heldHeadIdle(ctx context.Context, b *blockedTunnel, far net.Conn, left int,
 	if data, _ := client.WaitLen(1, ptTol); len(data) > 0 {
 		return fmt.Errorf("the silent tunnel still passed bytes on %s after the commit, with T=%s: the client read the agreement %s after the commit, and that is no progress",
 			probed.Sub(after).Round(time.Millisecond), headIdleT, read.Sub(after).Round(time.Millisecond))
+	}
+	return nil
+}
+
+// The client takes a little all the time, so the write clock never reaches T and only the idle clock can end the tunnel.
+func heldHeadSlow(ctx context.Context, b *blockedTunnel, before time.Time) error {
+	const total = headLines * lineSize
+	after := b.looked
+	early, late, latest := before.Add(headT-ptTol), after.Add(headT+ptTol), after.Add(headT+ptF+ptTol)
+	start, rest, read, most := time.Now(), total-b.passed, int64(0), b.passed
+	span := late.Add(3 * ptTol / 2).Sub(start)
+	for !b.takerGone && time.Now().Before(latest.Add(300*time.Millisecond)) {
+		if ctx.Err() != nil {
+			return notMeasured("a client that reads slowly: %w", ctx.Err())
+		}
+		if due := int64(float64(rest) * float64(time.Since(start)) / float64(span)); read < due {
+			read += b.take(int(due - read))
+		}
+		if err := b.look(); err != nil {
+			return err
+		}
+		if b.passed > most && b.moved.After(late) {
+			return fmt.Errorf("the client still got bytes of the agreement %s after the commit, with T=%s and no other traffic", b.moved.Sub(after).Round(time.Millisecond), headT)
+		}
+		most = max(most, b.passed)
+		time.Sleep(10 * time.Millisecond)
+	}
+	switch {
+	case !b.takerGone:
+		return fmt.Errorf("the silent tunnel was still open %s after the commit, with T=%s", b.sampled.Sub(after).Round(time.Millisecond), headT)
+	case b.takerFIN:
+		return errors.New("the client saw an ordinary end instead of a reset")
+	case b.takerEnd.Before(early):
+		return fmt.Errorf("the tunnel ended %s after the commit, with T=%s", b.takerEnd.Sub(before).Round(time.Millisecond), headT)
+	case b.sampled.After(latest):
+		return fmt.Errorf("the client was reset %s after the commit, want T+F+1s at the latest", b.sampled.Sub(after).Round(time.Millisecond))
+	case most >= total:
+		return notMeasured("the whole agreement was passed on before T")
+	case b.ended:
+		return nil // The far side has read an ordinary end, and so it may not see the reset.
+	}
+	_, err, at, timedOut := b.reply.Wait(time.Until(latest.Add(ptTol)))
+	if timedOut || at.After(latest) || !ptIsReset(err) {
+		return fmt.Errorf("the far side was not reset within T+F+1s after the commit: %w", err)
 	}
 	return nil
 }

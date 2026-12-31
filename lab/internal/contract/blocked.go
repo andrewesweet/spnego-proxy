@@ -33,6 +33,13 @@ func (e *tunnelEnd) closeWrite() error {
 	return c.CloseWrite()
 }
 
+func (e *tunnelEnd) transport() net.Conn {
+	if tc, ok := e.conn.(*tls.Conn); ok {
+		return tc.NetConn()
+	}
+	return e.conn
+}
+
 type tunnelRig struct {
 	p      *env.Proxy
 	srv    *ptServer
@@ -190,6 +197,7 @@ type blockedTunnel struct {
 	looked    time.Time
 	trickle   []trickled
 	quiet     bool
+	ended     bool // The taker has ended its sending.
 	takerEnd  time.Time
 	takerFIN  bool
 	takerGone bool
@@ -277,9 +285,23 @@ func (b *blockedTunnel) look() error {
 	return nil
 }
 
+// take reads at most n bytes that have arrived.
+func (b *blockedTunnel) take(n int) int64 {
+	queued := b.taker.br.Buffered()
+	_ = b.taker.conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+	got, _ := io.CopyN(io.Discard, b.taker.br, int64(n))
+	b.buffered += got + int64(b.taker.br.Buffered()-queued)
+	return got
+}
+
 func (b *blockedTunnel) sample(before, looked time.Time, own, peer *tcpRow) {
 	b.looked = looked
+	half := own != nil && b.ended && (own.state == tcpFinWait1 || own.state == tcpFinWait2)
 	switch {
+	case half:
+	case own != nil && b.ended && (own.state == tcpTimeWait || own.state == tcpClosing):
+		b.takerFIN, b.takerGone, b.takerEnd = true, true, b.looked
+		return
 	case own == nil || own.state != tcpEstablished && own.state != tcpCloseWait:
 		b.takerGone, b.takerEnd = true, b.looked
 		return
@@ -438,20 +460,27 @@ func socketInfo(conn net.Conn, need uint32) ([]byte, error) {
 }
 
 func (b *blockedTunnel) abortWhileHeld(ctx context.Context) (time.Time, error) {
+	if err := b.waitHeld(ctx); err != nil {
+		return time.Time{}, err
+	}
+	at := time.Now()
+	closeRuleReset(b.giver.transport())
+	return at, nil
+}
+
+func (b *blockedTunnel) waitHeld(ctx context.Context) error {
 	const rest = time.Second
 	if err := b.watch(ctx, func() bool { return b.looked.After(b.still.Add(rest)) }); err != nil {
-		return time.Time{}, err
+		return err
 	}
 	if b.takerGone {
-		return time.Time{}, fmt.Errorf("%s: its connection ended before the abort", b.name)
+		return fmt.Errorf("%s: its connection ended before the abort", b.name)
 	}
 	if err := b.full(); err != nil {
-		return time.Time{}, err
+		return err
 	}
 	b.quiet = true
-	at := time.Now()
-	closeRuleReset(b.giver.conn)
-	return at, nil
+	return nil
 }
 
 func abortedWhileHeld(ctx context.Context, cc *CaseContext, side string, room bool) error {
