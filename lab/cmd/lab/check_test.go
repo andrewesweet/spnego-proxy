@@ -27,7 +27,7 @@ func TestCheckToolchain(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, ok := range map[string]bool{"x": true, "y": false, "unpinned": false} {
-		if err := checkToolchain(file, name, "."); (err == nil) != ok {
+		if err := checkToolchain(file, env.Contestant{Port: name}, "."); (err == nil) != ok {
 			t.Errorf("%s: err = %v, want ok = %v", name, err, ok)
 		}
 	}

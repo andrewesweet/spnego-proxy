@@ -82,7 +82,7 @@ func runNative(args []string) int {
 	slots := make(chan struct{}, *jobs)
 	var wg sync.WaitGroup
 	for i, e := range rules {
-		if reason := e.NotApplicable[*name]; reason != "" {
+		if reason := e.NotApplicable[c.Port]; reason != "" {
 			verdicts[i], details[i] = "NOT-APPLICABLE", reason
 			continue
 		}
@@ -97,7 +97,7 @@ func runNative(args []string) int {
 			ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 			defer cancel()
 			verdicts[i] = "PASS"
-			if err := checkNative(ctx, filepath.Join(root, c.Dir), check); err != nil {
+			if err := checkNative(ctx, filepath.Join(root, c.Dir), c.Environ(), check); err != nil {
 				verdicts[i], details[i] = "FAIL", err.Error()
 			}
 		})
@@ -130,12 +130,12 @@ func runNative(args []string) int {
 	return 0
 }
 
-func checkNative(ctx context.Context, dir string, check env.NativeCheck) error {
+func checkNative(ctx context.Context, dir string, environ []string, check env.NativeCheck) error {
 	if check.Run == "" || len(check.Expect) == 0 {
 		return errors.New("a check needs a command and the lines that prove its tests ran")
 	}
 	cmd := exec.CommandContext(ctx, "bash", "-c", check.Run)
-	cmd.Dir = dir
+	cmd.Dir, cmd.Env = dir, environ
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {

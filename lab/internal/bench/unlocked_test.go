@@ -91,4 +91,13 @@ func TestCompilerVersionOfTheContestant(t *testing.T) {
 	if _, versions := collectVersions(t.Context(), root); versions["blood"] != "pinned" {
 		t.Errorf("got %q, want the version in the directory of the contestant", versions["blood"])
 	}
+
+	write(filepath.Join(bin, "blood"), "#!/bin/sh\necho ${BLOOD_TOOLCHAIN:-none}\n", 0o755)
+	write(filepath.Join(root, "lab", "contestants", "blood.json"), `{"dir":"ports/blood","toolchain":"1","build":{"dev":"true"}}`, 0o644)
+	write(filepath.Join(root, "lab", "toolchains.json"), `[{"name":"blood","version":"1","env":{"BLOOD_TOOLCHAIN":"one"}},
+		{"name":"blood","version":"2","env":{"BLOOD_TOOLCHAIN":"two"}}]`, 0o644)
+	_, versions := collectVersions(t.Context(), root, Contestant{Settings: "blood@2"}, Contestant{Settings: "blood"})
+	if versions["blood"] != "one" || versions["blood@2"] != "two" {
+		t.Errorf("got %q, want the version of each compiler that is named", versions)
+	}
 }

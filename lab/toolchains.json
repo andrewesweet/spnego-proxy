@@ -11,9 +11,23 @@
   },
   {
     "name": "blood",
+    "version": "0.0.25",
     "clang": 20,
+    "env": {
+      "BLOOD_TOOLCHAIN": "0.0.25"
+    },
     "run": "blood --version",
     "want": "blood 0.0.25 (store vintage #e480e909)"
+  },
+  {
+    "name": "blood",
+    "version": "0.0.28",
+    "clang": 20,
+    "env": {
+      "BLOOD_TOOLCHAIN": "0.0.28"
+    },
+    "run": "blood --version",
+    "want": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)"
   },
   {
     "name": "goose",

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -208,6 +209,7 @@ func buildOnce(ctx context.Context, root string, c env.Contestant, profile strin
 		return nil, fmt.Errorf("contestant %s: no %s build profile", c.Name, profile)
 	}
 	extraEnv := expandContestantEnv(c, runtime.NumCPU())
+	maps.Copy(extraEnv, c.CompilerEnv)
 	var rows []BuildRow
 	for _, phase := range []string{"clean", "noop", "oneline"} {
 		if phase == "oneline" {

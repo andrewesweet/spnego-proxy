@@ -18,7 +18,7 @@ var (
 	clangVersion = regexp.MustCompile(`clang version ([0-9]+)`)
 )
 
-// Blood 0.0.25 fails if $BLOOD_CC does not begin with clang, and a profile's
+// Blood fails if $BLOOD_CC does not begin with clang, and a profile's
 // format version (12 for LLVM 19, 20 and 21) cannot tell which clang took it.
 func (c Contestant) CheckClang(ctx context.Context) error {
 	if c.Clang == 0 {
@@ -54,14 +54,17 @@ func bloodClang() (cc, from string) {
 }
 
 type Toolchain struct {
-	Name  string `json:"name"`
-	Clang int    `json:"clang"`
-	CC    string `json:"cc"`
-	Run   string `json:"run"`
-	Want  string `json:"want"`
+	Name    string            `json:"name"`
+	Version string            `json:"version"`
+	Clang   int               `json:"clang"`
+	CC      string            `json:"cc"`
+	Env     map[string]string `json:"env"`
+	Run     string            `json:"run"`
+	Want    string            `json:"want"`
 }
 
-func PinnedToolchain(file, name string) (pin Toolchain, ok bool, err error) {
+// PinnedToolchain needs a version only if the file has more than one for the name.
+func PinnedToolchain(file, name, version string) (pin Toolchain, ok bool, err error) {
 	data, err := os.ReadFile(file)
 	if err != nil {
 		return pin, false, err
@@ -70,12 +73,24 @@ func PinnedToolchain(file, name string) (pin Toolchain, ok bool, err error) {
 	if err := json.Unmarshal(data, &pins); err != nil {
 		return pin, false, fmt.Errorf("%s: %w", file, err)
 	}
+	var found []Toolchain
+	var versions []string
 	for _, p := range pins {
-		if p.Name == name {
-			return p, true, nil
+		if p.Name != name {
+			continue
+		}
+		versions = append(versions, p.Version)
+		if version == "" || p.Version == version {
+			found = append(found, p)
 		}
 	}
-	return pin, false, nil
+	switch {
+	case len(found) == 1:
+		return found[0], true, nil
+	case version == "" && len(found) == 0:
+		return pin, false, nil
+	}
+	return pin, false, fmt.Errorf("%s: %s with version %q: want one of %q", file, name, version, versions)
 }
 
 func newestClang(dirs []string) string {
