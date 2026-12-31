@@ -1,6 +1,6 @@
 # Running log of the Blood port
 
-Blood 0.0.25. Newest entries last. The final report compares this log with the ones for Go and Rust.
+Blood 0.0.28 since 30 December, 0.0.25 before. Newest entries last. The final report compares this log with the ones for Go and Rust.
 
 ## C and FFI
 
@@ -2036,3 +2036,96 @@ without the hold.
 Eleven planted faults, among them never letting go, letting go at once, never holding again
 and the option on the wrong socket. At first four of them passed the tests. All fail
 one now.
+
+## 30 December: Blood 0.0.28
+
+Read: the release notes, `UPGRADE.md` and `api-diff.txt` of 0.0.26, 0.0.27 and 0.0.28, the skill and the
+guide of 0.0.28 against those of 0.0.25, the migration rules, and the pull requests that a line below names.
+
+Two programs. The first is the move alone. The second has what is new for us.
+
+### What touches this port
+
+| Change | What it asks | What was done |
+| --- | --- | --- |
+| The lowest pin is 0.0.26 | A new `toolchain:` | `blood rewrite --to 0.0.28` changed that line and no other |
+| The lock names a tag of `verify` | A new lock | `blood pkg update` |
+| Other formats of store and cache | A new store, a new profile | Both |
+| `{ CONST }` in a pattern always makes a local (#7118) | Another meaning without an error | We have no such pattern |
+| `Vec.filled` needs `Clone` | Bounds | `Used` has it |
+| `provide` of an `extern service` below the root needs it in `needs` | Move or name it | All of ours stand in `main` or in tests |
+| `fork` refuses a layer with state from a `provide` inside its scope | Move the `provide` | Ours stand inside the `fork`, or the tasks that use them have a scope of their own inside |
+| Typed C pointers must come from `std.ffi` (#12333) | Use those | Ours do |
+| A local with a literal that changes later is owned | `clone` of a borrowed text | No such place |
+| `Poll.wait` keeps its list of 512 events (#8209). Before, each wait cleared 8 KiB on the stack | Nothing | A request waits twice. `callgrind` counts 16,500 fewer cleared bytes for a request and 46,800 for a tunnel. The other instructions stay the same, 9,400 to 10,200 and about 106,000 |
+| `Poll.wait` reads no clock without a scope that can be cancelled (#8209) | Nothing | |
+| `Stdio.eprintln` blocks SIGPIPE before each write and frees it after (#10803) | Nothing, but it makes two system calls for a line, so two for a tunnel | Repaired in the second program |
+| The architecture comes from the ELF vector instead of `uname` (#9986) | Nothing | 9 calls fewer in a run |
+| 2 and 4 parts for the release build of a small program (#12107) | Nothing | Program size and build time are below |
+
+The first program changes no line of Blood code. Both compilers accept it.
+
+### What looked relevant and is not
+
+| Change | Why not |
+| --- | --- |
+| `tls.Tls`, `tls.awslc` | TLS 1.3 only, as smallest and largest version. Users need 1.2, and the contract has cases for it |
+| `crypto.Crypto`, `crypto.awslc` | HMAC with SHA-2, PBKDF2 with SHA-256, Argon2, Ed25519, AES-GCM. Kerberos needs SHA-1 and AES with CTS |
+| `Ffi.archives` | Measured below, not taken |
+| `recv` instead of `read`, no look at the blocking state (#8203) | Nothing changed for us: 1,202 `recvfrom` for 401 requests with both |
+| Socket waits that wake when their scope ends (#8267) | Our tasks end by a closed channel or their own deadline |
+| `Box` for linear values, default values in service calls, `std.Unsafe` beside other layers | No place would get shorter or cheaper |
+| `std.url` | The contract asks for the rules of Go's `net/url` |
+| `Bytes.with_vec`, `NonEmptyVec`, `set_v6_only`, `AccessAdvice` | No use |
+| `bytes.Writer` gone, `blood daemon` gone, `Grant` with `source:` | We use none of them. The notes of `blood rewrite` about `Writer` are for our own `OpenSsl.new` |
+| `BinaryHeap` lost a field | `lane.blood` has one for each loop |
+| The naming rules of the linter | Off by default, now as before |
+
+### TLS: which library
+
+The three choices, with 0.0.28 and the same code around them:
+
+| | OpenSSL of the system | Our bindings to the pinned AWS-LC | `tls.awslc` |
+| --- | --- | --- | --- |
+| TLS 1.2 | Yes | Yes | No |
+| Size of the program | 1,146 kB | 4,237 kB | |
+| Memory of 500 silent tunnels, control group, four runs | 2.54 to 2.57 MiB | 2.53 to 2.57 MiB | |
+| PSS of the same | 2.2 to 2.8 MiB | 3.2 to 3.4 MiB | |
+| Own memory before the first login | 1,296 KiB | 944 KiB | |
+| The same after the first login | 1,476 KiB | 1,480 KiB | |
+| Contract, one worker | 245 pass | 239 pass, 6 fail | |
+| A hole in the library is closed by | An update of the system | A new release of the proxy | A new release of the proxy |
+
+The memory before the login comes back because MIT Kerberos loads `spake.so`, a part of its own package, and that
+loads the `libcrypto` of the system. So the process has both libraries and no gain. They do not clash:
+the archive puts `anomaly_awslc_` before each name, and `libkrb5` itself has no tie to `libcrypto`.
+
+The six failures are one fault. AWS-LC has a verify result other than "ok" before any certificate has come, so
+errors of the handshake look like errors of the certificate. That can be repaired. Not so: AWS-LC looks for the
+certificates of the system in `/etc/ssl` only, and it has no `SSL_rstate_string`, no anonymous ciphers for our tests
+and no `SSL_CTX_ctrl`. **OpenSSL stays.**
+
+### The second program
+
+One change: `Log.Live` writes its line with `write_err_bytes`, which is what `eprintln` was in 0.0.25. The proxy
+ignores SIGPIPE before it serves, so the mask did nothing. 20 tunnels made 74 calls of `rt_sigprocmask`,
+and make 28 again, as with 0.0.25.
+
+Nothing else in the three releases helps the proxy.
+
+### Build time and size
+
+From an empty store, three builds of each in turn, on 8 cores of the shared Linux host, with the machine's lock held:
+
+| | 0.0.25 | 0.0.28 |
+| --- | --- | --- |
+| Release build | 6.1 to 6.8 s | 4.8 to 6.3 s |
+| Build for development | 2.9 to 3.2 s | 1.7 to 2.4 s |
+| Release program | 1,151,784 bytes | 1,144,960 bytes, also with the second change |
+| Program for development | 3,840,688 bytes | 3,109,456 bytes |
+
+### A test that asked for too much
+
+One unit test failed once in about 40 runs, with 0.0.25 as well: "both sockets of a long answer get their limits". It
+wanted at most the room of the client in hand. The proxy reads while it holds less than that, so the last
+read may come on top. The test now allows that read.

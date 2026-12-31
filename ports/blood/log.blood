@@ -30,7 +30,8 @@ pub layer Log.Live(debug: bool): Log needs { std.sys.Stdio, std.sys.Clock } {
     fn enabled(level: Level) -> bool { debug || !(level is .Debug) }
     fn event(level: Level, msg: str, attrs: Vec<Attr>) {
         if debug || !(level is .Debug) {
-            std.sys.Stdio.eprintln(log_line(std.sys.Clock.wall(), level, msg, attrs))
+            // `eprintln` would mask SIGPIPE around each line; the running proxy ignores that signal.
+            std.sys.Stdio.write_err_bytes("${log_line(std.sys.Clock.wall(), level, msg, attrs)}\n") ?? ()
         }
     }
 }
