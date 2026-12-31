@@ -99,7 +99,7 @@ contain none of these changes, and no switch for them.
 | Login thread while it holds the shared mutex | The same. The half-made change is not kept |
 | Login thread, during the drain | The request that waits gets its 503, and the process ends |
 
-**Planted faults.** `test.sh faults` plants 80 faults, one at a time. First every check has to pass without a fault. Then
+**Planted faults.** `test.sh faults` plants 83 faults, one at a time. First every check has to pass without a fault. Then
 the check of each fault must fail, and must say what the list in `test.sh` expects.
 
 Not covered: a failed check in the main thread ends the process. That thread reads the flags, waits for the

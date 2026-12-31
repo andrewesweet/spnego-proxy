@@ -519,8 +519,8 @@ fn watch_again(k: i64) {
     rest_marker();
 }
 
-// The lost worker may have left the counts of this loop between two states, or a client in a
-// queue without a wake-up.
+// The lost worker may have left the counts of this loop between two states, a client in the
+// queue of another loop without a wake-up, or a message that it has read and not acted upon.
 fn count_anew(served: i64) {
     shared::with(hub) {
         shared::set(shared::me, shared::SERVED, served);
@@ -589,8 +589,6 @@ fn begin(from: i32, memory: u64, wake: i32) {
     net::now = clock_ns();
     shared::with(hub) {};
     if hub.stop_at == 0 { listen(true); }
-    // A message to the lost worker may have been read and not acted upon.
-    sys::wake(wake);
 }
 
 thread_fn worker(from: i32, memory: u64, wake: i32) {

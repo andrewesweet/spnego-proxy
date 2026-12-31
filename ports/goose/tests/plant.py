@@ -131,7 +131,7 @@ PLANTS = {
     "left-open": [("events.goose", "    if conn::header.fresh >= 0 { sys::close_with_reset(conn::header.fresh); }\n", "")],
     "unwoken": [("events.goose", "        hub.deaf = false;\n    };\n    shared::wake_all(hub);\n", "        hub.deaf = false;\n    };\n")],
     "lost-mutex": [("shared.goose", "mutexattr_setrobust(attr[0], 1);", "mutexattr_setrobust(attr[0], 0);")],
-    "late-stop": [("events.goose", "    // A message to the lost worker may have been read and not acted upon.\n    sys::wake(wake);\n", "")],
+    "late-stop": [("events.goose", "        hub.deaf = false;\n    };\n    shared::wake_all(hub);\n", "        hub.deaf = false;\n    };\n")],
     "any-interim": [("exchange.goose", "!conn::cur.up_begun && !conn::cur.told;", "!conn::cur.up_begun && !conn::cur.started;")],
     "sixteen": [("lookup.goose", "    while p != 0 {", "    while p != 0 && out.len < 16 {")],
     "side-of-all": [("http.goose", "            c.side = 0;\n", "")],
