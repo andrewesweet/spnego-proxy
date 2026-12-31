@@ -1378,7 +1378,18 @@ polls in place of 22, so once more the CPU did not fall in step with the calls.
 
 ### The second race
 
-The last three ideas race together, against the program with the first two. The result is not in yet.
+The last three ideas raced together, against the program with the first two. 16 blocks again, 451 rows,
+none invalid. The gain is in per cent, the interval is that of new over old.
+
+| Metric | Gain | 95 % interval |
+| --- | --- | --- |
+| S2 CPU, one core, with the LAN delay | 3.3 | [0.957, 0.970] |
+| S2 CPU, one core | 1.7 | [0.979, 0.986] |
+| S2 CPU, two cores | 0.5, not proven | [0.981, 1.032] |
+| S5 | 2.0 | [0.967, 0.992] |
+
+**The bundle stays**, by S2 CPU with the LAN delay. No loss has an interval that excludes 1. The largest
+one is p99 of S1 on one core with 5.7 %, and its interval is [0.977, 1.234].
 
 ### Answers to the pool
 
@@ -1390,7 +1401,7 @@ names an answer that has changed or is new.
 | Pattern with gaps for the heads, shared by the connections of a loop (rounds five and six, Goose two) | Adopted | Dropped before on a count alone. Both heads of a request take 130 ns now, 423 before |
 | The loop waits in its own epoll set (round five) | Tried, harm in S2 | Dropped at 4.5 % before. This form also waited between the events of tunnels |
 | No look at an idle server connection (round six) | Adopted | Dropped on a guess. Epoll tells the loop of an end or a byte. All news of a turn is marked before the first request goes out, so no more requests than before meet a dead connection that the loop knows of. After a full batch of 128 events the loop still looks |
-| Empty the buffer pools after a burst (round four) | Bundle | 2 % before, too little alone |
+| Empty the buffer pools after a burst (round four) | Adopted, in the bundle | 2 % before, too little alone |
 | Profile of the lab's scenarios for the compiler (rounds one to three, Goose two) | The earlier answer stands | Built again with 60 s of new samples, nine tenths of them in system calls. It had 1.017 and 1.012 before, both with 1 in the interval. The race took six programs at most, and the others promised more |
 | Pipes of 1 MiB for bodies as well (round two, Goose two) | Tried again without a gain | See `splice` below |
 | `poll` before `accept` (rounds two and six) | Tried again without a gain | An `accept4` in vain takes 1.25 µs and a `ppoll` 0.16. That is 0.6 % of a tunnel |
