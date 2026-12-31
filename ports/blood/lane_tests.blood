@@ -2094,6 +2094,40 @@ test "half a head and a waiting server connection hold no large buffer" {
     }
 }
 
+fn client_after_the_holder(hub: Hub, mut l: Lane, now: u64) -> Accepted needs { Sockets, std.sys.Clock, std.tasks.Tasks } {
+    let holds = Atomic.new<bool>(false)
+    let got = Accepted.Nobody
+    scope {
+        let other = fork {
+            hub.backoff.with { mut b =>
+                holds.store(true, .SeqCst)
+                std.sys.Clock.sleep(std.time.millis(20))
+                b.delay = 1
+            }
+        }
+        while !holds.load(.SeqCst) {}
+        got = l.next_client(hub, now)
+        assert hub.backoff.with({ mut b => std.mem.take(mut b.delay) }) == 1
+        std.tasks.Task.join_ok(move other)
+    }
+    got
+}
+
+test "a loop that finds the lock taken again and again waits for it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false), std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let door = std.os.into_raw(move listener)
+        let r = new_rig()?
+        r.hub.listener = door
+        let missed = r.hub.backoff.with { mut _ => r.l.next_client(r.hub, SECOND) }
+        assert missed is .Nobody && r.l.patient_until == SECOND + SO_SOON
+        assert client_after_the_holder(r.hub, mut r.l, SECOND + 1) is .Nobody
+        assert r.l.patient_until == SECOND + SO_SOON
+        r.end()
+    }
+}
+
 test "a dial that nobody answers is refused" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (closed, nobody) = open_door()?

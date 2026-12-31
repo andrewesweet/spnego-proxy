@@ -668,6 +668,7 @@ struct Lane {
     stopping: bool
     accepting: bool
     accept_at: u64
+    patient_until: u64 = 0
 }
 
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
@@ -924,6 +925,8 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
     l.slots[slot].is_live() && l.slots[slot].session.phase == phase && l.slots[slot].session.work[0].pending == serial
 }
 
+const SO_SOON: u64 = MILLISECOND / 10
+
 /// Whether another client may wait.
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -936,8 +939,7 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         return false
     }
     let .Some(place) = hub.take_place() else { return false }
-    // Whoever holds the lock takes this client, and the poller reports the next one again.
-    let outcome = hub.backoff.try_with { mut b => b.accept(hub.listener, hub.config.keepalive, now) } ?? .Nobody
+    let outcome = l.next_client(hub, now)
     if outcome is .Client { fd, peer } {
         l.admit(hub, fd, peer, now, place)
         return true
@@ -952,6 +954,16 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         },
     }
     false
+}
+
+/// Whoever holds the lock takes this client, and the poller reports the next one again. If the lock is
+/// taken a second time so soon, its holder may wait for a processor, and to sleep beats asking again.
+fn Lane.next_client(mut l: Lane, hub: Hub, now: u64) -> Accepted needs { Sockets } {
+    if now < l.patient_until { return hub.backoff.with { mut b => b.accept(hub.listener, hub.config.keepalive, now) } }
+    let tried = hub.backoff.try_with { mut b => b.accept(hub.listener, hub.config.keepalive, now) }
+    if tried is .Some(outcome) { return outcome }
+    l.patient_until = now + SO_SOON
+    .Nobody
 }
 
 fn Lane.pause_accepting(mut l: Lane, hub: Hub, until: u64) needs { std.sys.Poll, Log } {
