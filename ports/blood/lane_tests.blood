@@ -1734,6 +1734,19 @@ test "a loop leaves a client to the loop that accepts already" {
     }
 }
 
+test "a connection that ends gives its buffers back empty" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        while (try r.l.spares.held.pop()).is_ok() {}
+        r.l.slots[0].session.client.rx.push_str("an unread request that is longer than a short string")
+        r.l.slots[0].session.server.tx.push_str("an unsent request that is longer than a short string")
+        r.l.close(r.hub, 0, false)
+        assert r.l.spares.held.len() == 2
+        for b in r.l.spares.held { assert b.is_empty() && b.cap() > 0 }
+        r.end()
+    }
+}
+
 test "a full house stops listening until the first place in the queue is free" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let door = quiet_door()?
