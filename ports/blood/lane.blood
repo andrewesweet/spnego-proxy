@@ -900,7 +900,8 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         return false
     }
     let .Some(place) = hub.take_place() else { return false }
-    let outcome = hub.backoff.with { mut b => b.accept(hub.listener, now) }
+    // Whoever holds the lock takes this client, and the poller reports the next one again.
+    let outcome = hub.backoff.try_with { mut b => b.accept(hub.listener, now) } ?? .Nobody
     if outcome is .Client { fd, peer } {
         l.admit(hub, fd, peer, now, place)
         return true
