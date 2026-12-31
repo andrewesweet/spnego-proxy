@@ -2,8 +2,10 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/json"
 	"log/slog"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -45,8 +47,9 @@ func TestClosedLineMatchesTheGeneralOne(t *testing.T) {
 			closedTunnel(client, "[2001:db8::1]:443", "", 0, 0),
 			closedTunnel(client, "<a>&'b:443", "proxy.example:1", 0, -1),
 		} {
-			if got, want := string(appendClosedLine(nil, now, tun)), generalClosedLine(t, now, tun); got != want {
-				t.Errorf("got  %swant %s", got, want)
+			line, ok := appendClosedLine(nil, now, tun)
+			if want := generalClosedLine(t, now, tun); !ok || string(line) != want {
+				t.Errorf("got  %swant %s", line, want)
 			}
 		}
 	}
@@ -69,6 +72,27 @@ func TestLogHandlerWritesClosedTunnels(t *testing.T) {
 		_, want, _ := bytes.Cut([]byte(generalClosedLine(t, time.Now(), tun)), []byte(`"level"`))
 		if !bytes.Equal(got, want) {
 			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+type addrPortConn struct{ addrConn }
+
+func (c addrPortConn) remoteAddress() netip.AddrPort { return c.addr.(*net.TCPAddr).AddrPort() }
+
+func TestLogHandlerEscapesTheZoneOfAClient(t *testing.T) {
+	before := slog.Default()
+	defer slog.SetDefault(before)
+	client := addrConn{addr: &net.TCPAddr{IP: net.ParseIP("fe80::1"), Port: 50000, Zone: `vlan"1`}}
+	for name, conn := range map[string]net.Conn{"text": client, "number": addrPortConn{client}} {
+		var out bytes.Buffer
+		slog.SetDefault(slog.New(NewLogHandler(&out)))
+		closedTunnel(conn, "a.example:443", "", 1, 2).logClosed()
+		var line struct {
+			Client string `json:"client_addr"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &line); err != nil || line.Client != client.addr.String() {
+			t.Errorf("%s: %v in %s", name, err, out.Bytes())
 		}
 	}
 }
