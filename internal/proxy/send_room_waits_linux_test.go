@@ -101,7 +101,7 @@ func sendUrgent(t *testing.T, conn *net.TCPConn) {
 }
 
 func TestClientThatReadsAnotherAnswerFirst(t *testing.T) {
-	const body = 3 << 20
+	const body = 2 << 20 // the sockets must hold all of it
 	for _, way := range []struct {
 		chunked bool
 		timeout time.Duration
