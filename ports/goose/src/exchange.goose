@@ -26,7 +26,7 @@ const VERSION = "HTTP/1.";
 var piece:  u8[>..<] = [];
 var plain:  u8[>..<] = [];
 var framed: u8[>..<] = [];
-// While it is set, what goes to the client is added to request::out.
+// While it is set, content is added to request::out and not sent.
 var gathers: bool = false;
 // The cause that ends the exchange, set in the step that finds it.
 var trouble: answer::Cause = answer::Cause.None;
@@ -132,7 +132,7 @@ fn feed_up(bytes: const u8[:]) -> i64 {
     conn::cur.up_begun = true;
     if conn::cur.up == http::Framing.Length {
         let n = min(conn::cur.up_left, bytes.len);
-        net::give(conn::cur.server, bytes[..n]);
+        if gathers { request::out.append(bytes[..n]); } else { net::give(conn::cur.server, bytes[..n]); }
         conn::cur.up_left -= n;
         conn::cur.up_done = conn::cur.up_left == 0;
         return n;
@@ -457,6 +457,19 @@ fn fits() -> bool {
     return !conn::cur.direct || str(conn::host(), ":", conn::cur.port) == blob::text(conn::cur.peer);
 }
 
+// Sends the head in request::out, and with it the start of a sized upload that came with it.
+fn send() {
+    let waiting = blob::len(conn::cur.inbox);
+    if conn::cur.up == http::Framing.Length && !conn::cur.up_done && waiting > 0 && waiting <= GATHERED {
+        gathers = true;
+        piece.clear();
+        blob::read_all(conn::cur.inbox, piece);
+        blob::skip(conn::cur.inbox, feed_up(piece));
+        gathers = false;
+    }
+    net::give(conn::cur.server, request::out);
+}
+
 // Sends the head, and a token when the upstream proxy needs one.
 fn send_head(with_token: bool) -> bool {
     request::out.clear();
@@ -467,7 +480,7 @@ fn send_head(with_token: bool) -> bool {
         request::out.append("\r\n");
     }
     request::out.append("\r\n");
-    net::give(conn::cur.server, request::out);
+    send();
     return true;
 }
 
@@ -525,7 +538,7 @@ coro fn connected() -> answer::Cause {
     conn::cur.serial = 0;
     if fits() {
         request::out.append("\r\n");
-        net::give(conn::cur.server, request::out);
+        send();
         return answer::Cause.None;
     }
     blob::set(conn::cur.head, request::out);
