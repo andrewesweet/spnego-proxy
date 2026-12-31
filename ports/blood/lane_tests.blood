@@ -1528,7 +1528,8 @@ test "both sockets of a long answer get their limits and lose them with the answ
         let room = r.l.slots[1].session.most_down()
         assert room < MOST_HELD && unsent_limit(r.l.slots[1].session.client.fd) == room
         assert is_held(r.l.slots[1].session.server.fd) && !is_held(r.l.slots[1].session.client.fd)
-        assert r.l.slots[1].session.client.waiting() <= room && far.waiting() > 0
+        // The read that fills the room may bring more than fits.
+        assert r.l.slots[1].session.client.waiting() < room + READ_SIZE && far.waiting() > 0
         let let_go = false
         for _ in 0..20_000 {
             if client.rx.len() > 600_000 { break }
