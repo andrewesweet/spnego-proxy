@@ -1737,13 +1737,34 @@ test "a loop leaves a client to the loop that accepts already" {
 test "a connection that ends gives its buffers back empty" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
-        while (try r.l.spares.held.pop()).is_ok() {}
+        r.l.spares = Spares {}
         r.l.slots[0].session.client.rx.push_str("an unread request that is longer than a short string")
         r.l.slots[0].session.server.tx.push_str("an unsent request that is longer than a short string")
         r.l.close(r.hub, 0, false)
-        assert r.l.spares.held.len() == 2
+        assert r.l.spares.held.len() == 2 && r.l.spares.roomy.is_empty()
         for b in r.l.spares.held { assert b.is_empty() && b.cap() > 0 }
         r.end()
+    }
+}
+
+test "a read gets a buffer with room for a whole one, and the stock of them stays small" {
+    let p = Spares {}
+    let small = std.bytes.Bytes.with_capacity(READ_SIZE / 2)
+    p.take_back(mut small)
+    let b = std.bytes.Bytes.new()
+    p.lend_to_read(mut b)
+    assert b.cap() >= READ_SIZE && p.held.len() == 1
+    p.take_back(mut b)
+    assert p.roomy.len() == 1 && b.cap() == 0
+    p.roomy.clear()
+    p.lend(mut b)
+    assert b.cap() > 0 && b.cap() < READ_SIZE
+    for (size, kept) in [(LARGEST_SPARE + 1, 0u64), (READ_SIZE, ROOMY_SPARES)] {
+        for _ in 0..ROOMY_SPARES + 2 {
+            let old = std.bytes.Bytes.with_capacity(size)
+            p.take_back(mut old)
+        }
+        assert p.roomy.len() == kept
     }
 }
 
