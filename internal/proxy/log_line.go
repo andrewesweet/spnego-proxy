@@ -41,19 +41,28 @@ func (h *LogHandler) tunnelClosed(t *tunnel) bool {
 	l := h.out
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.buf = appendClosedLine(l.buf[:0], time.Now(), t)
+	var ok bool
+	if l.buf, ok = appendClosedLine(l.buf[:0], time.Now(), t); !ok {
+		return false
+	}
 	_, _ = l.w.Write(l.buf)
 	return true
 }
 
-func appendClosedLine(p []byte, now time.Time, t *tunnel) []byte {
+// appendClosedLine gives false if the address of the client is no plain text. The
+// zone in it is the name of a network interface.
+func appendClosedLine(p []byte, now time.Time, t *tunnel) ([]byte, bool) {
 	p = append(p, `{"time":"`...)
 	p = now.AppendFormat(p, time.RFC3339Nano)
 	p = append(p, `","level":"INFO","msg":"tunnel closed","client_addr":"`...)
+	address := len(p)
 	if s, ok := t.halves[0].src.(interface{ remoteAddress() netip.AddrPort }); ok {
 		p = s.remoteAddress().AppendTo(p)
 	} else {
 		p = append(p, t.halves[0].src.RemoteAddr().String()...)
+	}
+	if !isPlainText(p[address:]) {
+		return p, false
 	}
 	p = append(append(p, `","target":"`...), t.target...)
 	p = append(append(p, `","reason":"`...), t.reason...)
@@ -63,11 +72,11 @@ func appendClosedLine(p []byte, now time.Time, t *tunnel) []byte {
 		p = append(append(p, `,"upstream_addr":"`...), t.upstream...)
 		p = append(p, '"')
 	}
-	return append(p, "}\n"...)
+	return append(p, "}\n"...), true
 }
 
 // isPlainText reports whether s stands in JSON as it is.
-func isPlainText(s string) bool {
+func isPlainText[T string | []byte](s T) bool {
 	for i := range len(s) {
 		if c := s[i]; c < ' ' || c > '~' || c == '"' || c == '\\' {
 			return false
