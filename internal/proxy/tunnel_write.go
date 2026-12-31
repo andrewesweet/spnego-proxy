@@ -17,6 +17,8 @@ type tunnelConn struct {
 	tlsTransport bool
 	records      tlsRecords
 	passesOn     atomic.Bool
+	answering    bool // the 2xx is no progress of the tunnel
+	cutoff       atomic.Pointer[time.Time]
 }
 
 // crypto/tls accepts a transport FIN between records as EOF. For a proxy
@@ -79,12 +81,9 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 	}
 	total := 0
 	for len(p) > 0 {
-		if err := c.SetWriteDeadline(time.Now().Add(clock.timeout)); err != nil {
-			return total, err
-		}
-		n, err := writeTunnelChunk(c.Conn, p, clock.timeout)
+		n, err := c.writeSome(p, clock)
 		if n > 0 {
-			if !c.tlsTransport || c.passesOn.Load() {
+			if !c.answering && (!c.tlsTransport || c.passesOn.Load()) {
 				clock.touch()
 			}
 			total += n
@@ -100,22 +99,68 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 	return total, nil
 }
 
-func writeTunnelBuffered(conn net.Conn, p []byte, timeout time.Duration) (int, error) {
-	deadline := time.Now().Add(timeout)
+func (c *tunnelConn) writeSome(p []byte, clock *tunnelClock) (int, error) {
+	stalled := time.Now().Add(clock.timeout)
 	for {
-		probe := time.Now().Add(timeout / 4)
-		if deadline.Before(probe) {
-			probe = deadline
+		until := stalled
+		if c.answering {
+			until = earlier(until, time.Now().Add(clock.remaining()))
 		}
-		if err := conn.SetWriteDeadline(probe); err != nil {
+		if err := c.allowWrites(until); err != nil {
 			return 0, err
 		}
-		n, err := conn.Write(p)
+		n, err := writeTunnelChunk(c, p, until)
+		if n > 0 || !c.answering || !isTimeoutError(err) || c.cutoff.Load() != nil {
+			return n, err
+		}
+		if clock.idle() {
+			return 0, errTunnelIdle
+		}
+		if !time.Now().Before(stalled) {
+			return 0, err
+		}
+	}
+}
+
+func earlier(a, b time.Time) time.Time {
+	if b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// allowWrites and cutWrites each write first and look second, so no write of
+// another goroutine outlives a cut.
+func (c *tunnelConn) allowWrites(until time.Time) error {
+	err := c.SetWriteDeadline(until)
+	if cutoff := c.cutoff.Load(); cutoff != nil {
+		err = c.SetWriteDeadline(*cutoff)
+	}
+	return err
+}
+
+func cutWrites(conn net.Conn, until time.Time) {
+	if tc, ok := conn.(*upstreamTLSConn); ok {
+		conn = tc.transport
+	}
+	if c, ok := conn.(*tunnelConn); ok {
+		c.cutoff.Store(&until)
+	}
+	_ = conn.SetWriteDeadline(until)
+}
+
+func writeTunnelBuffered(c *tunnelConn, p []byte, until time.Time) (int, error) {
+	quarter := time.Until(until) / 4
+	for {
+		if err := c.allowWrites(earlier(until, time.Now().Add(quarter))); err != nil {
+			return 0, err
+		}
+		n, err := c.Conn.Write(p)
 		if isTimeoutError(err) {
 			if n > 0 {
 				return n, nil
 			}
-			if time.Now().Before(deadline) {
+			if time.Now().Before(until) && c.cutoff.Load() == nil {
 				continue
 			}
 		}

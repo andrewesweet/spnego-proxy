@@ -389,7 +389,8 @@ Use `-idle-timeout` to adjust or `-idle-timeout 0` to disable.
 
 Transport activity in either direction refreshes the tunnel's shared idle
 budget. Received bytes and bytes accepted by the kernel for writing count
-as progress. With TLS to the upstream proxy, only bytes of the tunnel count.
+as progress. The answer to CONNECT does not, even if the client reads it late.
+With TLS to the upstream proxy, only bytes of the tunnel count.
 A TLS alert, a session ticket or a key update does not, but a record that is
 still arriving does. A one-way transfer stays open while that progress occurs
 within the timeout. With the timeout enabled, each destination write also
