@@ -170,8 +170,6 @@ pub struct Work {
     client_ip: str = ""
     pub bound: str = ""
     pub parked: Vec<Wire>
-    /// The last wait of the loop that reported the server.
-    pub told: u64 = 0
     request: Option<Box<Request>> = .None
     pattern: Option<Box<HeadPattern>> = .None
     /// The length of the head that fitted the pattern and waits for the look at the server.
@@ -897,11 +895,7 @@ fn Session.route(mut s: Session, move r: Request, cfg: Config, now: u64) -> Turn
     if !connect {
         if s.direct { s.leave_server() }
         s.direct = false
-        if !s.server.is_open() && (try s.work[0].parked.pop()).ok() is .Some(old) {
-            s.server = old
-            // The loop noted no reports for it.
-            s.work[0].told = NEVER
-        }
+        if !s.server.is_open() && (try s.work[0].parked.pop()).ok() is .Some(old) { s.server = old }
         if s.server.is_open() { return .Ask(.Probe) }
     } else {
         s.retire_server()
