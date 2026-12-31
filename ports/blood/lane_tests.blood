@@ -1713,6 +1713,27 @@ test "a place that was taken for nobody is free again" {
     }
 }
 
+test "a loop leaves a client to the loop that accepts already" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
+        let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let door = std.os.into_raw(move listener)
+        let guest = std.sys.Net.connect(loopback(port), .None)?
+        let caller = std.os.into_raw(move guest)
+        let r = new_rig()?
+        r.hub.listener = door
+        r.l.watch_listener(r.hub, true)
+        let another = r.hub.backoff.with { mut _ => r.l.accept(r.hub, 0) }
+        assert !another && r.l.live == 1 && r.l.accepting
+        assert r.hub.active.load(.SeqCst) == 1 && r.hub.extra.load(.SeqCst) == 0
+        r.go_on()
+        assert r.l.live == 2
+        close_raw(caller)
+        r.end()
+    }
+}
+
 test "a full house stops listening until the first place in the queue is free" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let door = quiet_door()?
