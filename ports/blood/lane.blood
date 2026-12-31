@@ -523,6 +523,13 @@ fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
     if p.held.len() < SPARES && old.cap() <= LARGEST_SPARE { p.held.push(old) }
 }
 
+fn Spares.strip(mut p: Spares, mut w: Wire) {
+    w.rx.clear()
+    w.tx.clear()
+    p.take_back(mut w.rx)
+    p.take_back(mut w.tx)
+}
+
 const PIPES: u64 = 64
 /// Linux gives all pipes of one user 64 MiB together and makes new ones tiny after.
 const LARGE_PIPES: u64 = 48
@@ -1170,6 +1177,8 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
     l.pipes.drop(mut session.server)
     let down = session.client.passed
     let up = session.server.passed
+    l.spares.strip(mut session.client)
+    l.spares.strip(mut session.server)
     close_wire(session.client)
     close_wire(session.server)
     if !(session.ending is .Open) {
