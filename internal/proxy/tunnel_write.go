@@ -106,7 +106,7 @@ func (c *tunnelConn) writeSome(p []byte, clock *tunnelClock) (int, error) {
 		if c.answering {
 			until = earlier(until, time.Now().Add(clock.remaining()))
 		}
-		if err := c.allowWrites(until); err != nil {
+		if err := c.SetWriteDeadline(until); err != nil {
 			return 0, err
 		}
 		n, err := writeTunnelChunk(c, p, until)
@@ -129,12 +129,12 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
-// allowWrites and cutWrites each write first and look second, so no write of
-// another goroutine outlives a cut.
-func (c *tunnelConn) allowWrites(until time.Time) error {
-	err := c.SetWriteDeadline(until)
+// SetWriteDeadline sets first and looks second, and cutWrites stores first and
+// sets second, so no write of another goroutine outlives a cut.
+func (c *tunnelConn) SetWriteDeadline(until time.Time) error {
+	err := c.Conn.SetWriteDeadline(until)
 	if cutoff := c.cutoff.Load(); cutoff != nil {
-		err = c.SetWriteDeadline(*cutoff)
+		err = c.Conn.SetWriteDeadline(*cutoff)
 	}
 	return err
 }
@@ -152,7 +152,7 @@ func cutWrites(conn net.Conn, until time.Time) {
 func writeTunnelBuffered(c *tunnelConn, p []byte, until time.Time) (int, error) {
 	quarter := time.Until(until) / 4
 	for {
-		if err := c.allowWrites(earlier(until, time.Now().Add(quarter))); err != nil {
+		if err := c.SetWriteDeadline(earlier(until, time.Now().Add(quarter))); err != nil {
 			return 0, err
 		}
 		n, err := c.Conn.Write(p)

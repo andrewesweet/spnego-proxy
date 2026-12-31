@@ -12,7 +12,8 @@ import (
 type socketCopier struct {
 	sent           int64
 	writing        bool
-	dst, src       *net.TCPConn
+	dst            net.Conn // keeps the deadline of a cut
+	src            *net.TCPConn
 	dstRaw, srcRaw syscall.RawConn
 	clock          *tunnelClock
 
@@ -35,7 +36,7 @@ func newSocketCopier(dst, src net.Conn, clock *tunnelClock) *socketCopier {
 	if dstTCP == nil || srcTCP == nil {
 		return nil
 	}
-	c := &socketCopier{dst: dstTCP, src: srcTCP, clock: clock}
+	c := &socketCopier{dst: dst, src: srcTCP, clock: clock}
 	var err error
 	if c.dstRaw, err = dstTCP.SyscallConn(); err != nil {
 		return nil
