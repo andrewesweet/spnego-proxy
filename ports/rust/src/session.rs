@@ -30,7 +30,7 @@ use crate::http::wire::{Patience, Progress, ReadError, Source};
 use crate::log;
 use crate::net::{AllowList, ConnectPorts, Endpoint, NoProxy};
 use crate::splice::Socket;
-use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked};
+use crate::tunnel::{Activity, End, Left, Paused, Prefixed, Relay, Side, Tracked, Whole};
 
 mod short;
 use short::Habit;
@@ -154,8 +154,8 @@ struct Session<'a, 's> {
 }
 
 pub struct Tunnel {
-    client: Option<Prefixed<Tracked<TcpStream>>>,
-    server: Option<Prefixed<Stream>>,
+    client: Whole<Prefixed<Tracked<TcpStream>>>,
+    server: Whole<Prefixed<Stream>>,
     activity: Arc<Activity>,
     idle: Option<Duration>,
     relay: Relay,
@@ -263,10 +263,10 @@ impl Session<'_, '_> {
                 let activity = server.activity();
                 let client = Tracked::new(client, Side::Client, Arc::clone(&activity));
                 let peer = Some((self.client_addr, target, upstream));
-                let relay = Relay::commit(&client, &server.stream, &activity, &answer, peer);
+                let relay = Relay::commit(&activity, &answer, peer);
                 return Some(Box::new(Tunnel {
-                    client: Some(Prefixed::new(buf, client)),
-                    server: Some(Prefixed::new(server.buf, server.stream)),
+                    client: Whole::new(Prefixed::new(buf, client)),
+                    server: Whole::new(Prefixed::new(server.buf, server.stream)),
                     activity,
                     idle: self.config.idle_timeout,
                     relay,
@@ -888,7 +888,7 @@ impl Session<'_, '_> {
 impl Tunnel {
     pub async fn run(mut self: Box<Self>, rest: Option<Duration>) -> Option<Box<Self>> {
         let plain = |server: &Prefixed<Stream>| matches!(server.get(), Stream::Plain(_));
-        let rest = rest.filter(|_| self.server.as_ref().is_some_and(plain));
+        let rest = rest.filter(|_| self.server.get().is_some_and(plain));
         let end = self
             .relay
             .run(
@@ -919,12 +919,12 @@ impl Tunnel {
     }
 
     pub(crate) fn sockets(&self) -> Option<[RawFd; 2]> {
-        let (client, server) = (self.client.as_ref()?, self.server.as_ref()?);
+        let (client, server) = (self.client.get()?, self.server.get()?);
         Some([client.socket()?.as_raw_fd(), server.socket()?.as_raw_fd()])
     }
 
     pub(crate) fn rest(self: Box<Self>) -> io::Result<Resting> {
-        let (Some(client), Some(server)) = (self.client, self.server) else {
+        let (Some(client), Some(server)) = (self.client.arm(), self.server.arm()) else {
             return Err(io::ErrorKind::NotConnected.into());
         };
         let Stream::Plain(server) = server.into_inner() else {
@@ -955,10 +955,11 @@ const MOST_MESSAGES_AT_REST: u8 = 8;
 impl Resting {
     #[cfg(test)]
     pub(crate) fn new(client: TcpStream, server: TcpStream, idle: Option<Duration>) -> Self {
-        let relay = Relay::commit(&client, &server, &Activity::new(), &[], None);
+        let relay = Relay::commit(&Activity::new(), &[], None);
+        let arm = |socket: TcpStream| Whole::new(socket).arm().unwrap().into_std().unwrap();
         Self {
-            client: client.into_std().unwrap(),
-            server: server.into_std().unwrap(),
+            client: arm(client),
+            server: arm(server),
             last: Instant::now(),
             idle,
             messages_without_pause: 0,
@@ -1001,8 +1002,8 @@ impl Resting {
         let client = track(self.client, Side::Client)?;
         let server = Stream::Plain(track(self.server, Side::Server)?);
         Ok(Box::new(Tunnel {
-            client: Some(Prefixed::new(BytesMut::new(), client)),
-            server: Some(Prefixed::new(BytesMut::new(), server)),
+            client: Whole::disarm(Prefixed::new(BytesMut::new(), client)),
+            server: Whole::disarm(Prefixed::new(BytesMut::new(), server)),
             activity,
             idle: self.idle,
             relay,
@@ -1119,8 +1120,7 @@ mod tests {
             "a.test:443".into(),
             None,
         );
-        let none = Vec::new();
-        let relay = Relay::commit(&none, &none, &Activity::new(), &[], Some(peer));
+        let relay = Relay::commit(&Activity::new(), &[], Some(peer));
         let mut resting = Resting {
             client: no_socket(),
             server: no_socket(),
