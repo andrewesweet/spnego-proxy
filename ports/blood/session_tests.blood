@@ -680,7 +680,7 @@ impl verify.Model<Ways, Act> for RelayModel {
     fn check(_m: Self, s: Ways, mut broken: Vec<verify.FailureId>) {
         if s.up.wrong || s.down.wrong { broken.push(verify.FailureId.invariant("relay", .Custom("BytesOutOfOrder"))) }
         for w in [s.up.clone(), s.down.clone()] {
-            if s.closed && !(w.ended && w.finish && w.tx.len() == 0) {
+            if s.closed && !(w.ended && w.finish && w.taken == w.made) {
                 broken.push(verify.FailureId.invariant("relay", .Custom("ClosedTooEarly")))
             }
             if w.fin && w.taken != w.made { broken.push(verify.FailureId.invariant("relay", .Custom("EndBeforeTheLastByte"))) }

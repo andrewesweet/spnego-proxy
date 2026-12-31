@@ -49,6 +49,11 @@ test "a connect that is refused late leaves the next address its turn" {
             assert found is .Some(_)
             if found is .Some(fd) {
                 assert ready(door, POLLIN, until)
+                let len = AddrLen { value: 0 }
+                let nowhere = std.bytes.Bytes.new()
+                let near = Sockets.accept(door, mut nowhere.slice_mut(0, 0), mut len, 0)?
+                assert Sockets.send(fd, "x", 0)? == 1 && ready(near, POLLIN, until)
+                close_raw(near)
                 close_raw(fd)
             }
         }
