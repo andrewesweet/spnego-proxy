@@ -2141,7 +2141,7 @@ Counted on the shared Linux host. Two runs of `callgrind` or one of `strace` wit
 
 | Name | Idea | Target | Counted |
 | --- | --- | --- | --- |
-| `setup` | Options from the listener, `accept4` tells the address, epoll tells of a failed connect, `close` sends the last end, no wait for another loop's accept, buffers go back at the end | S2 CPU | 42.6 system calls for a tunnel instead of 50.2, on two cores 40.1 instead of 52.6. 88,100 instructions instead of 103,900 |
+| `setup` | Options from the listener, `accept4` tells the address, epoll tells of a failed connect, `close` sends the last end, no wait for another loop's accept, buffers go back at the end, and reads get large ones | S2 CPU | 42.6 system calls for a tunnel instead of 50.2, on two cores 40.1 instead of 52.6. 83,500 instructions instead of 103,900, and no large allocation any more |
 | `first` | A first read right after the accept | S2 CPU | 7.2 waits for a tunnel before, 5.3 now |
 | `asked` | No look at an idle server connection if the poller has watched it since | S1max | 2 `recvfrom` for a request, 3 before |
 | `wide` | Pipes of 1 MiB for bodies too, and the start of a body leaves with its head on a used connection as well | S3 CPU | 2.4 `splice` for an answer of 1 MiB, 4.2 before. 3.3 waits, 4.1 before. 2 `sendto` for an upload, 3 before |
@@ -2167,7 +2167,7 @@ Counted on the shared Linux host. Two runs of `callgrind` or one of `strace` wit
 | A runtime for each thread | One and three, Rust | Had it. Each loop is one |
 | The poller reports changes and not states | Three, Blood | Tried again on paper, not taken. See below |
 | Groups of 16 requests | Three, Blood | Tried without a gain: 1.005 |
-| Only spare buffers that take a whole read | Three, Blood | Tried without a gain: S2 CPU 0.985 with 1 inside, and S1max lost 2 % |
+| Only spare buffers that take a whole read | Three, Blood | `setup`, in another form. In round three all small buffers went away, with S2 CPU 0.985 and S1max 0.980. Now small ones serve the writes and four large ones the reads |
 | A look at the next connections | Three, Blood | Tried without a gain |
 | Plain requests move to a loop after four | Four, Go | Had it. Every connection lives in a loop |
 | A pattern with gaps, for requests and answers | Five, Rust | Had it since round six |
@@ -2281,11 +2281,11 @@ an answer come from own loads, so they compare with each other and not with the 
 | Memory, S1max and S1 | 728, 17 | Four buffers are lent for a turn and given back, so an idle connection holds none | `lto`. Buffers that stay would cost memory in S5 and S6 |
 | Bodies | 274, 0 | One copy into the outgoing buffer, so head and body leave together | Nothing. Goose has 156 |
 | Bytes cleared | 300 to 94,000, 0 | `Poll.wait` cleared 8 KiB for each wait | Gone with 0.0.28 |
-| Bytes copied, S2 | 31,000, 0 | A spare buffer that is too small for a read moves when it grows | `setup`: fewer buffers are new and small |
+| Bytes copied, S2 | 31,000, 0 | A spare buffer that is too small for a read moves when it grows | `setup`: a read never grows a buffer |
 | S2 instructions | 95,500, 51,600 | Memory, loop and heads, see below | `setup`, `first`, `lto` |
 | Crypto, S2 | 22,300, 13,600 | The plain SHA-1 of `libk5crypto`. Go has its own | Nothing. It is 1.6 µs of 187 at most, and own code would support fewer types |
 | Loop, S2 | 23,900, 9,800 | More waits, and the general steps | `first` saves 1.9 waits for a tunnel |
-| Memory, S2 | 19,400, 2,900 | A request that ended inside its turn freed its buffers, and the next one took new ones | `setup` keeps them |
+| Memory, S2 | 19,400, 2,900 | A request that ended inside its turn freed its buffers. Small ones filled the stock, so each tunnel grew one of them and threw it away | `setup` |
 | Token, S2 | 6,100, 2,200 | The ASN.1 is written octet by octet, backwards | Nothing. It is 0.3 % of a tunnel. Written down for the report |
 | Heads, S2 | 6,800, 3,000 | A CONNECT takes the parser for all requests, with every check | Nothing. A second parser is a second place for a fault |
 | Log, S2 | 3,000, 2,600 | Not looked into | Nothing. 400 instructions are 0.1 % of a tunnel |
