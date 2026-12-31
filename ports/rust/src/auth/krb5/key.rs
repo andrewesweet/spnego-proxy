@@ -85,8 +85,12 @@ pub fn stretch(key: &[u8], mut block: [u8; 16]) -> Option<Zeroizing<Vec<u8>>> {
 pub fn expand(kind: Kind, key: &[u8], label: &[u8], length: usize) -> Zeroizing<Vec<u8>> {
     let bits = 8 * u32::try_from(length).expect("at most 32 octets");
     let input = [&[0, 0, 0, 1], label, &[0], &bits.to_be_bytes()].concat();
-    let made = hmac::sign(&hmac::Key::new(kind.hash(), key), &input);
-    Zeroizing::new(made.as_ref()[..length].to_vec())
+    // `sign` would leave a copy of the new key on the stack.
+    let mut made = Zeroizing::new(vec![0; kind.hash().tag_len()]);
+    hmac::sign_to_buffer(&hmac::Key::new(kind.hash(), key), &input, &mut made)
+        .expect("room for it");
+    made.truncate(length);
+    made
 }
 
 /// Reads the type, salt and rounds from the error that asks for a proof. Returns
