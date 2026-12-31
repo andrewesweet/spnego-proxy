@@ -142,12 +142,12 @@ fn fresh() -> Conn {
 // ---- the memory of a loop. It outlives the worker that runs the loop.
 
 struct Header {
-    epoll:       i32,
     running:     i32,           // the slot of the running step, -1 between steps
+    hot:         i32[2 + TRIES], // the descriptors of the running connection
+    epoll:       i32,
     top:         i32,           // slots that were ever used
     slots:       i32,
     told:        bool,           // the loop knows of the stop
-    hot:         i32[2 + TRIES], // the descriptors of the running connection
     pipes_room:  i32,            // how many it may open
     pipe_size:   i32,
     pipes_large: i32,           // the first ones, of pipe::LARGE
@@ -158,6 +158,7 @@ struct Pipe { r: i32, w: i32 }
 // What a loop may open at most. Each one is opened when bytes want it.
 const PIPES = 32;
 const HEADER = 512;
+const MARKER: u64 = 4 * (3 + TRIES);
 // A slot holds the number of a desk, the part of a connection before minor, and the frame
 // of a tunnel. A desk holds the other part and the frame of the session. Only the pages of
 // slots and desks that were ever in use take memory.
@@ -177,6 +178,8 @@ extern "libc.so.6" {
 let conn_size = size_of_conn();
 let slot_part = size_of_slot_part();
 let header_size = size_of_header();
+let stride = (NUMBER + slot_part + NOOK + 15) / 16 * 16;
+let desk_stride = (conn_size - slot_part + ROOM + 15) / 16 * 16;
 fn size_of_slot_part() -> i64 { let one = Conn { .. }; return (sys::address_of(one.minor) - conn_address(one, 0, 0)) as i64; }
 fn size_of_conn() -> i64 { let one: Conn[>..] = [Conn { .. }]; return bytes_of(one).len; }
 fn size_of_header() -> i64 { let one: Header[>..] = [Header { .. }]; return bytes_of(one).len; }
@@ -191,19 +194,19 @@ var desk:     i64       = 0;
 var desks:    i64[>..<] = [];
 var desk_top: i64       = 0;
 
-fn stride() -> i64 { (NUMBER + slot_part + NOOK + 15) / 16 * 16 }
-fn desk_stride() -> i64 { (conn_size - slot_part + ROOM + 15) / 16 * 16 }
 fn new_memory(slots: i64, pipes: i64, pipe_size: i64, large: i64) -> u64 {
     assert(header_size <= HEADER);
-    let p = sys::shared_memory(HEADER + slots * (stride() + desk_stride()));
-    let h = Header { epoll: -1, running: -1, top: 0, slots: slots as! i32, told: false, hot: [-1; 2 + TRIES],
+    let p = sys::shared_memory(HEADER + slots * (stride + desk_stride));
+    let h = Header { running: -1, hot: [-1; 2 + TRIES], epoll: -1, top: 0, slots: slots as! i32, told: false,
                        pipes_room: pipes as! i32, pipe_size: pipe_size as! i32, pipes_large: large as! i32, pipes: [Pipe { -1, -1 }; PIPES] };
     put_header(p, h, header_size as u64);
     return p;
 }
 fn save_header() { put_header(memory, header, header_size as u64); }
-fn slot_at(k: i64) -> u64 { memory + (HEADER + k * stride()) as u64 }
-fn desk_at(d: i64) -> u64 { slot_at(header.slots) + ((d - 1) * desk_stride()) as u64 }
+// Saves running and hot, which each step changes.
+fn save_marker() { put_header(memory, header, MARKER); }
+fn slot_at(k: i64) -> u64 { memory + (HEADER + k * stride) as u64 }
+fn desk_at(d: i64) -> u64 { slot_at(header.slots) + ((d - 1) * desk_stride) as u64 }
 fn frame_at(k: i64) -> u64 {
     if desk > 0 { desk_at(desk) + (conn_size - slot_part) as u64 } else { slot_at(k) + (NUMBER + slot_part) as u64 }
 }
@@ -247,7 +250,7 @@ fn leave_desk(k: i64) {
 
 fn note(side: i64, fd: i32) {
     header.hot[side] = fd;
-    save_header();
+    save_marker();
 }
 
 fn watch(side: i64, fd: i32, op: i32) -> u64 {

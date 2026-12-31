@@ -98,12 +98,12 @@ fn run_marker(k: i64) {
     conn::header.hot[conn::CLIENT] = conn::cur.client.fd;
     conn::header.hot[conn::SERVER] = conn::cur.server.fd;
     for t in conn::TRIES { conn::header.hot[conn::FIRST_TRY + t] = conn::cur.tries[t].fd; }
-    conn::save_header();
+    conn::save_marker();
 }
 
 fn rest_marker() {
     conn::header.running = -1;
-    conn::save_header();
+    conn::save_marker();
 }
 
 const LOOK = conn::SECOND;
@@ -349,6 +349,7 @@ fn welcome(fd: i32, from: const sys::Addr&, place: conn::Place, since: i64) {
     conn::cur.since = since;
     live += 1;
     conn::header.top = max(conn::header.top, (k + 1) as! i32);
+    conn::save_header();
     // Whoever takes over after a failure finds the place in the slot.
     conn::store(k);
     run_marker(k);
@@ -502,6 +503,7 @@ fn watch_again(k: i64) {
 fn adopt() -> i64 {
     let lost = conn::header.running as i64;
     if conn::header.epoll < 0 { conn::header.epoll = sys::epoll_create1(sys::SOCK_CLOEXEC); }
+    conn::save_header();
     sys::check(conn::header.epoll >= 0, "epoll_create1");
     if lost >= 0 {
         for fd in conn::header.hot { if fd >= 0 { sys::close_with_reset(fd); } }
