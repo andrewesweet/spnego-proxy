@@ -335,6 +335,10 @@ pub fn Session.reads_server(s: Session) -> bool {
     }
 }
 
+pub fn Session.has_body_at_hand(s: Session) -> bool {
+    s.phase is .Exchange && !s.client.rx.is_empty() && !s.work[0].upload.done && !s.work[0].upload.stopped && s.server.has_room()
+}
+
 pub fn Session.awaits_head(s: Session) -> bool { s.phase is .Exchange && !s.answered }
 
 pub fn Session.plain_up(s: Session) -> u64 {

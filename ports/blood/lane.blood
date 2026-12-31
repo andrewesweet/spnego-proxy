@@ -1053,6 +1053,8 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let asked = !(need is .Nothing)
         l.meet(hub, i, move need, now)
         if !l.slots[i].is_live() { return }
+        // The start of a body leaves with its head.
+        if asked && l.slots[i].session.has_body_at_hand() { continue }
         l.close_retired(i)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()

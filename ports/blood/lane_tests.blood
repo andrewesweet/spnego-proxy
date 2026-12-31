@@ -54,6 +54,8 @@ struct FdPair { near: i32, far: i32 }
 const AF_UNIX: i32 = 1
 /// SOCK_STREAM with SOCK_NONBLOCK and SOCK_CLOEXEC.
 const STREAM: i32 = 1 | 0o4000 | 0o2000000
+/// The same with SOCK_SEQPACKET.
+const MESSAGES: i32 = 5 | 0o4000 | 0o2000000
 
 /// Bytes written to one end appear at the other at once; loopback TCP does not promise this.
 fn socket_pair() -> (i32, i32) needs { TestC } {
@@ -809,6 +811,30 @@ test "a body goes out before the answer to the next request" {
         assert std.bytes.starts_with(r.client.rx.view_range(start + body.len(), r.client.rx.len()), "HTTP/1.1 400 ")
         close_wire(far)
         r.end()
+    }
+}
+
+test "the start of a body leaves with its head on a used connection" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for (head, body) in [("Content-Length: 5", "hello"), ("Transfer-Encoding: chunked", "5\r\nhello\r\n0\r\n\r\n")] {
+            let r = new_rig()?
+            let old = r.without_tls()
+            // Each write to a socket of this kind is a message of its own.
+            let pair = FdPair { near: -1, far: -1 }
+            assert TestC.socketpair(AF_UNIX, MESSAGES, 0, mut pair) == 0
+            let far = wire_on(pair.far)
+            close_wire(std.mem.replace(mut r.l.slots[0].session.server, wire_on(pair.near)))
+            r.l.slots[0].session.server.serial = 1002
+            r.go_back(.Head)
+            say(mut r.client, "POST http://one.example/ HTTP/1.1\r\nHost: one.example\r\n$head\r\n\r\n$body")
+            r.go_on()
+            let _ = read_wire(mut far)
+            let got = far.rx.to_str() ?? ""
+            assert got.starts_with("POST ") && got.ends_with(body)
+            close_wire(old)
+            close_wire(far)
+            r.end()
+        }
     }
 }
 
