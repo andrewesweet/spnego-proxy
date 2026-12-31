@@ -19,19 +19,26 @@ They judge only the plain reference and the faults, not the variants. That
 takes 456 expected passes out of the 5,446 before, and four cases
 of the same change add 52.
 
-## Open: a busy reference proxy that stops too late
+## The CPU share of the busy proxy
 
-On a VPS with 8 cores the plain reference proxy often fails
-`rule-promise-tunnel-17-busy`: with 600 busy tunnels it still runs 5 s after
-the signal, with D at 2 s. The one of v2.3.12 failed 2 of 3 runs there. The one
-of v2.3.13 failed 4 of 7, and passed 3 of 3 on a machine with 4 cores.
+`rule-promise-tunnel-17-busy` measures how fast the machine moves data and
+gives the proxy a share of a CPU to match. With 600 busy tunnels the proxy must
+end within 3 s after D. The share was at least 5 %. On a VPS with 8 cores that
+was too little for the plain reference proxy, which has 3,600 goroutines then.
+It failed 9 of 13 runs there.
 
-The case measures how fast the machine moves data and gives the proxy a share
-of a CPU to match, but at least 5 %. The VPS would get 3 to 4 %, so the 5 %
-apply. The reference proxy starts to reset its tunnels at D. With 3,600
-goroutines on 5 % of a CPU that takes too long. With at least 10 % it passed 3
-of 3 there, and the fault `busy-clocks` still failed 3 of 3. The case is
-unchanged.
+The share is now at least 10 %. On the VPS the plain reference passed 10 of 10
+runs, and the fault `busy-clocks` failed 10 of 10.
+
+| Machine | Share by its speed | Share used |
+| --- | ---: | ---: |
+| VPS, EPYC 9375F | 3 to 4 % | 10 % |
+| Bravo, i5-3570K | 17 to 18 % | the same |
+| Laptop, i5-13420H under WSL | 86 to 106 % | the same |
+
+So the 10 % apply only where a loopback connection moves 48 KiB in less than
+about 12 microseconds. **On such a machine the case now tests with less
+pressure than before.** `rule-promise-tunnel-16-busy` keeps its 5 %.
 
 ## Authenticated connections and authenticator times
 
