@@ -509,18 +509,28 @@ struct Due {
 
 const SPARES: u64 = 16
 const LARGEST_SPARE: u64 = 4 * READ_SIZE
+/// One turn reads into two buffers at most.
+const ROOMY_SPARES: u64 = 4
 
-struct Spares { held: Vec<std.bytes.Bytes> }
+/// A buffer that grows for a read copies what it held before, so reads get those with room for a whole one.
+struct Spares { held: Vec<std.bytes.Bytes> = [], roomy: Vec<std.bytes.Bytes> = [] }
 
 fn Spares.lend(mut p: Spares, mut b: std.bytes.Bytes) {
     if b.cap() != 0 { return }
     if (try p.held.pop()).ok() is .Some(spare) { b = spare }
 }
 
+fn Spares.lend_to_read(mut p: Spares, mut b: std.bytes.Bytes) {
+    if b.cap() != 0 { return }
+    b = (try p.roomy.pop()).ok() ?? std.bytes.Bytes.with_capacity(READ_SIZE)
+}
+
 fn Spares.take_back(mut p: Spares, mut b: std.bytes.Bytes) {
     if !b.is_empty() || b.cap() == 0 { return }
     let old = std.mem.replace(mut b, std.bytes.Bytes.new())
-    if p.held.len() < SPARES && old.cap() <= LARGEST_SPARE { p.held.push(old) }
+    if old.cap() < READ_SIZE {
+        if p.held.len() < SPARES { p.held.push(old) }
+    } else if p.roomy.len() < ROOMY_SPARES && old.cap() <= LARGEST_SPARE { p.roomy.push(old) }
 }
 
 fn Spares.strip(mut p: Spares, mut w: Wire) {
@@ -644,7 +654,7 @@ struct Lane {
 fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     Lane {
         id, poller, slots: [], free: [], closed: [], live: 0
-        timers: std.BinaryHeap.new(), spares: Spares { held: [] }, pipes: Pipes { empty: [], open: 0 }, load: Load {}
+        timers: std.BinaryHeap.new(), spares: Spares {}, pipes: Pipes { empty: [], open: 0 }, load: Load {}
         serial: 1, stopping: false, accepting: false, accept_at: NEVER
     }
 }
@@ -1034,7 +1044,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
             return n > 0
         }
     }
-    l.spares.lend(mut l.slots[i].session.client.rx)
+    l.spares.lend_to_read(mut l.slots[i].session.client.rx)
     let most = if l.slots[i].session.phase is .Head { HEAD_READ } else { READ_SIZE }
     read_some(mut l.slots[i].session.client, most)
 }
@@ -1048,7 +1058,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
             return n > 0
         }
     }
-    l.spares.lend(mut l.slots[i].session.server.rx)
+    l.spares.lend_to_read(mut l.slots[i].session.server.rx)
     read_some(mut l.slots[i].session.server, if l.slots[i].session.awaits_head() { HEAD_READ } else { READ_SIZE })
 }
 
