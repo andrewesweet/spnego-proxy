@@ -10,6 +10,7 @@ import (
 	"errors"
 	"hash"
 	"time"
+	"unsafe"
 
 	"github.com/jcmturner/gofork/encoding/asn1"
 	"github.com/jcmturner/gokrb5/v8/client"
@@ -40,6 +41,16 @@ type tokenMint struct {
 	spnegoOID     []byte
 
 	plain []byte
+	tail  []byte
+	last  tokenHead
+}
+
+// tokenHead is what comes before the authenticator in each token with one of that
+// length. The ticket in it is most of the token.
+type tokenHead struct {
+	plainLength int
+	text        string // in base64, as far as it fills groups of three bytes
+	rest        []byte
 }
 
 // macLength is the length of the truncated HMAC of RFC 3962.
@@ -226,14 +237,27 @@ func (m *tokenMint) token(now time.Time, microsecond int) (string, error) {
 	w.put(random[:aes.BlockSize]...)
 	plain := w.buf[w.start:]
 
-	size = len(m.request) + len(m.encrypted) + len(plain) + macLength + headers
-	w = derWriter{buf: make([]byte, size), start: size}
+	head := m.head(len(plain))
+	m.tail = append(m.tail[:0], head.rest...)
+	m.tail = append(m.tail, plain...)
+	encryptCTS(m.block, m.tail[len(head.rest):], plain)
 	m.mac.Reset()
 	_, _ = m.mac.Write(plain)
 	var sum [64]byte
-	w.put(m.mac.Sum(sum[:0])[:macLength]...)
-	w.start -= len(plain)
-	encryptCTS(m.block, w.buf[w.start:w.start+len(plain)], plain)
+	m.tail = append(m.tail, m.mac.Sum(sum[:0])[:macLength]...)
+	text := make([]byte, 0, len(head.text)+base64.StdEncoding.EncodedLen(len(m.tail)))
+	text = base64.StdEncoding.AppendEncode(append(text, head.text...), m.tail)
+	return unsafe.String(unsafe.SliceData(text), len(text)), nil //nolint:gosec // nobody changes text from here on
+}
+
+func (m *tokenMint) head(plainLength int) *tokenHead {
+	if m.last.plainLength == plainLength {
+		return &m.last
+	}
+	const headers = 128
+	size := len(m.request) + len(m.encrypted) + plainLength + macLength + headers
+	content := size - plainLength - macLength
+	w := derWriter{buf: make([]byte, size), start: content}
 	w.wrap(size, derOctetString, derContext+2)
 	w.put(m.encrypted...)
 	w.wrap(size, derSequence, derContext+4)
@@ -242,13 +266,16 @@ func (m *tokenMint) token(now time.Time, microsecond int) (string, error) {
 	w.put(0x01, 0x00) // token identifier of an AP-REQ (RFC 4121 §4.1)
 	w.put(m.krb5OID...)
 	w.wrap(size, derApplication, derOctetString, derContext+2)
-	end = w.start
+	end := w.start
 	w.put(m.krb5OID...)
 	w.wrap(end, derSequence, derContext)
 	w.wrap(size, derSequence, derContext)
 	w.put(m.spnegoOID...)
 	w.wrap(size, derApplication)
-	return base64.StdEncoding.EncodeToString(w.buf[w.start:]), nil
+	full := w.buf[w.start:content]
+	whole := len(full) / 3 * 3
+	m.last = tokenHead{plainLength, base64.StdEncoding.EncodeToString(full[:whole]), full[whole:]}
+	return &m.last
 }
 
 // encryptCTS encrypts plain, which is longer than one block, into dst with AES
