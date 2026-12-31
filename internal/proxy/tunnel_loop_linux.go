@@ -37,6 +37,7 @@ type loopRun struct {
 
 	events       [eventBatch]syscall.EpollEvent
 	batch        [eventBatch]*tunnel
+	moreNews     bool // epoll may hold more than one batch
 	idle         []*idleList
 	watched      []*tunnel
 	nextLook     time.Time
@@ -348,6 +349,7 @@ func (l *loopRun) run() {
 func (l *loopRun) turn(uintptr) bool {
 	for {
 		n := l.poll()
+		l.moreNews = n == len(l.events)
 		s := l.shared.lock()
 		joined := s.takeJoined()
 		for i := range n {
@@ -378,7 +380,7 @@ func (l *loopRun) turn(uintptr) bool {
 			}
 		}
 		l.arm()
-		if n < len(l.events) {
+		if !l.moreNews {
 			return false
 		}
 		if l.due() {

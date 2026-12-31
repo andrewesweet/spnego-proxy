@@ -163,7 +163,7 @@ func (l *loopRun) takeRequest(t *tunnel, r *loopRelay) {
 		return
 	}
 	whole := int64(len(got)-head) == r.fast.bodyLen
-	if server := &t.halves[1]; whole && server.readable {
+	if server := &t.halves[1]; whole && (server.readable || l.moreNews) {
 		r.notReusable = peekSocket(uintptr(t.loop.fds[1]))
 		server.readable = server.readToEnd
 	}
