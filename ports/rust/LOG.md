@@ -1765,3 +1765,205 @@ which was not measured.
 S6 lasts 5 s, so it could not show this. A paused clock in a test jumps to the next timeout whenever the sockets are quiet for a moment. So the test with
 the short timeouts runs in real time. Each guard was taken out on its own, and at least one test failed each time. Four guards had lost their test at first,
 because the tests have a response timeout of 3 s and the new share of it lifted the bound before them.
+
+## The closing round, 31 December 2026
+
+Every port got the ideas of all the others, and the counts of all four programs. Only ideas from there could go in. Each one was raced by itself
+against the program of the last exchange, in 16 blocks.
+
+### The filter race
+
+| Idea | Target | CPU or rate against the base | What became of it |
+| --- | --- | --- | --- |
+| `seal`: aws-lc encrypts the tokens, no longer libkrb5 | S2 CPU, one core | 0.966 [0.956, 0.970] | stays |
+| `memory`: buffers that are not cleared, and fewer allocations for a token | S2 CPU, one core | 0.985 [0.974, 0.9996] | to the bundle |
+| `tick`: one timer that rings before all limits | S2 CPU, two cores | 0.972 [0.957, 0.985] | to the bundle |
+| `reset`: six system calls less for the start and end of a tunnel | S2 CPU, one core | 0.998 [0.987, 1.011] | goes |
+| `answers`: the last answer head as a pattern | S1max rate | 0.973 [0.968, 0.983] | goes, it is slower |
+
+`seal` also took 5.0 % of the CPU of S2 and 2.5 % of that of S1 with the delay of a LAN, and 2.4 % of S2 on two cores. `memory` took 2.0 % of S2 with that delay, and
+1.9 % of the memory of S5. `reset` gained 1.5 % on two cores, which was not its target. Nothing did harm beyond the limits of the round.
+
+### The bundle race
+
+`memory` and `tick` together, against the program with `seal` only. 16 blocks, 452 rows and none invalid.
+
+| Metric | Bundle against the program without it |
+| --- | --- |
+| S2 CPU, two cores | 0.943 [0.926, 0.951] |
+| S2 CPU with the delay of a LAN | 0.968 [0.960, 0.980] |
+| S2 CPU, one core | 0.983 [0.970, 0.987] |
+| S2 p50, two cores | 0.981 [0.978, 0.988] |
+| S1max rate with a changing field | 1.005 [1.003, 1.020] |
+| S1 p99, two cores | 1.051 [1.020, 1.147] |
+
+The last line is a loss, and the only one whose interval excludes 1. It is inside the limit of 12.5 % for a p99. The p50 and the CPU of S1 on two cores did not change.
+
+The first line decides, so both stay.
+
+- **`memory`.** Reads go into memory that nobody cleared, so the first read of a tunnel no longer clears 16 KiB. The token is written from its end to its
+  start into one buffer, and two buffers have the size that they will need. A tunnel calls the allocator 68 times, and 106 times before.
+- **`tick`.** A new limit that would ring before all others wakes the thread that waits for events. With two or more threads, one timer now rings
+  every 20 ms while clients arrive, so a new limit is seldom the first. On two cores a tunnel has 0.2 such wake-ups, and 3.0 before. The timer stops when
+  nobody comes.
+
+### Tokens that aws-lc encrypts
+
+libkrb5 encrypts AES with plain C. aws-lc has the instructions of the processor for it, and it is in the program already for TLS. So
+`src/auth/krb5/seal.rs` derives the keys once for a ticket, for the four AES types of RFC 3962 and RFC 8009, and encrypts each authenticator with them.
+
+- Before a ticket uses its seal, libkrb5 must decrypt a probe that the seal made. If it can't, libkrb5 encrypts the tokens of that ticket as before. It also does so
+  for every other type of key.
+- The test lets libkrb5 read what the seal wrote, for each of the four types and each length from 0 to 99 bytes. A changed byte must be refused.
+- The subkey, the sequence number and the 16 random bytes in front of the text come from one `getrandom`. Before, libkrb5 made a call of its own.
+
+### Tried without a gain
+
+- **`reset`.** The proxy asked for a reset only when a tunnel broke, in place of asking at its start and taking it back at its end. Counted, a tunnel needed
+  six calls less. The race did not see it. There was also a price: a proxy that is killed would have ended its open tunnels like complete ones.
+- **`answers`.** An answer head that is equal to the last one but for its date was not parsed again. A request of S1max needed about 900 instructions
+  less, and yet the rate fell by 2.7 %.
+- **A pause between two pieces of a bulk copy.** Downloads 1.010, 1.000 and 1.003 of the CPU, uploads 0.998, 1.002 and 1.012.
+- **Smaller pipes for bodies.** 512 KiB: 1.001 down, 1.011 up. 256 KiB: 0.997 and 1.009.
+- **`malloc_trim` once more**, with 1,600 tunnels at rest. It gives nothing back.
+
+The last three were measured on the development machine only, and did not reach a race.
+
+### Answers to the whole pool
+
+`From` names the lists: rounds 1 to 6, and Goose's rounds G1 and G2 with the last exchange. An older answer that still holds stands here with its round.
+**Bold** marks what this round looked at again.
+
+| Idea | From | Answer | Evidence |
+| --- | --- | --- | --- |
+| **Requests** | | | |
+| Status line, fields and body in one buffer and one write (Go); head and content in one call (Goose) | 1, G1 | had it | 2.0 `send` for each request, one each way |
+| A receive that comes back short ends the reading (Goose) | G1 | had it | `TCP_INQ` tells how much is left, round three |
+| Plain messages without the general parser (Go) | 1 | had it | the program has no general HTTP library |
+| Fields as offsets, heads in one buffer for each thread (Rust) | 1 | had it | round one, idea 8 |
+| Known fields as bits, a table of token characters, the date once a second (Blood, Rust, Goose) | 1, 2, 5, G1 | adopted | round two, S1max 1.027 |
+| A silent connection stays in epoll (Blood) | 1 | had it | 0.004 `epoll_ctl` for each request |
+| Direct system calls that cannot block (Go) | 2 | had it | tokio calls `recv` and `send` itself |
+| Fewer passes over a head (Blood, Rust) | 2, 3 | adopted | round three, S1max 1.034 |
+| Heads without the formatter (Rust), plain heads with fewer steps (Go) | 2 | adopted, had it | round two, S1max 1.039 |
+| 16 KiB with the first read (Blood) | 2 | had it | every read of a head or a body asks for 16 KiB |
+| One lazy timer for a connection, no two-way exchange without a body (Rust) | 3 | adopted | round three, S1max 1.051 |
+| Keep only spare buffers that take a whole read (Blood) | 3 | had it | an idle connection has no buffer |
+| A client moves to an event loop after four plain requests (Go) | 4 | adopted, in another form | the short way of round five, idea 1. A toy showed 2 to 3 % for the loop itself |
+| No look at an idle upstream connection before a request (Go, Blood) | 4, 6 | not adopted | the look costs no system call here: tokio knows from the last read that the socket was empty. The answers to Goose's first round above count it as a `recvfrom`, which is wrong. Without the look a closed connection would end a request as a 502 |
+| **One buffer that is cleared once (Blood)** | 4 | adopted | as `memory`. Here a buffer is no longer cleared at all |
+| The last request as a pattern (Rust, Go), gaps for what changes (Rust, Blood, Goose), equal field lines not parsed again (Blood) | 5, 6, G2 | adopted | round five, S1max 1.255, and 1.246 with a changing field |
+| **The pattern for answers too (Blood, Goose)** | 6, G2 | tried without a gain | S1max 0.973 [0.968, 0.983], so it is slower, although a request needs about 900 instructions less |
+| One pattern for all connections of a loop, so that a new one can use it (Goose) | G2 | not adopted | it helps only the first request of a connection, and no headline metric counts those. The connections of S1max stay open |
+| A plain first answer goes the short way (Go) | 5 | not adopted | the same reason, and no gain for Go |
+| Conventions as types (all) | 6 | adopted | round six |
+| **New tunnels and tokens** | | | |
+| Tokens from fixed parts (Go, Rust, Blood) | 1, 2, 3 | adopted | round two, S2 CPU 0.946 |
+| AP-REQ from libkrb5 with own framing (Rust, Blood) | 1 | had it | round one, idea 3 |
+| Token on the serving thread or in the event loop (Rust, Blood) | 1, 2 | had it | round one, idea 5 |
+| **The proxy builds the authenticator itself, and the derived keys stay with the ticket (Goose); only AES goes this way (Go)** | G1, 1 | adopted | S2 CPU 0.966 [0.956, 0.970]. The rest of that idea was here since round two |
+| One `getrandom` for subkey and sequence number (Rust) | 5 | had it | round five |
+| Plain CONNECT and 200 without the general parser (Go) | 1 | not practical | there is none to go around |
+| Fewer allocations, one watcher for all clients (Go) | 2 | had it | a session has one task |
+| Accepted sockets inherit their options (Rust, Blood, Goose) | 2, 5, G1, G2 | had it | round five |
+| `accept4`, and `poll` before `accept` (Blood, Rust, Go) | 2, 5, 6 | had it | one of each for a tunnel |
+| A first read right after the accept (Blood) | 2 | had it | the first read of a new connection doesn't wait for an event |
+| Tunnels and clients in the event loop from the accept on (Go) | 3 | had it | round one |
+| Closing log lines in one place (Go) | 3 | not adopted | one `write` for each tunnel. At the rate of S2 two tunnels seldom end together, so there is little to join |
+| **Fewer system calls for the start and end of a tunnel (Blood, Goose)** | 3, G1, G2 | tried without a gain | six calls less, S2 CPU 0.998 [0.987, 1.011]. A killed proxy would also have ended a tunnel like a complete one |
+| The last ACK of the handshake leaves with the first data (all) | 3, G2 | adopted | round three: it avoids a reset by the kernel |
+| The key of the password from OpenSSL or the TLS library, in a keytab in memory (Blood, Rust, Goose) | 4, 5, 6, G1 | adopted | round five, S8 0.870 |
+| The key that proves the login also opens the reply (Go) | 6 | had it | round five |
+| **Open tunnels and memory** | | | |
+| No copy buffer in an idle tunnel (all) | 1 | had it | round one, idea 2 |
+| All open tunnels in one event loop (Go) | 2 | had it | with one worker a tunnel is one task of that loop |
+| Only the descriptors of an open tunnel (Go) | 2 | adopted | round three |
+| The memory of a burst goes back (Go) | 2 | adopted | round three |
+| State only while a step runs (Rust, Blood) | 2 | adopted | round two, S5 0.649 |
+| Tunnels rest in a table, a small task for each open one (Rust) | 3 | adopted | round three, S5 0.713 and 0.959 |
+| Half the record of an open tunnel (Go); what only the setup needs goes back (Blood, Goose) | 3, 4, G2 | had it | 224 bytes at rest |
+| The table passes messages on (Rust) | 4 | adopted | round four |
+| Empty the buffer pools after a burst (Go) | 4 | had it | there is no pool |
+| Give the pages of the program file back (Go, Blood) | 3, 4 | not adopted | no gain in the control group |
+| Smaller slots, fewer globals for each thread (Goose) | G1 | had it, in another form | the resting table |
+| `malloc_trim` after a login (Goose) | G1 | had it, in another form | it runs after many tunnels came to rest. Goose gave this one up |
+| **Bulk data** | | | |
+| `splice` for bodies and tunnels, through pipes on demand (all) | 1, G1 | had it | round one, ideas 4 and 7 |
+| Pipes of 256 KiB, 512 KiB or 1 MiB (Rust, Blood, Go) | 2, 3 | adopted | round three: 1 MiB, S4 CPU 0.947 |
+| 32 pipes, and the first of them grow to 1 MiB (Goose) | G2 | had it | up to 32 large pipes for the process, half of what Linux gives a user |
+| Half as many pipes, all of 1 MiB (Goose) | G2 | not adopted | half of the tunnels on two cores copied, 2.5 times the CPU for Goose |
+| The start of a body leaves with the head (Rust); an upload splices at once (Rust) | 3, 4 | adopted | rounds three and four |
+| **A bulk loop pauses before it waits (Blood)** | 4 | tried without a gain | after each piece, 256 KiB or 1 MiB: 1.010, 1.000 and 1.003 of the CPU of a download, on the development machine |
+| Send again only when the poller reports room (Blood) | 4 | had it | tokio does that after a full socket |
+| **Slow clients** | | | |
+| Little room at first, more for a quick client (Blood); 128 KiB and a held receive buffer (Rust, Goose, Blood) | 5, 6, G2 | adopted | round six, S6 peak 0.195 |
+| The same without the hold, or with 32 or 64 KiB, or in larger steps (Rust) | 6 | tried without a gain | round six |
+| The bound is forgotten after each body (Rust, Goose) | 6, G2 | tried without a gain | round six: 1.135 of the CPU of a download |
+| 128 KiB for every client, and a tunnel ends it, or does not (Goose) | G1 | had it, in another form | a tunnel begins without a bound here, so nothing has to end it |
+| Ask the socket once after 256 KiB (Go), the hold tied to that (Go) | 6, G2 | not adopted | the buffers are full by then. The peak was 87 MiB there and 26 here |
+| The hold ends after 1 ms, or after 5 ms and for good (Blood) | G2 | had it, in another form | it ends after 5 ms of waiting for the server, and comes back with the smallest room |
+| `TCP_WINDOW_CLAMP`, a smaller receive buffer (Goose) | G1 | had it, in another form | the hold does this without a fixed size. Goose gave both up |
+| **Event loop and threads** | | | |
+| Everything on the main thread with one core (Rust); accept on a worker (Rust) | 2 | adopted | round two, S1max 1.081 |
+| A runtime for each thread (Rust) | 1, 3 | tried without a gain | round three, S1 CPU 1.021 on two cores |
+| A new connection goes to the loop with the fewest, or with two fewer (Blood, Goose) | 1, 2, G2 | tried without a gain | round three, with a runtime for each thread. A thread of tokio that sleeps takes tasks from a busy one |
+| The poller reports changes (Blood) | 3 | had it | `EPOLLET` for every socket |
+| Groups of 16 requests, a look at the next connections (Blood); one processor while it is enough, fewer wake-ups in S4 (Go) | 3, 4 | not practical | tokio decides which task runs next, and where |
+| A loop at 90 % of its CPU hands tunnels on (Blood) | 4 | had it | the sleeping thread takes them |
+| **One timer that rings before all limits (Rust)** | 4 | adopted | S2 CPU on two cores 0.972 [0.957, 0.985] |
+| The loop waits up to 200 µs in its own epoll set (Go) | 5 | not practical | it saves calls through the runtime of Go |
+| A new connection wakes one loop (Blood) | 5 | had it | one task accepts |
+| `io_uring` (Rust) | 5 | tried without a gain | a toy in round five |
+| **Start and build** | | | |
+| No Multipath TCP on the listener (Go) | 1 | had it | `strace` |
+| Random bytes from the kernel, no watcher thread (Rust, Go) | 2, 3 | adopted | round two, S8 0.643 |
+| Loops before other tasks, fewer libraries at the start (Blood) | 6 | not adopted | a count ruled both out for Blood |
+| Fat link-time optimisation, level 3 (Rust, Blood, Goose) | 1, G2 | had it | round one |
+| A profile for the compiler (Go, Blood, Rust, Goose) | 1, 2, 3, G2 | adopted | round three, S1max 1.039 |
+
+### Answers to the counts
+
+Every line of `counts-before-closing-round.md` where another program needs at least 10 % less than this one did.
+
+| Line | Rust before | Least | Why | What came of it |
+| --- | ---: | ---: | --- | --- |
+| Instructions, a request of S1max | 5,919 | 5,083 Goose | every answer head was parsed and written anew | tried: the last answer head as a pattern. It was slower |
+| Instructions, a request of S1 | 7,384 | 5,452 Goose | two waits for each request, and tokio reads the clock three times around each | the same pattern, without a gain. The waits belong to tokio |
+| The same, two cores | 8,946 | 5,476 Goose | the threads of tokio look for each other's tasks | nothing. A runtime for each thread lost its race in round three |
+| Instructions, a tunnel | 86,500 | 51,600 Goose | the next lines | 61,500 |
+| of these, crypto | 22,200 | 13,600 Go | AES and SHA-1 in plain C in libkrb5 | the token is encrypted by aws-lc, 18,800 instructions less |
+| of these, memory | 16,400 | 2,900 Goose | 106 calls of the allocator | 68 calls, and 7,500 instructions |
+| of these, the loop | 17,600 | 9,800 Goose | a tunnel passes through three tasks of tokio | nothing. One task for all needs an event loop of its own in place of tokio |
+| of these, tokens, log, calls, clocks | 21,800 | 8,900 Goose | the layers of tokio around each call, and its clock | nothing beyond the calls below |
+| Bytes cleared, a tunnel | 16,400 | 0 Goose | the first read cleared its buffer | gone |
+| `setsockopt`, a tunnel | 10 | 4 Goose | 1 for no delay, 3 for keep-alive, 1 to see how much is unread, 1 against an acknowledgement of its own, 4 for the reset of a broken tunnel | tried: 6, together with the next line. The S2 CPU was 0.998, so they are back. The contract wants the timer for keep-alive within 250 ms, so those can't wait for a quiet tunnel |
+| `getsockopt`, `shutdown`, a tunnel | 1, 2 | 0, 1 Goose | asked twice, sent twice | the same |
+| `getrandom`, a tunnel | 2 | 1 Goose | libkrb5 drew its own random bytes | 1 |
+| `epoll_ctl`, a tunnel | 4 | 2 Go, Goose | tokio takes a socket out of epoll before it closes it | not practical: tokio offers no other way |
+| `poll`, a tunnel | 1 | 0 | it replaces an `accept` that finds nobody and costs ten times as much | stays, round five |
+| All calls, a tunnel | 44.3 | 31.2 Goose | all of the above | 42.8 |
+| Wake-ups of another thread, a tunnel | 3.0 | 0 Goose | a limit that would ring first wakes the thread in `epoll_wait` | the timer that rings before all limits |
+| `ioctl` and `getsockopt`, a GiB down | 3,075 | 0 Blood, Goose | the bound for slow clients asks the socket if it is needed | nothing. Three calls of 0.1 µs in 90 µs for a body are below 1 % |
+| All calls, a GiB down | 10,473 | 7,677 Goose | the line above | the same |
+| KiB for each `splice` | 974 | 501 Blood | pipes of 1 MiB for bodies too | tried: 512 KiB 1.001 [0.992, 1.024] down and 1.011 [0.986, 1.021] up, 256 KiB 0.997 and 1.009. No gain |
+| Program memory of an idle tunnel, one core | 897 | 582 Goose | an entry takes 224 bytes, the rest are pages that hold a few long-lived blocks | tried: `malloc_trim` once more, with all tunnels at rest, gives nothing back |
+| The same, two cores | 1,385 | 653 Goose | a second heap | nothing |
+
+The page has no line for S4 where another program needs 10 % less in all calls.
+
+### What the review of the closing round found
+
+One review by another model, on the program with the bundle. It found two things, and both are repaired:
+
+| Finding | Belongs to | Repair |
+| --- | --- | --- |
+| For the SHA-2 types the hash left a copy of each derived key on the stack. The key of a password had this fault before the round | `seal` | the hash writes into a buffer that is wiped. No test can see this, so none was added |
+| The test for a quiet proxy also passed with a timer that never stops | `tick` | the test counts how often the threads wait, and an endless loop fails it |
+
+The reviewer computed the constants again, checked the encryption against the four RFCs, and forced the probe to fail for each type.
+
+### Checks of the closing round
+
+With contract v2.3.13: `conform` with one and with two workers, `native`, the whole test suite, `lab check`, `profile.sh check`, the urgent-mark case six times,
+tunnel traces with the seeds 18269, 40711 and 52963, and a breaker trace with 7321. All pass, for the program with the bundle and for the one without it.
+The breaker trace stopped once for each program with an error of the lab's KDC, while many suites ran side by side. Alone it passed.

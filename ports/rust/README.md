@@ -398,7 +398,7 @@ changes and framing conflicts.
 | Module | Holds |
 | --- | --- |
 | `app`, `cli` | start-up and flags |
-| `server` | accepting, connection places and draining |
+| `server` | accepting, connection places and draining. With two or more threads also a timer that rings every 20 ms while clients arrive, so that a new limit wakes no other thread |
 | `session` | one client connection: checks, routing and errors. `short` serves plain requests that differ from the last one only in their path |
 | `exchange` | one request and its response, which may overlap |
 | `http` | message heads (`head`), body framing (`body`), copying (`wire`), and the usual request and answer (`plain`) |
@@ -409,7 +409,7 @@ changes and framing conflicts.
 | `room` | how much waits in a socket for a slow reader |
 | `random` | random bytes from the kernel |
 | `dial` | outgoing connections and TLS |
-| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5, and the key of the password) |
+| `auth` | `queue` (one thread owns the credentials), `breaker`, `password` (password source, rejection mark and proof limit), `krb5` (all calls into libkrb5, the key of the password, and the encryption of tokens for the AES types) |
 
 Every Kerberos call that needs the KDC happens on the one thread in `auth::queue`. So logins cannot
 overlap, and no worker thread waits for the KDC. That thread lends its tickets to the workers, which

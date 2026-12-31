@@ -4,6 +4,7 @@
 //! that never comes. With `TCP_INQ`, set by `count_left`, each read reports how much is left.
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::AsRawFd;
 use std::task::{Context, Poll};
 
@@ -43,11 +44,13 @@ impl Receive {
             };
             let most = most.min(buf.remaining());
             let mut read = None;
+            // SAFETY: only the kernel writes to it.
+            let place = unsafe { &mut buf.unfilled_mut()[..most] };
             let mut take = || {
-                let mut result = receive(tcp, buf.initialize_unfilled_to(most));
+                let mut result = receive(tcp, place);
                 // At a mark Linux may also return nothing while a signal is pending; the next call clears it.
                 if (event || *self == Self::More) && would_block(&result) {
-                    result = receive(tcp, buf.initialize_unfilled_to(most));
+                    result = receive(tcp, place);
                 }
                 *self = Self::Drained;
                 let (count, left) = result?;
@@ -67,6 +70,8 @@ impl Receive {
                 take()
             };
             if let Some(count) = read {
+                // SAFETY: the kernel has filled in that many.
+                unsafe { buf.assume_init(count) };
                 buf.advance(count);
                 return Poll::Ready(Ok(()));
             }
@@ -92,7 +97,7 @@ pub(crate) fn count_left(socket: &impl AsRawFd) {
     }
 }
 
-fn receive(tcp: &TcpStream, data: &mut [u8]) -> io::Result<(usize, Option<i32>)> {
+fn receive(tcp: &TcpStream, data: &mut [MaybeUninit<u8>]) -> io::Result<(usize, Option<i32>)> {
     const HEAD: usize = size_of::<libc::cmsghdr>();
     let mut control = [0_u8; HEAD + 8];
     let mut part = libc::iovec {
