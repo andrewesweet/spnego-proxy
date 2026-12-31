@@ -20,6 +20,7 @@ type tunnelConn struct {
 	passesOn     atomic.Bool
 	agreeing     bool
 	cutoff       atomic.Pointer[time.Time]
+	replying     atomic.Bool
 
 	keeps atomic.Bool
 	kept  keptBytes
@@ -131,7 +132,7 @@ func (c *tunnelConn) Write(p []byte) (int, error) {
 	if clock != nil && clock.timeout <= 0 && !clock.reads.stopped() {
 		// crypto/tls adds its own five-second close_notify deadline.
 		// With no idle limit only the coordinator may cut this write.
-		_ = c.SetWriteDeadline(time.Time{})
+		_ = c.limitWrite(time.Time{})
 	}
 	if clock == nil || clock.timeout <= 0 || clock.reads.stopped() || c.writeClosed.Load() {
 		if c.keep(p, false) {
@@ -172,7 +173,7 @@ func (c *tunnelConn) writeSome(p []byte, clock *tunnelClock) (int, error) {
 		if c.agreeing {
 			until = earlier(until, time.Now().Add(clock.remaining()))
 		}
-		if err := c.SetWriteDeadline(until); err != nil {
+		if err := c.limitWrite(until); err != nil {
 			return 0, err
 		}
 		n, err := writeTunnelChunk(c, p, until)
@@ -195,14 +196,24 @@ func earlier(a, b time.Time) time.Time {
 	return a
 }
 
-// SetWriteDeadline sets first and looks second, and cutWrites stores first and
-// sets second, so no write of another goroutine outlives a cut.
-func (c *tunnelConn) SetWriteDeadline(until time.Time) error {
+// limitWrite sets first and looks second, and cutWrites stores first and sets
+// second, so no write of another goroutine outlives a cut.
+func (c *tunnelConn) limitWrite(until time.Time) error {
 	err := c.Conn.SetWriteDeadline(until)
-	if cutoff := c.cutoff.Load(); cutoff != nil {
-		err = c.Conn.SetWriteDeadline(*cutoff)
+	var set *time.Time
+	for cutoff := c.cutoff.Load(); cutoff != set; cutoff = c.cutoff.Load() {
+		err, set = c.Conn.SetWriteDeadline(*cutoff), cutoff
 	}
 	return err
+}
+
+// SetWriteDeadline lets crypto/tls limit the alert of a reply. TLS holds back all
+// other writes for that time.
+func (c *tunnelConn) SetWriteDeadline(until time.Time) error {
+	if c.replying.Load() {
+		return c.Conn.SetWriteDeadline(until)
+	}
+	return c.limitWrite(until)
 }
 
 func cutWrites(conn net.Conn, until time.Time) {
@@ -218,7 +229,7 @@ func cutWrites(conn net.Conn, until time.Time) {
 func writeTunnelBuffered(c *tunnelConn, p []byte, until time.Time) (int, error) {
 	quarter := time.Until(until) / 4
 	for {
-		if err := c.SetWriteDeadline(earlier(until, time.Now().Add(quarter))); err != nil {
+		if err := c.limitWrite(earlier(until, time.Now().Add(quarter))); err != nil {
 			return 0, err
 		}
 		n, err := c.Conn.Write(p)
