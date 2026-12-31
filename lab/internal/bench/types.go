@@ -8,9 +8,10 @@ import (
 )
 
 type Contestant struct {
-	Name string
-	Bin  string
-	Env  map[string]string
+	Name     string
+	Settings string // the contestant as asked for, perhaps with @version
+	Bin      string
+	Env      map[string]string
 }
 
 type Options struct {

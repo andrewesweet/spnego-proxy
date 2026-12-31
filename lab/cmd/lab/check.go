@@ -62,11 +62,11 @@ func runCheck(args []string) int {
 	}
 	dir := filepath.Join(root, c.Dir)
 	start := time.Now()
-	report("toolchain", start, errors.Join(checkToolchain(filepath.Join(root, "lab", "toolchains.json"), *name, dir),
+	report("toolchain", start, errors.Join(checkToolchain(filepath.Join(root, "lab", "toolchains.json"), c, dir),
 		c.CheckClang(context.Background())))
 	for _, s := range c.Check {
 		start := time.Now()
-		_, err := runStep(dir, s.Run, *timeout)
+		_, err := runStep(dir, s.Run, c.Environ(), *timeout)
 		report(s.Name, start, err)
 	}
 	if failed > 0 {
@@ -88,15 +88,15 @@ func checkSteps(steps []env.Step) error {
 	return nil
 }
 
-func checkToolchain(file, name, dir string) error {
-	pin, ok, err := env.PinnedToolchain(file, name)
+func checkToolchain(file string, c env.Contestant, dir string) error {
+	pin, ok, err := env.PinnedToolchain(file, c.Port, c.Toolchain)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		return fmt.Errorf("no pinned toolchain for %s", name)
+		return fmt.Errorf("no pinned toolchain for %s", c.Name)
 	}
-	out, err := runStep(dir, pin.Run, time.Minute)
+	out, err := runStep(dir, pin.Run, c.Environ(), time.Minute)
 	if err != nil {
 		return err
 	}
@@ -106,11 +106,11 @@ func checkToolchain(file, name, dir string) error {
 	return nil
 }
 
-func runStep(dir, script string, limit time.Duration) (string, error) {
+func runStep(dir, script string, environ []string, limit time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-c", script)
-	cmd.Dir = dir
+	cmd.Dir, cmd.Env = dir, environ
 	cmd.WaitDelay = 5 * time.Second
 	out, err := cmd.CombinedOutput()
 	if err != nil {
