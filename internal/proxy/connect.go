@@ -347,6 +347,9 @@ func (t *tunnel) coordinate() {
 }
 
 func (t *tunnel) logClosed() {
+	if h, ok := slog.Default().Handler().(*LogHandler); ok && h.tunnelClosed(t) {
+		return
+	}
 	client := t.halves[0].src.RemoteAddr()
 	attrs := []any{"client_addr", client.String(), "target", t.target, "reason", t.reason, "bytes_up", t.halves[0].sent, "bytes_down", t.halves[1].sent}
 	if t.upstream != "" {
