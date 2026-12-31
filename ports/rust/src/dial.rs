@@ -2,6 +2,7 @@ use std::fs;
 use std::future::poll_fn;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -14,7 +15,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use socket2::{SockRef, TcpKeepalive};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, Interest, ReadBuf};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::coop::unconstrained;
 use tokio_rustls::TlsConnector;
@@ -266,7 +267,22 @@ pub(crate) enum Speaker {
 }
 
 async fn open(address: SocketAddr, speaker: Speaker) -> io::Result<TcpStream> {
-    socket(address, speaker)?.connect(address).await
+    let socket = socket(address, speaker)?;
+    match SockRef::from(&socket).connect(&address.into()) {
+        Err(error) if error.raw_os_error() != Some(libc::EINPROGRESS) => return Err(error),
+        _ => {}
+    }
+    // tokio's own `connect` asks each socket for its error, although epoll has told whether there is one.
+    // SAFETY: the descriptor is open, and nothing else owns it.
+    let socket = unsafe { std::net::TcpStream::from_raw_fd(socket.into_raw_fd()) };
+    let socket = TcpStream::from_std(socket)?;
+    let ready = socket.ready(Interest::WRITABLE | Interest::ERROR).await?;
+    if ready.is_error()
+        && let Some(error) = socket.take_error()?
+    {
+        return Err(error);
+    }
+    Ok(socket)
 }
 
 fn socket(address: SocketAddr, speaker: Speaker) -> io::Result<TcpSocket> {

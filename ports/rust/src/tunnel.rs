@@ -414,6 +414,19 @@ impl Flow {
         from: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
         to: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
         activity: &Activity,
+        other: Stage,
+    ) -> Poll<Result<(), (Side, io::Error)>> {
+        let result = self.poll_bytes(cx, from, to, activity, other == Stage::Ended);
+        result.map_err(|error| (self.fault, error))
+    }
+
+    fn poll_bytes(
+        &mut self,
+        cx: &mut Context<'_>,
+        from: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
+        to: &mut (impl AsyncRead + AsyncWrite + Unpin + Socket),
+        activity: &Activity,
+        last: bool,
     ) -> Poll<io::Result<()>> {
         while self.stage == Stage::Open {
             self.fault = self.to;
@@ -467,7 +480,8 @@ impl Flow {
             self.fault = self.to;
             ready!(Pin::new(&mut *to).poll_flush(cx))?;
             self.hold(activity, false);
-            if !to.tls12() {
+            // What follows the last end is `close`, which sends the same end.
+            if !(to.tls12() || last && to.socket().is_some()) {
                 ready!(Pin::new(to).poll_shutdown(cx))?;
             }
             self.stage = Stage::Ended;
@@ -663,11 +677,52 @@ impl Drop for Relay {
     }
 }
 
-// Keep abortive close armed until both ends have been passed on. A drop at D must not turn a
-// truncated stream into a clean EOF.
-fn abortive(s: &impl Socket, arm: bool) {
-    if let Some(tcp) = s.tcp() {
-        let _ = SockRef::from(tcp).set_linger(arm.then_some(Duration::ZERO));
+/// Owns a socket of an open tunnel. A stream that ends before both ends were passed on must not look complete, so
+/// whatever drops this resets the connection. Only `close` ends it well.
+pub(crate) struct Whole<S: Socket>(Option<S>);
+
+impl<S: Socket> Whole<S> {
+    pub(crate) fn new(socket: S) -> Self {
+        Self(Some(socket))
+    }
+
+    /// For a socket from `arm`.
+    pub(crate) fn disarm(socket: S) -> Self {
+        reset_on_close(&socket, false);
+        Self::new(socket)
+    }
+
+    /// From here on the kernel resets the connection, whoever closes it.
+    pub(crate) fn arm(mut self) -> Option<S> {
+        let socket = self.0.take()?;
+        reset_on_close(&socket, true);
+        Some(socket)
+    }
+
+    pub(crate) fn get(&self) -> Option<&S> {
+        self.0.as_ref()
+    }
+
+    fn close(&mut self) {
+        self.0 = None;
+    }
+
+    fn reset(&mut self) {
+        if let Some(socket) = self.0.take() {
+            reset_on_close(&socket, true);
+        }
+    }
+}
+
+impl<S: Socket> Drop for Whole<S> {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+fn reset_on_close(socket: &impl Socket, on: bool) {
+    if let Some(tcp) = socket.tcp() {
+        let _ = SockRef::from(tcp).set_linger(on.then_some(Duration::ZERO));
     }
 }
 
@@ -694,18 +749,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Socket> Peer for S {}
 
 // Each surviving socket has its own F. After an abort its remaining bytes still count.
 // After T the only remaining work is to wait for acknowledgements.
-async fn drain(peer: &mut Option<impl Peer>, flow: &mut Flow, deliver: bool) {
-    drain_open(peer.as_mut().expect("open"), flow, deliver).await;
-    *peer = None;
+async fn drain(peer: &mut Whole<impl Peer>, flow: &mut Flow, deliver: bool) {
+    if drain_open(peer.0.as_mut().expect("open"), flow, deliver).await {
+        peer.close();
+    } else {
+        peer.reset();
+    }
 }
 
-async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
+/// Whether the peer has finished and got its end.
+async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) -> bool {
     if peer.tcp().is_none() {
-        return;
+        return false;
     }
     let mut eof = false;
     let mut tick = std::pin::pin!(tokio::time::sleep(Duration::ZERO));
-    let finish = poll_fn(|cx| -> Poll<io::Result<()>> {
+    let finish = poll_fn(|cx| -> Poll<io::Result<bool>> {
         if !eof {
             let mut scratch = [0; 8192];
             let mut buf = ReadBuf::new(&mut scratch);
@@ -718,22 +777,21 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
         }
         if eof && peer.tls12() {
             let _ = Pin::new(&mut *peer).poll_shutdown(cx);
-            abortive(peer, false);
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(true));
         }
         if deliver {
             ready!(flow.poll_waiting(cx, peer))?;
             while !flow.splice.is_empty() {
                 let n = ready!(flow.splice.poll_put(cx, peer.tcp().expect("TCP")))?;
                 if n == 0 {
-                    return Poll::Ready(Ok(()));
+                    return Poll::Ready(Ok(false));
                 }
                 flow.sent += n as u64;
             }
             ready!(Pin::new(&mut *peer).poll_flush(cx))?;
         }
         if acknowledged(peer.tcp().expect("TCP")) {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(false));
         }
         if tick.as_mut().poll(cx).is_ready() {
             tick.as_mut().reset(Instant::now() + ACKNOWLEDGED_EVERY);
@@ -741,7 +799,8 @@ async fn drain_open(peer: &mut impl Peer, flow: &mut Flow, deliver: bool) {
         }
         Poll::Pending
     });
-    let _ = tokio::time::timeout(DRAIN_LIMIT, finish).await;
+    let end = tokio::time::timeout(DRAIN_LIMIT, finish).await;
+    matches!(end, Ok(Ok(true)))
 }
 
 fn poll_silence(
@@ -789,16 +848,8 @@ fn aborted(side: Side) -> &'static str {
 }
 
 impl Relay {
-    /// From here on a drop resets both connections, and the idle limit counts.
-    pub(crate) fn commit(
-        client: &impl Socket,
-        server: &impl Socket,
-        activity: &Activity,
-        answer: &[u8],
-        peer: Option<Names>,
-    ) -> Self {
-        abortive(client, true);
-        abortive(server, true);
+    /// From here on the idle limit counts.
+    pub(crate) fn commit(activity: &Activity, answer: &[u8], peer: Option<Names>) -> Self {
         activity.start();
         Self::new(answer, peer)
     }
@@ -852,8 +903,8 @@ impl Relay {
 
     pub(crate) async fn run<A, B>(
         &mut self,
-        client: &mut Option<A>,
-        server: &mut Option<B>,
+        client: &mut Whole<A>,
+        server: &mut Whole<B>,
         activity: &Activity,
         idle: Option<Duration>,
         rest: Option<Duration>,
@@ -863,7 +914,7 @@ impl Relay {
         B: AsyncRead + AsyncWrite + Unpin + Socket,
     {
         let (up, down) = (&mut self.up, &mut self.down);
-        let (Some(a), Some(b)) = (client.as_mut(), server.as_mut()) else {
+        let (Some(a), Some(b)) = (client.0.as_mut(), server.0.as_mut()) else {
             return End::Finished;
         };
         let tls12 = b.tls12();
@@ -879,9 +930,9 @@ impl Relay {
             down_first = !down_first;
             for turn in [down_first, !down_first] {
                 if turn {
-                    let _ = down.poll(cx, b, a, activity).map_err(|e| (down.fault, e))?;
+                    let _ = down.poll(cx, b, a, activity, up.stage)?;
                 } else if !tls12 || down.stage == Stage::Open {
-                    let _ = up.poll(cx, a, b, activity).map_err(|e| (up.fault, e))?;
+                    let _ = up.poll(cx, a, b, activity, down.stage)?;
                 }
             }
             if tls12 && down.stage != Stage::Open {
@@ -927,24 +978,22 @@ impl Relay {
         match end {
             Ok(End::Finished) => {
                 self.reason = "completed";
-                abortive(a, false);
-                abortive(b, false);
-                *server = None;
+                server.close();
                 if tls12 {
                     Box::pin(crate::session::linger(a)).await;
                 }
-                *client = None;
+                client.close();
                 End::Finished
             }
             Err((side, error)) => {
                 self.reason = aborted(side);
                 match side {
                     Side::Client => {
-                        *client = None;
+                        client.reset();
                         Box::pin(drain(server, up, true)).await;
                     }
                     Side::Server => {
-                        *server = None;
+                        server.reset();
                         Box::pin(drain(client, down, true)).await;
                     }
                 }
@@ -981,8 +1030,9 @@ where
     A: AsyncRead + AsyncWrite + Unpin + Socket,
     B: AsyncRead + AsyncWrite + Unpin + Socket,
 {
-    Relay::commit(&client, &server, activity, &[], None)
-        .run(&mut Some(client), &mut Some(server), activity, idle, None)
+    let (mut client, mut server) = (Whole::new(client), Whole::new(server));
+    Relay::commit(activity, &[], None)
+        .run(&mut client, &mut server, activity, idle, None)
         .await
 }
 
