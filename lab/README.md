@@ -212,8 +212,12 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   Race it together with S1light, which has the same rate without the tunnels. It has no `direct`: without a proxy the tunnels
   would have no limit but the lab.
 - **Sending costs the lab most.** On its own choice of CPUs the lab gives the sending side of S4up and S4down three quarters of them.
-  A rate is dropped if a helper uses 70 % of its CPUs or more. `-direct` shows what the lab reaches alone.
-  Both checks are needed: helpers that share CPUs can be the limit at less than 70 %.
+  As before, a rate is dropped if a helper uses 70 % of its CPUs or more.
+- **Who was the limit?** For S1max, S2max and the six scenarios above the report shows how busy the proxy, the generator and the upstream were, and
+  which share of the rate of `direct` the program reached. A proxy that uses 95 % or more of its CPUs is the limit itself. One that
+  uses less waited, most often for the lab, and its rate is not its ceiling. That matters most with `-budget 2`. Then give the
+  busier helper more CPUs with `LAB_GENERATOR_CPUS` and `LAB_UPSTREAM_CPUS`. More generator processes do not help: two with one
+  thread each need no less CPU for a request than one with two.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
