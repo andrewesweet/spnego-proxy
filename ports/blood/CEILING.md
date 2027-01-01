@@ -2565,3 +2565,280 @@ run counted for each of the six loads. The compiler reported
 no stale functions. Each rebuild matched the tested binary
 byte for byte. Live checks and judgement remain for the
 finalists.
+
+## What remains after grouping tunnels, 1 January 2027
+
+### Calls at saturation on one core
+
+Use the same 64 clients, four source addresses and 64 bytes
+each way as in [the earlier traces](#how-much-the-workers-group-together).
+Add a trace of blend2 at `772e54f6`. The two seconds of traffic
+start after the proxy starts. Count every thread from start
+to exit. Join calls split by the tracer. Include every name
+which reaches 0.01 per completed tunnel in any trace. The
+total includes rarer calls as well. The [raw counts](s2max-calls.tsv)
+give every name and the number of tunnels for each trace.
+
+| Calls per tunnel | Go | Closing Blood | Greedy | Spring | Blend2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Tunnels | 6641 | 6138 | 6126 | 7168 | 7046 |
+| `accept4` | 1.036 | 1.000 | 1.039 | 1.000 | 1.017 |
+| `close` | 2.031 | 2.037 | 2.037 | 2.032 | 2.032 |
+| `connect` | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `epoll_ctl` | 2.080 | 4.000 | 4.000 | 2.020 | 2.043 |
+| `epoll_pwait` | 0.143 | 0.000 | 0.000 | 0.000 | 0.000 |
+| `epoll_pwait2` | 0.000 | 1.002 | 0.094 | 0.072 | 0.079 |
+| `fcntl` | 0.052 | 0.001 | 0.001 | 0.001 | 0.001 |
+| `futex` | 0.012 | 0.033 | 0.030 | 0.028 | 0.026 |
+| `getpeername` | 0.020 | 0.000 | 0.000 | 0.000 | 0.000 |
+| `getrandom` | 1.002 | 2.002 | 2.002 | 2.002 | 2.002 |
+| `getsockname` | 0.020 | 0.000 | 0.000 | 0.000 | 0.000 |
+| `getsockopt` | 0.020 | 0.001 | 0.001 | 0.001 | 0.001 |
+| `mmap` | 0.005 | 0.016 | 0.016 | 0.014 | 0.014 |
+| `mprotect` | 0.000 | 0.017 | 0.020 | 0.018 | 0.020 |
+| `nanosleep` | 0.236 | 0.000 | 0.000 | 0.000 | 0.000 |
+| `openat` | 0.002 | 0.039 | 0.039 | 0.033 | 0.034 |
+| `poll` | 0.000 | 0.002 | 0.002 | 0.993 | 0.993 |
+| `ppoll` | 2.311 | 0.000 | 0.000 | 0.000 | 0.000 |
+| `read` | 6.014 | 0.071 | 0.072 | 2.061 | 2.062 |
+| `recvfrom` | 0.000 | 6.000 | 6.000 | 4.000 | 4.000 |
+| `rt_sigaction` | 0.018 | 0.002 | 0.002 | 0.002 | 0.002 |
+| `rt_sigprocmask` | 0.004 | 2.006 | 2.006 | 0.005 | 0.005 |
+| `sendto` | 0.000 | 4.000 | 4.000 | 4.000 | 4.000 |
+| `setsockopt` | 6.090 | 5.001 | 5.001 | 5.001 | 5.001 |
+| `shutdown` | 2.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| `socket` | 1.001 | 1.001 | 1.001 | 1.001 | 1.001 |
+| `write` | 5.001 | 1.001 | 1.001 | 0.065 | 0.079 |
+| All calls | 30.121 | 31.257 | 30.389 | 26.368 | 26.433 |
+
+Greedy saves nearly a wait but still changes two watches
+and masks and unmasks SIGPIPE for the log each time. Spring
+and blend2 do away with most of those four calls. They check
+the dial once and still make two calls to get random bytes.
+Go makes one. Go also polls for socket errors, sets an extra
+socket option and shuts down both directions. Its writes
+include the four socket writes Blood makes with `sendto`.
+
+Count the reads again by phase. Blend2 averaged 29.98
+CONNECTs, 22.73 answers, 21.88 data reads up and 21.61
+down in a row. At the ends the lengths were 18.07 for
+the client and 13.50 for the server. Each of the six
+counts was 7,046. All six groups are at least as large
+as Go's in these traces.
+
+### Whose sleep ends?
+
+Take the number of threads reported woken by successful
+`FUTEX_WAKE` calls across the same traces. This measures
+direct wakes, including start and exit. It leaves out
+wakes from socket readiness and the scheduler.
+
+| Build | Wake calls | Threads woken | Woken per 1,000 tunnels |
+| --- | ---: | ---: | ---: |
+| Go | 39 | 37 | 5.6 |
+| Closing Blood | 109 | 77 | 12.5 |
+| Greedy | 101 | 56 | 9.1 |
+| Spring | 109 | 75 | 10.5 |
+| Blend2 | 97 | 57 | 8.1 |
+
+For the other processes use voluntary switches as a measure
+of how often a thread sleeps. This cannot tell which thread
+woke it. Repeat without tracing in a private network for
+five seconds per build in each order. Give the reader of
+standard error its own core. The upstream has two and the
+proxy one. The generator and the proxy log agreed on all
+926,905 tunnels and on the byte totals. No errors or missed
+arrivals. Count all threads through the process file system.
+
+| Switches per tunnel | Proxy voluntary | Proxy involuntary | Log reader voluntary | Upstream voluntary |
+| --- | ---: | ---: | ---: | ---: |
+| Go | .014 / .012 | .019 / .018 | .017 / .018 | 1.61 / 1.51 |
+| Closing Blood | .020 / .005 | .016 / .016 | .942 / .959 | 2.19 / 2.78 |
+| Greedy | .006 / .007 | .014 / .013 | .925 / .949 | 1.18 / 1.12 |
+| Spring | .018 / .011 | .019 / .010 | .098 / .096 | 1.67 / 1.47 |
+| Blend2 | .004 / .010 | .014 / .015 | .100 / .110 | 1.45 / 1.21 |
+
+Go still groups output more tightly. Greedy saves switches
+upstream but wakes the reader almost once per tunnel. No
+such gap remains inside the proxy. The low switch count
+also means little time can be saved just by cutting sleeps
+at saturation. Light traffic is different.
+
+### Where to look next, in order
+
+The VPS refused the hardware counters. The following times
+come from user and system ticks in the same runs, 100 ticks
+a second. They include the whole proxy. Variation on the
+shared machine rules out ranking nearby rates by these times.
+
+| µs per tunnel | Program | Kernel |
+| --- | ---: | ---: |
+| Go | 7.75 / 7.20 | 38.39 / 40.92 |
+| Closing Blood | 9.28 / 9.29 | 47.40 / 58.09 |
+| Greedy | 8.48 / 8.64 | 44.72 / 48.63 |
+| Spring | 6.25 / 5.63 | 43.78 / 37.74 |
+| Blend2 | 5.87 / 6.11 | 41.60 / 41.83 |
+
+1. Kernel work per socket. Both newer builds already make
+   fewer calls than Go. The kernel still takes about seven
+   times as much CPU as their own code. Separate TCP setup,
+   data transfer, notifications and close on Bravo.
+2. Instruction delivery. The earlier [Bravo counts](../../docs/plans/port-comparison/kernel-side.md)
+   put whole at 486,000 kernel and 78,100 program cycles per
+   tunnel. Stalls waiting for code reached 335,000 and 56,100
+   cycles respectively. These overlap other work. Check how
+   far grouping the phases reduces misses in each half.
+3. Output and scheduling. The reader difference is large for
+   greedy. Spring and blend2 have removed most of it. Holding
+   logs longer already failed to give a consistent gain.
+   Further direct wakes inside the proxy are rare.
+
+Count Go, greedy, spring and blend2 with the same S2max
+on Bravo. Use closing Blood as a control. Count cycles,
+instructions and L2 instruction misses in the kernel and
+program separately. Count scheduler wake-ups by target if
+available. No earlier fixed-rate count gives this split
+for the new builds.
+
+### Three ideas still to try
+
+**Overlap a warm login and a dial.** Today the dial starts
+after the token. The latter took 33,223 program instructions
+on closing Blood. After the route, admission and warm ticket
+checks, start the non-blocking dial to the configured proxy
+before issuing the token. Send nothing until both succeed.
+Keep the original deadlines, failure priority and refusal
+rules. Drop the socket on failure. Check delayed S2. High risk.
+
+**Let two workers issue from one warm ticket concurrently.**
+Greedy needed 208 wake writes from the token task in 5,134
+two-worker tunnels. Today one guard covers the whole issue.
+Try a separate library context per worker. Keep the existing
+shared admission, time reservations and generation checks.
+Discard a result if its reservation fails or the generation
+changes. Check contention and S2max on two cores. High risk.
+
+**Give a numeric upstream a single-address dial.** Splitting
+the same address cost 828 instructions per tunnel. Parse it
+once in the configuration and carry its socket address by
+value. Avoid both the temporary address list and the copy
+of the target for this route. Keep the existing dial clock,
+socket options and error handling. Names and direct routes
+still take the general path. Small opportunity and low risk.
+
+### Builds for the counters
+
+Use Go `cf11a86c`, closing Blood `d9168012`, greedy
+`3241e32f`, spring `3e50aaa7` and blend2 `772e54f6`. Use the
+release commands above with `BLOOD_CPU=x86-64-v2` for Bravo.
+Closing Blood has the same flags as greedy. All four Blood
+builds use 0.0.28. As before the compiler reports stale
+functions with the change of processor. There were five,
+five, four and five respectively. Each build completed 150
+tunnels with the right byte counts. Build Go at the root.
+
+```sh
+CGO_ENABLED=0 GOAMD64=v2 go build -trimpath -ldflags '-s -w' -o "$out/go" .
+```
+
+### Waiting for a quick answer
+
+On gaps at `a69782fb` each repeated exchange learns from the
+gap between a complete request and its answer. Three gaps
+over 60 µs in a row stop the prediction. One shorter gap
+or a gap of exactly 60 µs brings it back. The worker counts
+how many quick answers it expects. Completing the answer or
+returning the pair to the ordinary session removes its vote.
+A short write never casts a vote.
+
+Use one score when this count is positive and another when
+it is zero. Keep the existing rules for opening, sampling
+and stopping a window. A gap on one connection can still
+be filled by another. There is no assumption about the
+spacing of requests or the order of the clients.
+
+To count the opportunity, use the old rule to run the loop
+and calculate the new decision alongside it. Give the new
+scores only the outcomes of windows they would have opened.
+Count a hit after at least one empty poll, a miss after
+the full 60 µs. Omit immediate events, interrupted windows
+and waits shortened by deadlines. The counts include
+warm-up. Each run had 64 connections, 1 KiB answers and two
+seconds of measured traffic. All 82,000 measured requests
+completed without missed arrivals or errors.
+
+| Requests/s | Added delay | Hits | Misses | Hits skipped | Misses skipped |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,000 | None | 6,688 | 6,514 | 117 | 5,439 |
+| 16,000 | None | 66,170 | 1,606 | 0 | 0 |
+| 16,000 | None | 56,947 | 1,218 | 0 | 0 |
+| 3,000 | 1 ms | 184 | 202 | 2 | 4 |
+
+At 3,000/s the new rule would have avoided 83 % of the
+misses at the cost of 1.7 and 2.5 % of the hits. At 16,000/s
+even with no quick answer due, 95 to 96 % of the sampled
+windows caught an event. The rule kept every one. It gives
+no reason to expect a CPU saving at that rate. The delayed
+path already spends most of the time asleep.
+
+This comparison cannot tell how the traffic would have
+changed after the first different wait. In particular it
+cannot establish that the median holds.
+
+Run the new decision itself in a separate build with
+counters. Keep the same conditions. All 38,000 measured
+requests completed. Count hits by the gap from entering
+the wait. The last bin includes events at the deadline.
+The last two columns give time spent polling across these
+windows, including warm-up.
+
+| Requests/s | Quick answer due | Under 15 µs | 15 to 30 | 30 to 45 | 45 and up | Misses | Hit ms | Miss ms |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,000 | No | 138 | 42 | 13 | 4 | 812 | 2.6 | 48.8 |
+| 3,000 | Yes | 1,760 | 2,102 | 1,110 | 141 | 409 | 110.7 | 24.6 |
+| 16,000 | No | 933 | 2,479 | 13,694 | 9,291 | 1,542 | 1,092.2 | 92.7 |
+| 16,000 | Yes | 27,766 | 2,048 | 454 | 375 | 139 | 302.8 | 8.4 |
+
+At 16,000/s misses cost only 6.8 % of this polling time.
+Most of the cost came from waiting for events that did
+arrive. Cutting the window to 30 µs with no quick answer
+due would have missed 22,985 of 26,397 hits in that class.
+Keep the full window for now. Check the median on the laptop
+at both rates and with irregular arrivals before drawing a
+conclusion about latency.
+
+### Two independent branches of blend2
+
+* `compete/blood-ceiling-gaps` at `5d5477d5` changes the wait
+  on 0.0.28. It keeps the individual idle check. The gain
+  to test is fewer empty windows at sparse loads. The risk
+  is a slower wake after the traffic changes.
+* `compete/blood-ceiling-0030` at `bf34a4fc` merges
+  `compete/blood-0030` at `09a36028` with blend2 at
+  `772e54f6`. It keeps the original wait. The service for
+  raw descriptors now reaches the new paths too. The two
+  test pollers move separately and the ring relay claims
+  accepted sockets. All existing race heads stay as they were.
+
+Build each from its Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/gaps"
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/blend2-0030"
+```
+
+Each profile used one run of each of the six loads. Neither
+compiler found stale functions on its own target. Both
+rebuilds matched the tested binaries byte for byte. Gaps
+passed 355 ordinary tests. Blend2 on 0.0.30 passed 353.
+Both passed check, lint and all nine KDC tests.
+
+Both passed 19 native checks. FEAT-RULE-67 did not apply
+and P2 FEAT-AUTH-10 still has no native check. The 0.0.30
+build passed all 245 wire checks with one and two workers.
+Gaps passed 245 with two workers. Its first one-worker run
+passed 244. FEAT-RULE-31 returned 500 where 503 was expected.
+The rule passed alone and the full one-worker run then passed
+245 on the same binary. Five further runs of the case on
+gaps and five on blend2 all passed. The first failure remains
+unexplained. Live checks and judgement remain for the finalists.
