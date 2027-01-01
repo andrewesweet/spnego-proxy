@@ -353,3 +353,30 @@ loop. When the request itself started a plain upstream dial, take a writable res
 if it is unambiguous and in time. Keep a plain open tunnel in a transfer loop until a direction
 blocks, ends, fails or becomes busy enough for a pipe. The destination keeps any tail. Its
 slot still counts the bytes and holds the idle clock. Direct keeps the design described above.
+
+### Where a ready socket waits
+
+The probes on `compete/blood-ceiling-ages` at `7d016eeb` ask Linux to timestamp incoming data.
+The first interval ends when the worker gets its events. It includes a wake-up if the worker
+slept, or the end of the last batch if the worker was busy. The second runs from that return
+until the worker starts the read. The last three columns measure the sum on each read.
+The medians of the two parts need not add to the median of the sum.
+
+| S1 rate | Relay | Median ready | Before return, p50 µs | Within batch, p50 µs | Total p50 µs | p99 µs | p99.9 µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 3,000 | splice | 1 | 10.2 | 0.1 | 10.2 | 37.7 | 127 |
+| 3,000 | burst | 1 | 6.3 | 0.1 | 6.4 | 43.9 | 104 |
+| 30,000 | splice | 1 | 5.4 | < 0.1 | 6.0 | 25.3 | 58 |
+| 30,000 | burst | 1 | 2.7 | 0.1 | 2.8 | 27.3 | 154 |
+| 65,000 | splice | 2 | 3.4 | < 0.1 | 4.1 | 56.3 | 181 |
+| 65,000 | burst | 2 | 7.0 | 0.1 | 10.4 | 715.1 | 1,006 |
+| Saturated | splice | 61 | 143.2 | 122.5 | 270.0 | 501.8 | 665 |
+| Saturated | burst | 61 | 119.8 | 103.0 | 229.8 | 347.8 | 468 |
+| Saturated | group | 54 | 104.9 | 84.9 | 200.1 | 487.4 | 655 |
+
+One two-second run each, 64 clients, one core, both directions, omit the first 128 observations.
+The probe adds a copy and writes its samples in blocks. The service position in group originally
+counted skipped events too. The table uses elapsed time and batch size, which were unaffected.
+At light load there is usually nobody ahead in the batch. At saturation the worker spends almost
+half the wait serving earlier events. Changing the order alone can move that delay between clients.
+A faster turn can shorten it for everyone.
