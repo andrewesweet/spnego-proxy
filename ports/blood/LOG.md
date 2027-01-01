@@ -2377,3 +2377,20 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## Ceiling experiment, 1 January 2027, train the relay
+
+Use the splice relay from the first race. The only change is a profile
+for a whole-program build. This control asks how much of the cost of a
+light request is due to the untrained program. Run it only on a private
+loopback network with trusted peers and a disposable KDC.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.splice.main --lto full --pgo use=floor/splice.profdata -o splice
+```
+
+For collection alone ask LLVM to write out the counters before the
+relay's immediate exit. Use `--lto full --pgo generate`. Run S1 for
+two seconds at 3,000/s then two seconds at saturation, one worker,
+64 clients and a 1,024 byte answer. Merge the counts with llvm-profdata
+20. The measured relay uses the original source without the extra call.
