@@ -59,7 +59,8 @@ fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
             if ev.user_data == WAKE { continue }
             if ev.user_data == LISTENER {
                 if !queue_read(mut ring, hub.listener, LISTENER) { return }
-                if ev.res < 0 { continue }
+                // The next `pop_cqe` closes a socket that nobody took.
+                let .Some(taken) = ring.take_accepted_fd() else { continue }
                 let i = b.sides.len()
                 if (try b.spare.pop()).ok() is .Some(k) {
                     i = k
@@ -67,7 +68,7 @@ fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
                     b.sides.push(Flight {})
                     b.sides.push(Flight {})
                 }
-                b.sides[i].fd = ev.res
+                b.sides[i].fd = std.os.into_raw(move taken)
                 if !b.arm(mut ring, i) { return }
                 continue
             }
