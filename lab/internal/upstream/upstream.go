@@ -336,7 +336,7 @@ func (s *Server) handle(c net.Conn) {
 	ioBuf := make([]byte, 32*1024)
 	var blocks bulk.Writer
 	var bulkBuf []byte
-	var field []byte
+	var field, methodBuf, targetBuf, tokenBuf []byte
 
 	used := false
 	for {
@@ -367,6 +367,9 @@ func (s *Server) handle(c net.Conn) {
 		if len(target) == 0 {
 			return
 		}
+		// Reading on may move the line in the buffer of br.
+		methodBuf, targetBuf = append(methodBuf[:0], method...), append(targetBuf[:0], target...)
+		method, target = methodBuf, targetBuf
 		s.requests.Add(1)
 
 		var token []byte
@@ -394,7 +397,8 @@ func (s *Server) handle(c net.Conn) {
 				if len(val) > len(schemeNeg) && bytes.EqualFold(val[:len(schemeNeg)], schemeNeg) {
 					tok := bytes.TrimSpace(val[len(schemeNeg):])
 					if len(tok) > 0 {
-						token = tok
+						tokenBuf = append(tokenBuf[:0], tok...)
+						token = tokenBuf
 						hasToken = true
 					}
 				}
