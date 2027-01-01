@@ -86,8 +86,49 @@ so the 12 extra blocks that the rules allow once ran for both. Ratios are final 
 - **Rust** went from 0.75 to 0.79 ms over all 28 blocks. Beside that, single runs have a p99 of 7 to 30 ms: 6 of 28 with the final
   program and 3 of 28 with that of 30 December. The sample is too small to call this a difference between the two.
 
+## Workloads that nobody had seen
+
+Before the rounds began, two sets of workloads were put aside. Other sizes, numbers of connections and pieces, the same scenarios. No
+language thread knew them. They ran on 1 January 2027 with the baseline and the final programs, 16 paired blocks each. Four scenarios of
+the second set ran twice: the lab's own server had failed on them with some programs, and was repaired in `9fa698e1`. The 1,845 rows
+used here are all valid, and 53 of them were repeated because something else ran on the machine. The values stay out of this page, so the table has only ratios.
+
+Final over baseline in the same block. Less is better, except for requests/s. A question mark means that the interval includes 1.
+
+| Metric | Set | Go | Rust | Blood | Goose |
+| --- | --- | ---: | ---: | ---: | ---: |
+| S1max, requests/s | 1 | 9.22 | 1.83 | 1.64 | 1.46 |
+| | 2 | 1.65 | lab limit | lab limit | 1.31, 3 blocks |
+| S1, p50 | 1 | 0.65 | 0.94 | 0.96 | 0.98 |
+| | 2 | 0.80 | 0.90 | 0.90 | 0.92 |
+| S1, CPU | 1 | 0.36 | 0.73 | 0.79 | 0.87 |
+| | 2 | 0.81 | 0.69 | 0.74 | 0.85 |
+| S2, p50 | 1 | 0.82 | 0.84 | 0.85 | 0.97 |
+| | 2 | 0.82 | 0.85 | 0.86 | 0.98 |
+| S2, CPU | 1 | 0.51 | 0.66 | 0.66 | 0.87 |
+| | 2 | 0.52 | 0.66 | 0.66 | 0.88 |
+| S3, CPU, download | 1 | 0.30 | 0.54 | 0.67 | 0.73 |
+| | 2 | 0.99 | 0.19 | 0.23 | 0.35 |
+| S4, time of the transfer | 1 | 0.92 | 0.31 | 0.20 | 0.92 |
+| | 2 | 0.16 | 0.16 | 0.19 | 0.64 |
+| S5, idle memory | 1 | 0.08 | 0.12 | 0.21 | 0.76 |
+| | 2 | 0.08 | 0.12 | 0.21 | 0.76 |
+| S6, peak memory | 1 | 0.93 | 0.22 | 0.25 | 0.18 |
+| | 2 | 0.26 | 0.21 | 0.25 | 0.18 |
+| S6, p99 | 1 | 0.42 | 1.04 | 1.02? | 1.09 |
+| | 2 | 0.54 | 0.91 | 1.03? | 1.02? |
+
+- **The gains were not made to fit the known loads.** In 73 of the 78 cells with a ratio the final program is better. The other
+  five are all S6 p99: two losses, of 4 % for Rust and 9 % for Goose, and three without a clear change.
+- **The order of the ports changes where the loads differ most.** In the first set Blood finishes the S4 transfer in the shortest time.
+  Rust takes 1.6 times as long, Goose 3.4 and Go 4.6 times. With the known loads the four lie within 5 %.
+- **Go falls back in the second set.** It uses 2.1 times the CPU of Goose for a request in S1, and 3.9 times that of Rust for a GiB in S3.
+  One form of transfer still goes the old way there: its S3 figures did not move. We have not looked for the cause.
+- Goose keeps its lead in S1max, and in tunnels: the others need 10 to 16 % more CPU for each.
+- "Lab limit" marks loads at which the lab's own programs were busy first, so the rate says nothing about the proxy.
+
 ## Limits
 
 All figures describe Linux under WSL on one laptop, with the frozen compilers above. With 33 metrics for each of four ports, about seven
 intervals exclude 1 by chance alone. So a single small change near the edge of its interval proves little. The repairs after the reviews
-were measured here for the first time, together with the ideas. The kept-back workloads are not in this page.
+were measured here for the first time, together with the ideas.
