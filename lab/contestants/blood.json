@@ -1,7 +1,7 @@
 {
   "name": "blood",
   "dir": "ports/blood",
-  "toolchain": "0.0.30",
+  "toolchain": "0.0.28",
   "build": {
     "release": "blood build proxy.main --pgo use=proxy.profdata -o \"$OUT\"",
     "dev": "blood build proxy.main --dev -o \"$OUT\""
