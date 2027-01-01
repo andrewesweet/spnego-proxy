@@ -2439,3 +2439,27 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, the room for a slow reader
+
+A long answer can take the 64 KiB limit as soon as its head arrives.
+Hold the server receive buffer and bound pipe transfers as in paced.
+When the client's socket has accepted enough bytes to raise the limit,
+subtract the bytes still awaiting acknowledgement. This keeps a slow
+reader from earning more space just by filling a socket. If the kernel
+does not give a count, use the old measure. Stop asking at full speed.
+The next slow interval can still bring the limit down.
+
+Tests cover the first head, a full socket and a reader that speeds up.
+The test driver now dispatches the events it took from the poller.
+A second wait with a test clock could block after the first drained them.
+
+Counting the entire send queue as delivered failed the test for bytes
+without acknowledgement. The first rise was to 128 KiB with nothing
+taken. The test with a real socket checks the limit at both ends.
+
+Build as for whole. The profile uses the same six loads with full LTO.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```

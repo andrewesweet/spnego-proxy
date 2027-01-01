@@ -383,6 +383,21 @@ fn Session.client_has_room(s: Session) -> bool {
 
 fn Session.most_unsent(s: Session) -> u32 { if s.is_paced() { s.work[0].room.to_u32() } else { 0 } }
 
+/// Until a client has sent enough to grow its room there is no need to ask the kernel.
+fn Session.tracks_client(s: Session) -> bool {
+    if !(s.phase is .Exchange) || !s.answered || s.work[0].download.done { return false }
+    let room = s.work[0].room
+    if room == 0 { return s.starts_paced() }
+    room < MOST_HELD && s.client.passed >= s.work[0].paced_from + room
+}
+
+fn Session.starts_paced(s: Session) -> bool {
+    if s.work.is_empty() || !(s.phase is .Exchange) || !s.answered || s.work[0].unbound ||
+        s.client_may_send() || s.work[0].download.done { return false }
+    s.work[0].download.plain_run() >= HEAD_READ ||
+        s.client.passed >= s.work[0].final_start + HEAD_READ
+}
+
 pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
     if s.work.is_empty() || s.work[0].unsent == s.most_unsent() { return .None }
     s.work[0].unsent = s.most_unsent()
@@ -414,23 +429,25 @@ pub fn Session.server_sent(mut s: Session, now: u64) {
     s.work[0].waits_from = NEVER
 }
 
-fn Session.pace(mut s: Session, now: u64) {
+fn Session.pace(mut s: Session, now: u64, unacked: u64) {
     if s.server.held && s.work[0].waits_from == NEVER && s.reads_server() { s.work[0].waits_from = now }
     if !(s.phase is .Exchange) || !s.answered || s.work[0].unbound || s.client_may_send() { return }
+    let taken = s.client.passed - std.num.min(s.client.passed, unacked)
     if s.work[0].paced_at == NEVER {
         if s.work[0].room == 0 {
-            if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
+            if !s.starts_paced() { return }
             s.work[0].room = FIRST_ROOM
         }
         s.work[0].paced_at = now
-        s.work[0].paced_from = s.client.passed + s.work[0].room
+        s.work[0].paced_from = taken + s.work[0].room
         return
     }
     let room = s.work[0].room
-    if s.client.passed < s.work[0].paced_from + room { return }
+
+    if taken < s.work[0].paced_from + room { return }
     let took = now - s.work[0].paced_at
     s.work[0].paced_at = now
-    s.work[0].paced_from = s.client.passed
+    s.work[0].paced_from = taken
     if took < TENTH && room < MOST_HELD {
         s.work[0].room = room * 2
         s.work[0].paced_from += room
@@ -559,14 +576,14 @@ pub fn Session.progress(mut s: Session, now: u64) {
 struct Look { mark: u64 = NEVER, left: u64 = 0 }
 
 @derive(Copy)
-pub struct Taken { pub server: bool, pub client: bool }
+pub struct Taken { pub server: bool, pub client: bool, pub unacked: u64 = 0 }
 
 pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.write_failed
     let heard = taken.client && s.phase is .Tunnel && s.client.passed > s.before_tunnel
     if (taken.server && !refused) || heard { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
-    s.pace(now)
+    s.pace(now, taken.unacked)
     s.note_stall(taken.client, now)
     if s.phase is .Exchange && s.is_connect() {
         s.client.note_write(taken.client, now)
