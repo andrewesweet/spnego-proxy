@@ -443,6 +443,9 @@ func loadgenArgs(cfg load.Config, cpus int) []string {
 	if cfg.Beside != "" {
 		args = append(args, "-beside", cfg.Beside)
 	}
+	if cfg.Sources > 0 {
+		args = append(args, "-sources", strconv.Itoa(cfg.Sources))
+	}
 	if cfg.Both {
 		args = append(args, "-both")
 	}

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -18,6 +20,38 @@ func TestParseBins(t *testing.T) {
 	for _, bad := range []string{bin, "=" + bin, "old=", "a=" + bin + ",a=" + bin, "a=" + bin + "-missing", "a=" + filepath.Dir(bin)} {
 		if _, err := parseBins(bad); err == nil {
 			t.Errorf("parseBins(%q) gave no error", bad)
+		}
+	}
+}
+
+func TestBenchRefusesHelpersOfAnotherTree(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "lab", "contestants"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(root)
+	t.Setenv("LAB_NO_LOCK", "1")
+	t.Setenv(netEnv, "host")
+	for _, allowed := range []bool{false, true} {
+		args := []string{"-c", "go", "-scenarios", "S8"}
+		if allowed {
+			args = append(args, "-other-tree")
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stderr := os.Stderr
+		os.Stderr = w
+		code := runBench(args)
+		os.Stderr = stderr
+		w.Close()
+		said, err := io.ReadAll(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if refused := strings.Contains(string(said), "give -other-tree"); code == 0 || refused == allowed {
+			t.Errorf("-other-tree=%t: code %d: %s", allowed, code, said)
 		}
 	}
 }

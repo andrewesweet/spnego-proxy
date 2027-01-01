@@ -185,6 +185,7 @@ func (s *s1Server) handle(conn net.Conn) {
 }
 
 type echoOpts struct {
+	from           func(net.Addr)
 	refuse         string
 	statusBad      bool
 	corrupt        bool
@@ -220,6 +221,9 @@ func startEchoServer(t *testing.T, opts echoOpts) *echoServer {
 func (s *echoServer) addr() string { return s.ln.Addr().String() }
 
 func (s *echoServer) handle(conn net.Conn) {
+	if s.opts.from != nil {
+		s.opts.from(conn.RemoteAddr())
+	}
 	defer conn.Close()
 	br := bufio.NewReaderSize(conn, 64*1024)
 	line, err := br.ReadString('\n')
@@ -430,6 +434,29 @@ func TestErrorClasses(t *testing.T) {
 
 			})
 		})
+	}
+}
+
+func TestS2ComesFromSeveralAddresses(t *testing.T) {
+	var mu sync.Mutex
+	for sources, want := range map[int]int{0: 1, 3: 3} {
+		seen := map[string]bool{}
+		srv := startEchoServer(t, echoOpts{from: func(a net.Addr) {
+			mu.Lock()
+			defer mu.Unlock()
+			seen[a.(*net.TCPAddr).IP.String()] = true
+		}})
+		cfg := baseConfig(ModeS2, srv.addr())
+		cfg.Rate, cfg.Duration, cfg.Workers, cfg.Sources = 500, 100*time.Millisecond, 6, sources
+		res, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		if res.Success != 50 || len(seen) != want || !seen["127.0.0.1"] {
+			t.Errorf("%d sources: %d of 50 tunnels from %v", sources, res.Success, seen)
+		}
+		mu.Unlock()
 	}
 }
 

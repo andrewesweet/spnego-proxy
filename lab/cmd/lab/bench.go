@@ -40,6 +40,7 @@ func runBench(args []string) int {
 	workload := fs.String("workload", "", "JSON file that reshapes the scenarios (held-out variants)")
 	between := fs.String("between", "", "make this file before each block and wait until somebody has removed it, so that upkeep of the machine runs between measurements")
 	sigterm := fs.Bool("sigterm", false, "end each proxy with SIGTERM and wait for it, so that a profiler can write its file; otherwise it is killed")
+	otherTree := fs.Bool("other-tree", false, "for development: run although the generator and the upstream come from another revision than this lab, or from a tree with changes under lab/; every row then says so")
 	out := fs.String("out", "", "results directory (default lab/results/<time>)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -139,6 +140,21 @@ func runBench(args []string) int {
 			fmt.Fprintf(os.Stderr, "[%s] %s\n", time.Now().Format("15:04:05"), msg)
 		},
 	}
+	ctx := context.Background()
+	root, err := os.Getwd()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
+	root = findLabRoot(root)
+	if root == "" {
+		fmt.Fprintln(os.Stderr, "bench: cannot locate repository root")
+		return 1
+	}
+	if _, err := helperTree(ctx, root, *otherTree); err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
 	if err := bench.Check(opts); err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		return 2
@@ -163,23 +179,21 @@ func runBench(args []string) int {
 		}
 	}
 
-	ctx := context.Background()
-	root, err := os.Getwd()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "bench:", err)
-		return 1
-	}
-	root = findLabRoot(root)
-	if root == "" {
-		fmt.Fprintln(os.Stderr, "bench: cannot locate repository root")
-		return 1
-	}
 	binDir, err := os.MkdirTemp("", "opencode-lab-contestants-")
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "bench:", err)
 		return 1
 	}
 	defer os.RemoveAll(binDir)
+	// The tree may have moved on while this run waited for the lock.
+	if opts.HelperTree, err = helperTree(ctx, root, *otherTree); err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
+	if opts.LoadgenBin, opts.UpstreamdBin, err = bench.BuildHelpers(ctx, root, filepath.Join(binDir, "helpers")); err != nil {
+		fmt.Fprintln(os.Stderr, "bench:", err)
+		return 1
+	}
 	entries := make([]bench.Contestant, 0, len(names)+len(variants))
 	for _, v := range variants {
 		c, err := env.LoadContestant(v.Settings)
@@ -231,6 +245,19 @@ func runBench(args []string) int {
 		return 1
 	}
 	return 0
+}
+
+// helperTree names the tree of the generator and the upstream if it is not the one of this lab and that is allowed.
+func helperTree(ctx context.Context, root string, allowed bool) (string, error) {
+	err := bench.SameTree(ctx, root)
+	var other *bench.OtherTree
+	if allowed && errors.As(err, &other) {
+		return other.Tree, nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("%w; build the lab from this tree (go run needs -buildvcs=true), or give -other-tree for development", err)
+	}
+	return "", nil
 }
 
 func parsePairs(list string) ([][2]string, error) {

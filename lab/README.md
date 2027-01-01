@@ -9,8 +9,8 @@ go run ./cmd/lab conform  -c go            # contract check, exit 1 on any faile
 go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
 go run ./cmd/lab conform  -c go -workers 1 # one worker thread, as in the races on one core; the default is 2
 go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
-go run ./cmd/lab bench    -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
-go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
+go run -buildvcs=true ./cmd/lab bench -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
+go run -buildvcs=true ./cmd/lab bench -c go -scenarios S3,S6,S7 -blocks 2 -quick
 go run ./cmd/lab build    -c go,rust,blood
 go run ./cmd/lab mutants                   # broken Go builds the contract must catch
 go run ./cmd/lab referee                   # judges the contract cases by a reference proxy
@@ -179,8 +179,9 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   It drops the figure if generator or upstream use 70 % of their CPUs or more while the proxy still has time to spare.
   In its own network namespace the lab gives S2max, S2light, S2mid and S2high 64,000 ports instead of 28,000. Linux waits a second before it
   uses the port of a closed connection again, and it looks through one half of the ports first. So with 28,000 each new connection
-  becomes expensive from 14,000 tunnels/s on, and with 64,000 from 32,000. Beyond that S2max measures the search for ports too, and with
-  `LAB_NET=host` it does so sooner.
+  becomes expensive from 14,000 tunnels/s on, and with 64,000 from 32,000. The generator sends from four addresses, each with its own
+  64,000 ports, so `direct` is not held up by that. A proxy has one address, and beyond 32,000 tunnels/s S2max measures its search for ports
+  too. With `LAB_NET=host` all of them have one address and 28,000 ports.
 - **S1light, S1mid, S1high** and **S2light, S2mid, S2high** offer S1 and S2 at three fixed rates, the same for every program.
   `-loads-s1` and `-loads-s2` name them. About 10, 50 and 80 % of what the slowest program reaches in S1max and S2max are a good start.
   They judge p50, p99, p99.9 and p99 minus p50, and report p90 and the largest.
@@ -317,8 +318,11 @@ headlines and never certifies the whole round or its conformance checks.
   and hashes of the workload, the binaries, the generator and the upstream.
 - `git_revision` in a row is the revision that the lab program was built from, not the one of the checkout beside it.
   A build with local changes adds `+dirty` and the start of the program's SHA-256. A build without a revision, such as
-  `go run`, has only the SHA-256. The generator and the upstream are built from the checkout at each run, so
+  `go run` without `-buildvcs=true`, has only the SHA-256. The generator and the upstream are built from the checkout at each run, so
   sessions of one lab program can be pooled only if these two files are equal too. Older sessions did not record them.
+- `lab bench` refuses to start if that checkout is at another revision than the lab program, or has changes under `lab/`, and names both.
+  `-other-tree` allows it for development. `git_revision` of every row then names the checkout too, and such a session cannot be pooled
+  with an ordinary one. A lab program that was itself built with local changes still starts at the same revision. Its rows say `+dirty`.
 - Sessions within a profile must agree on revision, budget, binaries, mode, delay, workload and offered
   rates (within 1%, except S7). Separate profiles can use different budgets,
   workloads, delays and rates. For older results

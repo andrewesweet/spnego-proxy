@@ -279,6 +279,9 @@ func (r *runner) runTunnels(ctx context.Context, name string, c Contestant, budg
 		GCPercent:   -1,
 	}
 	r.opts.Workload.apply(&cfg)
+	if needsManyPorts(name) {
+		cfg.Sources = manySources
+	}
 	if isLoadLevel(name) {
 		cfg.Workers = loadLevelTunnels
 		cfg.QueueCap = queueFor(rate, cfg.Workers)

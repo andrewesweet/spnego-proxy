@@ -70,6 +70,7 @@ type Config struct {
 	ProbeSize     int
 	Upload        bool
 	Both          bool
+	Sources       int    // S2: loopback addresses that the tunnels come from in turn, 0 for the usual one
 	Beside        string // S1bulk: the upstream, asked without the proxy at the same time
 	SlowReaders   int
 	SlowRate      int
@@ -595,17 +596,34 @@ func dialTCP(ctx context.Context, target string, timeout time.Duration) (net.Con
 	return conn, nil
 }
 
+// ipBindAddressNoPort is IP_BIND_ADDRESS_NO_PORT: connect chooses the port, so that each source address has all of them for itself.
+const ipBindAddressNoPort = 24
+
+// sourceOf gives each worker one of n loopback addresses.
+func sourceOf(worker, n int) *net.TCPAddr {
+	if n == 0 {
+		return nil
+	}
+	return &net.TCPAddr{IP: net.IPv4(127, 0, 0, byte(1+worker%n))}
+}
+
 // Linux can reset a connection when the handshake's first data and an ACK
 // arrive together on two CPUs. torvalds/linux commit 1532ed0d0753, in 6.19,
 // 6.12.63 and 6.6.120, repairs most of it.
-func dialWithoutACK(ctx context.Context, target string, timeout time.Duration) (net.Conn, error) {
+func dialWithoutACK(ctx context.Context, target string, source *net.TCPAddr, timeout time.Duration) (net.Conn, error) {
 	var failed error
 	d := net.Dialer{Timeout: timeout, Control: func(_, _ string, c syscall.RawConn) error {
 		err := c.Control(func(fd uintptr) {
 			failed = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_TCP, syscall.TCP_QUICKACK, 0)
+			if source != nil {
+				failed = errors.Join(failed, syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, ipBindAddressNoPort, 1))
+			}
 		})
 		return errors.Join(err, failed)
 	}}
+	if source != nil {
+		d.LocalAddr = source
+	}
 	conn, err := d.DialContext(ctx, "tcp", target)
 	if err != nil {
 		return nil, err

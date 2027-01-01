@@ -276,6 +276,9 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 
 	revision, versions := collectVersions(ctx, root, opts.Contestants...)
+	if opts.HelperTree != "" {
+		revision += "; generator and upstream from " + opts.HelperTree
+	}
 	r := &runner{
 		root:         root,
 		cpus:         cpus,
