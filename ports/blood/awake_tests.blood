@@ -28,7 +28,7 @@ test "a long step gives another task time before the next active wait" {
 }
 
 test "one active window ends at the next deadline and cannot renew itself" {
-    provide { std.sys.Net.Live, std.sys.Poll.Test, std.sys.Clock.Test } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Test, std.sys.Clock.Test } {
         std.sys.Clock.Test.set_step(std.time.Duration { ns: 10_000 })
         let l = Lane.new(0, std.sys.Poll.open()?)
         let ev = std.sys.epoll_event_of(2, 1)
@@ -68,7 +68,7 @@ test "many other arrivals cannot keep waiting on for consistently late replies" 
 }
 
 test "the first bytes of a slow CONNECT reply let the loop sleep" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for delay in [AWAKE_WINDOW, MS] {
             let r = new_rig()?
             r.go_back(.Head)

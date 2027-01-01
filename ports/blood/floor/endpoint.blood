@@ -2,7 +2,7 @@ namespace proxy
 
 /// A loopback endpoint for comparing CONNECT with and without a relay.
 /// It never dials out. Run only with trusted clients in a private network.
-pub fn echo_main() -> u8 needs { std.sys.Host, Sockets } {
+pub fn echo_main() -> u8 needs { std.os.Libc, std.sys.Host, Sockets } {
     let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: BACKLOG }) else { return 1 }
     defer std.sys.Net.close_quiet(move listener)
     let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
@@ -22,7 +22,7 @@ struct Echo {
     head: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-fn serve_echo(listener: i32, port: u16, mut poller: std.sys.Poller) needs { std.sys.Host, Sockets } fails { std.sys.IoError } {
+fn serve_echo(listener: i32, port: u16, mut poller: std.sys.Poller) needs { std.os.Libc, std.sys.Host, Sockets } fails { std.sys.IoError } {
     let watch = std.sys.Interest.of(.Readable)
     std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: LISTENER }, watch)?
     std.sys.Stdio.write_out("127.0.0.1:$port\n")?

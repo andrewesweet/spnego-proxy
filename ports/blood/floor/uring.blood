@@ -23,7 +23,7 @@ struct Batch {
 }
 
 fn ring_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr)
-    needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
     let listener = std.os.from_raw(hub.listener)
     let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
         .Some(native) => std.sys.Uring.open(native),
@@ -36,7 +36,7 @@ fn ring_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr)
     std.sys.Uring.close(move ring)
 }
 
-fn queue_read(mut ring: std.sys.Uring, raw: i32, tag: u64) -> bool needs { std.sys.Net } {
+fn queue_read(mut ring: std.sys.Uring, raw: i32, tag: u64) -> bool needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(raw)
     let queued = match std.sys.Net.native_fd(fd) {
         .Some(native) => if tag == LISTENER { ring.push_accept(native, tag) } else { ring.push_recv_mshot(native, tag) },
@@ -47,7 +47,7 @@ fn queue_read(mut ring: std.sys.Uring, raw: i32, tag: u64) -> bool needs { std.s
 }
 
 fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
-    needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
     if !queue_read(mut ring, hub.listener, LISTENER) { return }
     loop {
         let rc = ring.submit_and_wait(1)
@@ -59,7 +59,8 @@ fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
             if ev.user_data == WAKE { continue }
             if ev.user_data == LISTENER {
                 if !queue_read(mut ring, hub.listener, LISTENER) { return }
-                if ev.res < 0 { continue }
+                // The next `pop_cqe` closes a socket that nobody took.
+                let .Some(taken) = ring.take_accepted_fd() else { continue }
                 let i = b.sides.len()
                 if (try b.spare.pop()).ok() is .Some(k) {
                     i = k
@@ -67,7 +68,7 @@ fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
                     b.sides.push(Flight {})
                     b.sides.push(Flight {})
                 }
-                b.sides[i].fd = ev.res
+                b.sides[i].fd = std.os.into_raw(move taken)
                 if !b.arm(mut ring, i) { return }
                 continue
             }
@@ -96,13 +97,13 @@ fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
     }
 }
 
-fn Batch.arm(mut b: Batch, mut ring: std.sys.Uring, i: u64) -> bool needs { std.sys.Net } {
+fn Batch.arm(mut b: Batch, mut ring: std.sys.Uring, i: u64) -> bool needs { std.os.Libc, std.sys.Net } {
     if b.sides[i].reading || b.sides[i].eof || b.sides[i].waiting.len() >= HIGH_WATER { return true }
     b.sides[i].reading = queue_read(mut ring, b.sides[i].fd, i + 2)
     b.sides[i].reading
 }
 
-fn Batch.send(mut b: Batch, mut ring: std.sys.Uring, i: u64, move bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+fn Batch.send(mut b: Batch, mut ring: std.sys.Uring, i: u64, move bytes: std.bytes.Bytes) -> bool needs { std.os.Libc, std.sys.Net } {
     let fd = std.os.from_raw(b.sides[i ^ 1].fd)
     let queued = match std.sys.Net.native_fd(fd) {
         .Some(native) => ring.push_send(native, move bytes, b.sides[i].sent, i + 2) is .Queued,
@@ -113,7 +114,7 @@ fn Batch.send(mut b: Batch, mut ring: std.sys.Uring, i: u64, move bytes: std.byt
     queued
 }
 
-fn Batch.sent(mut b: Batch, mut ring: std.sys.Uring, i: u64, n: i32) -> bool needs { std.sys.Net } {
+fn Batch.sent(mut b: Batch, mut ring: std.sys.Uring, i: u64, n: i32) -> bool needs { std.os.Libc, std.sys.Net } {
     let data = ring.take_send_buf()
     if n <= 0 {
         // A peer may leave with a response in flight. Wake both receives and
@@ -142,7 +143,7 @@ const ENOBUFS: i32 = 105
 const CANCELLED_IO: i32 = 125
 
 fn Batch.received(mut b: Batch, hub: Hub, mut ring: std.sys.Uring, i: u64, ev: std.sys.UringCqe) -> bool
-    needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
     b.sides[i].reading = ev.flags & std.sys.URING_CQE_F_MORE != 0
     let bid = (ev.flags >> 16).to_u16()
     if ev.res <= 0 {

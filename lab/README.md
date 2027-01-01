@@ -35,21 +35,23 @@ A contestant is one file, `contestants/<name>.json`. Every contestant accepts th
 Go binary. Contestants never import lab code, and the lab never imports theirs.
 
 `lab/toolchains.json` pins the compilers. It may have several versions for one name. The contestant's file picks one with
-`"toolchain": "0.0.25"`, and `name@version` picks another for one command, wherever a contestant is named. The lab has an entry
-for Blood 0.0.25 and one for 0.0.28:
+`"toolchain": "0.0.30"`, and `name@version` picks another for one command, wherever a contestant is named. The lab has an entry
+for each of Blood 0.0.25, 0.0.28 and 0.0.30:
 
 ```sh
 lab check -c blood@0.0.28
-lab bench -bins blood-old=blood@0.0.25:/path/a,blood-new=blood@0.0.28:/path/b
+lab bench -bins blood-old=blood@0.0.28:/path/a,blood-new=blood@0.0.30:/path/b
 ```
 
 The lab sets the `env` of the entry for every build, check and native test, and so `BLOOD_TOOLCHAIN` for Blood. That beats the pin in
-`package.blood`, which Blood 0.0.28 refuses if it is older than 0.0.26. Install both with `blood toolchain install 0.0.28`, or 0.0.25.
+`package.blood`, which Blood 0.0.28 refuses if it is older than 0.0.26, and 0.0.30 if it is older than 0.0.30.
+It does not beat `package.lock`: the lock names the release of `verify`, so a tree with the lock of one version does not build with another.
+Install a version with `blood toolchain install 0.0.30`.
 A race of ready binaries records what each named compiler says of itself. It cannot tell which one made a binary.
 
 Blood takes the clang that `BLOOD_CC` names, or else the newest `clang-NN` on PATH. So every lab command that
 builds or checks Blood refuses to if that clang has another major version than `lab/toolchains.json` names.
-A clang in `BLOOD_CC` needs a file name that begins with `clang`. With another name and `--pgo` Blood 0.0.25 and 0.0.28 stop with an
+A clang in `BLOOD_CC` needs a file name that begins with `clang`. With another name and `--pgo` Blood 0.0.25 to 0.0.30 stop with an
 error, and 0.0.23 ignored the profile without a word. The lab cannot tell which clang made a finished binary (`-bin`, `-bins`) or took a profile. Take the profile again when the clang changes.
 
 A compiler that gets its clang by `--cc` has the path as `cc` in its entry of `lab/toolchains.json`, beside `clang`. The

@@ -11,11 +11,12 @@ import (
 func TestAContestantChoosesItsToolchain(t *testing.T) {
 	root, bin := t.TempDir(), t.TempDir()
 	for path, text := range map[string]string{
-		"lab/contestants/blood.json": `{"name":"blood","dir":".","toolchain":"0.0.25","build":{"dev":"blood --version > $OUT"}}`,
+		"lab/contestants/blood.json": `{"name":"blood","dir":".","toolchain":"0.0.30","build":{"dev":"blood --version > $OUT"}}`,
 		"lab/contestants/go.json":    `{"name":"go","dir":".","build":{"dev":"true"}}`,
 		"lab/toolchains.json": `[{"name":"go"},
 			{"name":"blood","version":"0.0.25","env":{"BLOOD_TOOLCHAIN":"0.0.25"}},
-			{"name":"blood","version":"0.0.28","env":{"BLOOD_TOOLCHAIN":"0.0.28"}}]`,
+			{"name":"blood","version":"0.0.28","env":{"BLOOD_TOOLCHAIN":"0.0.28"}},
+			{"name":"blood","version":"0.0.30","env":{"BLOOD_TOOLCHAIN":"0.0.30"}}]`,
 	} {
 		path = filepath.Join(root, path)
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -32,7 +33,7 @@ func TestAContestantChoosesItsToolchain(t *testing.T) {
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 	t.Setenv("BLOOD_TOOLCHAIN", "local")
 
-	for asked, want := range map[string]string{"blood": "0.0.25", "blood@0.0.25": "0.0.25", "blood@0.0.28": "0.0.28"} {
+	for asked, want := range map[string]string{"blood": "0.0.30", "blood@0.0.25": "0.0.25", "blood@0.0.28": "0.0.28", "blood@0.0.30": "0.0.30"} {
 		c, err := LoadContestant(asked)
 		if err != nil {
 			t.Fatal(err)

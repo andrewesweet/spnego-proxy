@@ -1,11 +1,11 @@
 # How fast can Blood serve a request?
 
-[Latest comparisons](#1-january-2027-second-set-of-experiments) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
 The revised [brief](../../docs/plans/port-comparison/blood-ceiling.md) puts throughput, latency and variation first.
-The laptop race is still to come. The figures here are from the shared VPS. They show that a copy costs
+The first measurements below are from the shared VPS. They show that a copy costs
 dearly on long streams. They cannot settle a close race between event loops.
 
 ### What ran
@@ -462,3 +462,1378 @@ with no stale functions. The two binaries of each were identical. With each trai
 on one and two workers, the generator completed 1,000 requests, 75 new tunnels and a 16 MiB
 transfer each way across four tunnels. No arrival was missed. These short runs check the
 builds only.
+
+## How much the first relays gained on the laptop
+
+Four blocks, no invalid rows. Blood is the closing build `d9168012`, Goose is
+`0ea03336`. The relays are from `5919ec35`. The last six columns are medians
+of ratios to Blood within each block. Read a difference below about 3 % as
+unresolved. The tail varied more between blocks than between programs.
+
+| Measure | Blood | Goose | copy | splice | edge | peek | ring |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1max, thousands/s | 164.4 | 1.07 | 1.12 | 1.10 | 1.13 | 1.10 | 1.16 |
+| S1max, changing field | 164.4 | 1.05 | 1.11 | 1.11 | 1.11 | 1.08 | 1.15 |
+| S1max, 512 connections | 89.7 | 1.18 | 1.28 | 1.30 | 1.32 | 1.27 | 1.30 |
+| S7 goodput at twice saturation, thousands/s | 91.2 | 1.18 | 1.28 | 1.29 | 1.28 | 1.26 | 1.23 |
+| S1 median, ms | 0.184 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| S2 median, ms | 0.416 | 0.96 | 0.99 | 0.99 | 1.00 | 1.00 | 1.00 |
+| S2 median, two cores, ms | 0.409 | 0.94 | 0.93 | 0.93 | 0.92 | 0.92 | 0.96 |
+| S4 GiB/s | 13.2 | 1.03 | 0.22 | 0.98 | 0.99 | 1.00 | 0.15 |
+| S4 time, two cores, s | 3.51 | 1.01 | 5.57 | 1.18 | 1.40 | 1.40 | 9.16 |
+| S1 CPU, µs | 38.4 | 0.94 | 0.98 | 0.97 | 0.97 | 0.98 | 0.98 |
+| S1 CPU, LAN delay, µs | 18.3 | 0.86 | 0.94 | 0.93 | 0.92 | 0.94 | 0.95 |
+| S2 CPU, µs | 158 | 0.92 | 0.83 | 0.85 | 0.86 | 0.87 | 0.83 |
+| S2 CPU, LAN delay, µs | 110 | 0.89 | 0.78 | 0.78 | 0.79 | 0.79 | 0.77 |
+| S4 CPU, ms/GiB | 74.6 | 0.97 | 4.59 | 1.02 | 1.01 | 1.00 | 6.67 |
+| S5 idle tunnel, PSS in bytes | 835 | 0.62 | 0.46 | 0.46 | 0.46 | 0.46 | 5.46 |
+
+At 512 connections the best relay served 32 % more requests. Under overload
+the gain was 29 %. Goose gained 18 % on both. At 16 connections the ring
+gained 16 %, against 13 % for edge. It fell behind under overload and spent
+over five times the memory of Blood on idle tunnels. Keep the compact loop
+first. A ring for small requests alone comes after it.
+
+The median time for a light request hardly moved. Goose used less CPU here
+than every relay, especially with LAN delay. It also set the lowest median
+for a new tunnel on one core. The fastest relay saved 8 % of the median for
+a tunnel on two cores. Splice reached Blood's bulk rate on one core within
+the noise but took 18 % longer on two. Keep the proxy's placement of tunnels.
+There is no reliable laptop limit yet for the tails, tunnel rate or spread.
+
+### How often each worker sleeps
+
+With 64 connections, one worker and 3,000 S1 requests/s on the VPS, Goose and
+splice each slept about twice per request. Neither saved a recurring read.
+One wake usually serves the client and the other the server.
+
+| Per completed request | Goose | splice |
+| --- | ---: | ---: |
+| Voluntary switches, median | 1.961 | 1.957 |
+| Range of three runs | 1.897–1.986 | 1.948–1.991 |
+| Waits on epoll | 1.984 | 1.978 |
+| Receive calls | 2.015 | 2.014 |
+| Receive errors | 0.0037 | 0 |
+
+For switches sum voluntary context switches over the threads in procfs,
+before and after four seconds without tracing. This estimates wakes, including
+any of the other threads. The traces were separate six-second runs. Use
+`strace -f -c --seccomp-bpf` on waits alone, then on receives and poll.
+Both include start, one warm-up per connection and close. Count all 67
+receive errors in Goose as empty reads for an upper bound on would-block
+calls. Splice had 36,256 receives for 18,000 requests, consistent with two
+per request and two at each end of each connection. All arrivals succeeded.
+Tracing changes the timing. At 2,000/s under Callgrind, subtraction of
+equal starts and closes gives two receives each and 1.67 and 1.68 waits.
+
+This points to work per wake. Check it on Bravo. Goose calls epoll_wait.
+Splice goes through the task pool and the cancellation checks of Poll.wait,
+then epoll_pwait2. The first relay also lacked a profile. Its code reached
+45 pages in the fixed-rate count below, against ten for Goose.
+
+#### Separate the extra work of a wait
+
+Repeat at 400/s so runs under Callgrind have time to sleep after each
+message. Subtract one second from six and divide by 2,000. Count calls
+to epoll_wait for Goose and the syscall wrapper for Blood. The latter
+includes any other uses of that wrapper. The separate traces at 3,000/s
+above count just epoll waits.
+
+| Program | Waits at 400/s | Instructions at 400/s | Waits at saturation | Instructions at saturation |
+| --- | ---: | ---: | ---: | ---: |
+| Goose | 2.000 | 4,959 | 0.032 | 4,978 |
+| splice | 2.002 | 6,738 | 0.032 | 3,797 |
+| trained | 1.931 | 4,759 | 0.051 | 3,206 |
+| whole | 2.005 | 4,277 | 0.032 | 2,098 |
+
+At 400/s the difference between splice and Goose is about 1,780
+instructions with the same number of waits. In splice, functions in the
+task and runtime libraries and the system wait account for about 2,840
+instructions at 400/s and 110 at saturation. The search for fields, the
+end of the head and the changes to the envelope cost about 2,010 in both
+runs. These are estimates from symbol offsets. A build with symbols had
+the same text length and sequence of instruction names.
+
+The first splice relay had neither a profile nor full link-time optimisation.
+Give it both and it uses about 2,000 fewer instructions at 400/s. At 2,000/s
+the two builds have 1.684 and 1.690 waits per request, but the trained one
+reaches just 13 pages against 45. The remaining question is what this saves
+in cycles in the program and kernel together.
+
+Use `compete/blood-ceiling-trained` at `2e041876` for this comparison.
+Its relay source is identical to `5919ec35`. Only the collector asked
+LLVM to flush the counts before the relay's immediate exit. Train on
+S1 for two seconds at 3,000/s and two at saturation. For measurement
+use the original code with the resulting profile.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.splice.main --lto full --pgo use=floor/splice.profdata -o "$out/trained"
+```
+
+### What changes the code that runs
+
+All counts below are for the program alone, including its libraries. Repeat
+S1 with 64 clients at saturation and at 2,000/s. For S2 use 64 workers at
+150/s. After a warm-up, subtract a one-second run from four seconds and
+divide by the extra completions. Callgrind models a 32 KiB instruction
+cache with eight ways and 64 byte lines. A page is a 4 KiB page of the
+executable with at least half an instruction per completion on average.
+The simulation leaves out code fetched by the kernel. Small differences
+around zero come from subtraction. These are **not** the hardware L2 misses
+in the [cycle counts](../../docs/plans/port-comparison/cycle-counts.md).
+
+Each group gives instructions, simulated instruction misses and pages.
+The different numbers of waits in a simulated run affect the fixed rates.
+
+| Design | S1max | S1 | S2 |
+| --- | ---: | ---: | ---: |
+| Closing Blood | 7,800 / <5 / 37 | 10,888 / 128 / 32 | 86,777 / 2,107 / 63 |
+| Goose | 4,978 / <5 / 10 | 5,182 / <5 / 10 | 52,528 / 1,256 / 50 |
+| splice | 3,797 / <5 / 45 | 6,253 / 18 / 45 | 50,442 / 868 / 83 |
+| trained | 3,206 / <5 / 14 | 4,580 / <5 / 13 | 40,681 / 865 / 30 |
+| direct | 4,720 / <5 / 28 | 7,558 / 60 / 24 | 87,104 / 2,097 / 75 |
+| hot | 2,258 / <5 / 19 | 5,202 / <5 / 17 | 86,878 / 2,193 / 65 |
+| active | 2,270 / <5 / 17 | 5,742 / <5 / 14 | 87,990 / 2,201 / 69 |
+| tunnel | 7,788 / <5 / 35 | 9,237 / 35 / 38 | 79,770 / 2,059 / 64 |
+| direct, whole program | 3,658 / <5 / 18 | 6,003 / <5 / 19 | 74,771 / 1,870 / 53 |
+| hot, whole program | 2,082 / <5 / 13 | 4,162 / <5 / 13 | 74,163 / 1,966 / 49 |
+| active, whole program | 2,130 / <5 / 10 | 4,527 / <5 / 15 | 74,323 / 1,966 / 46 |
+| tunnel, whole program | 5,476 / <5 / 21 | 8,081 / 14 / 21 | 69,777 / 1,869 / 42 |
+| joined | 2,251 / <5 / 15 | 4,415 / <5 / 19 | 80,114 / 2,072 / 69 |
+| whole | 2,098 / <5 / 13 | 4,030 / <5 / 10 | 68,207 / 1,886 / 51 |
+| vector, whole program | 2,296 / <5 / 15 | 4,455 / <5 / 16 | 69,255 / 1,917 / 50 |
+| packed, whole program | 2,400 / <5 / 15 | 4,544 / <5 / 12 | 69,941 / 1,959 / 51 |
+
+Joined combines hot and tunnel. Whole compiles joined with full link-time
+optimisation. Train afresh with the same flag. Reusing an ordinary profile
+lost hundreds of functions. Whole has 111 frequently used instruction
+lines at saturation, against 144 in joined, 183 in Goose and 362 in
+closing Blood. With a changing mix of events in S2, whole still has 1,329
+such lines against 766 in Goose.
+
+At saturation the executable made about 156 direct internal calls per
+request in closing Blood, 11 in joined and four in whole. Calls through
+pointers went from nine to six. For S2 the internal calls fell from 1,041
+in joined to 313 in whole. Count the call instructions by address, leaving
+out the procedure linkage table from the internal count.
+
+For S2, whole spent about 22,340 instructions in libk5crypto, with 241
+instruction misses. Goose spent 19,690 there, with 237 misses. Neither
+used OpenSSL on this plain path. The larger gap is in the executable
+itself, with 39,449 instructions against 18,401 and 1,499 misses against
+829. Goose spent more in libc, 14,335 against 6,332. In whole the first
+places to look are the worker turn, service and session driver. Together
+they account for about 521 simulated misses. Attribute each line to the
+function at its middle in a link map checked against the binary.
+
+### Other layouts tried on joined
+
+| Experiment | S1max instructions | S1 pages | S2 misses | Decision and risk |
+| --- | ---: | ---: | ---: | --- |
+| Split cold machine blocks | 2,260 | 13 | 2,118 | Fewer pages, little change in misses. Low |
+| Split and use HFSort | 2,242 | 14 | 2,106 | Smaller reach in S2, still 42 pages. Low |
+| Order 397 functions by use per byte | 2,250 | 9 | 2,087 | Reaches fewer pages but costs a branch-specific order file. Medium |
+| Reduce inlining | 2,245 | 15 | 2,052 | More instruction lines at saturation. Low |
+| Align functions to 16 bytes and use ExtTSP | 2,252 | 16 | 2,069 | Six fewer hot lines, little else. Low |
+| Optimise for size, fresh profile | 3,356 | 14 | 2,119 | More instructions for little space saved on the hot path. Low |
+| Whole program with less inlining | 2,092 | 11 | 1,956 | Six fewer instructions, more S2 misses. Low |
+| Whole program with ordinary inlining | 2,098 | 10 | 1,886 | Take this to hardware. Low |
+
+The extra compiler switches went through a temporary clang driver. Start
+with `-fsplit-machine-functions` for the first five rows. Use lld's
+`--call-graph-profile-sort=hfsort` for the second. For the third, order
+by instructions per byte in S1max, then S1, then S2. Use
+`--symbol-ordering-file`. For less inlining set the LLVM thresholds
+`inline-threshold`, `hot-callsite-threshold` and
+`locally-hot-callsite-threshold` to 55, 170 and 110. Use
+`-align-all-functions=4` and `-enable-ext-tsp-block-placement` for the
+fifth. Whole already splits cold blocks. Adding the first switch again
+produced identical bytes.
+
+A link with `-z max-page-size=2097152` gave the text segment 2 MiB
+alignment, but the segment was just over 1 MiB and started part way
+through a page. It contained no complete large page. Leave this out.
+
+### How to build the next four
+
+Use the branch `compete/blood-ceiling-` followed by the name of the
+design. Start in this directory of that checkout. Set `out` to an
+absolute directory.
+
+```sh
+export BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20
+blood build proxy.main --pgo use=proxy.profdata -o "$out/joined"
+# In each of whole, vector and packed, set name to the design.
+blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+```
+
+| Design | Commit | Question | Risk |
+| --- | --- | --- | --- |
+| joined | `f72480fc` | Can hot and tunnel keep their gains in one program? | Medium, two routes back to the general session |
+| whole | `02594962` | Does the smaller path help at 512 connections and in S2? | Low over joined |
+| vector | `73600eb6` | Does doing the same operation on a group help under load? | High, more time before the first send |
+| packed | `9df52aa7` | Can adjacent storage make the grouped design cheaper? | Medium over vector, more offsets to track |
+
+Vector replaces the loop for repeated exchanges. Take a group of up to
+sixteen different ready connections. Never wait for more. Read all, fit
+the heads, issue the writes, then settle the results. Process the group
+before an ordinary event or a second event for one of its connections.
+The checks stay with the owner. Check each idle server immediately before
+sending. The tests include a server ending between fitting and sending,
+and one split answer among 33 clients.
+
+Packed puts the next read straight after the last in a worker buffer and
+appends outputs in another. Rows store offsets. Each slow destination
+takes its own unsent tail. Under saturated S1 the model lost 39 data
+lines per request from the shared 256 KiB cache with separate buffers.
+Packing brought this down to one but added about 104 instructions.
+
+The patterns in all four designs belong to a single connection. The two
+clients in the isolation test change their paths and bodies. One changes
+a field and returns to the ordinary session while the other stays in its
+compact run. Choosing the wrong pattern and substituting the wrong body
+each failed the test in separate trials. The test alone is on hot at
+`83db5200`. It changes no production code.
+
+Two more relays in `98ead852` isolate the cost of checking idle servers.
+Build `proxy.floor.single.main` and `proxy.floor.vector.main` without
+a profile. Both collect up to sixteen requests. Single checks each
+socket before sending. Vector checks the group once. In separate
+two-second traces at saturation, single called poll 60,472 times for
+60,459 requests, vector 6,270 times for 80,202. These are counts under
+tracing. The time between a group check and a send can include other
+sends. Keep the group check in the private relay only.
+
+### Checks on these builds
+
+The combined source passed 331 Blood tests, the grouped designs 332
+each. All passed check and lint and the nine separate KDC tests. In a
+private copy of packed the two-client test also failed when the output
+ranges overlapped and passed again with the original offsets. The two
+relay entries passed check, lint and the suite of 328 tests. Adding them
+left the ordinary proxy binary byte for byte the same.
+
+Joined, whole and packed passed all 245 wire requirements with one worker.
+Whole passed them with two workers too.
+Vector passed with the ordinary profile before the whole-program build.
+The 21 native requirements are separate. These are scouting builds.
+
+All four profiles cover the same six loads as the previous set. The
+instrumented runs collect counts only. The wrapper gives the proxy
+SIGTERM while it is serving traffic. Each ordinary release build matched
+its profile without stale functions and built twice with identical bytes.
+On both one and two workers each of the four binaries completed 1,000
+requests, 75 new tunnels and a 16 MiB transfer each way on four tunnels
+with no missed arrivals or errors.
+
+For Bravo add `BLOOD_CPU=x86-64-v2` to the build environment on the VPS.
+The compiler reports four stale functions in whole, packed and trained, five in
+joined. The closing build had five. The profiles are those for the race
+machine. All four v2 builds and the first splice and edge relays each
+passed a short run of 3,000 requests and 300 new tunnels.
+
+## Second laptop race, 1 January 2027
+
+Four blocks, 694 valid rows and none rejected. Each ratio is the median
+of ratios in the same block. On one core the first comparison was against
+the closing Blood build. Higher rates and lower times win. Treat differences
+below about 3 % as open. The p99 and p99.9 varied too much to call.
+
+| Measure | Blood | Goose | hot | active | direct | tunnel |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1max, thousands/s | 165.6 | 1.07 | 1.06 | 1.03 | 1.01 | 1.00 |
+| S1max, 512 connections | 89.3 | 1.19 | 1.08 | 1.09 | 1.05 | 1.00 |
+| S7 goodput at twice saturation, thousands/s | 91.2 | 1.16 | 1.04 | 1.04 | 1.05 | 0.99 |
+| S2max, thousands/s | 13.2 | 1.08 | 0.99 | 1.00 | 0.98 | 1.02 |
+| S1 at 16,000/s, median ms | 0.225 | 1.00 | 0.98 | 0.96 | 1.01 | 1.01 |
+| S1 at 80,000/s, median ms | 0.234 | 1.03 | 1.01 | 0.94 | 1.02 | 1.01 |
+| S1 at 130,000/s, p90 ms | 3.25 | 0.32 | 0.46 | 0.42 | 0.54 | 1.60 |
+| S2 at 3,000/s, median ms | 0.487 | 0.93 | 1.00 | 0.99 | 0.98 | 0.93 |
+| S4 both ways, GiB/s | 13.9 | 0.99 | 0.98 | 0.97 | 1.00 | 0.98 |
+
+On two cores none of the prototypes clearly gained at saturation in
+S1 or S2. Goose gained 6 % and 5 %. The medians with LAN delay were alike.
+The second comparison used splice as the reference.
+
+| Measure | splice | burst | group | quiet | recycle |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S1max, thousands/s | 178 | 1.02 | 1.04 | | |
+| S1 at 16,000/s, median ms | 0.227 | 0.70 | 0.99 | | |
+| S1 at 80,000/s, median ms | 0.240 | 0.71 | 1.05 | | |
+| S1 at 130,000/s, median ms | 0.270 | 0.77 | 0.93 | | |
+| S1 at 130,000/s, p90 ms | 0.651 | 0.85 | 0.67 | | |
+| S2max, thousands/s | 19.4 | | | 1.02 | 1.05 |
+
+Burst spent 59 %, 22 % and 8 % extra CPU at the three rates. Group
+spent about the same as splice. At light load burst left about 13 µs
+above the 147 µs median without a proxy. Active saved just 4 % against
+Blood. At S6 the peak was 17.7 MiB for paced, 36 for Blood and 131 for
+splice, with the same p99. Recycle reached about 20,300 tunnels/s. The
+gap from Blood to the two fastest tunnel relays is roughly half of Blood's
+rate. The two tables come from separate parts of the race.
+
+| Next experiment | Scale of the opportunity | Risk | Reason |
+| --- | --- | --- | --- |
+| Open a window after either direction, then learn from empty polls and reply times | 30 % off the light median | Medium | A late reply and a busy neighbour can both make the worker waste its slice |
+| Reduce the work from accept to the last log line | 45 to 50 % more tunnels | High | Most of the checks missing from the relay are here |
+| Isolate the memory read by each active pair | About 20 % more requests than hot at 512 | Medium | Connections own their own data |
+| Start a long download with less space | About half the S6 peak | Medium | Check fast readers and long round trips too |
+| Visit each direction together | A third off the high p90 in the relay | Medium | The order can affect tail latency |
+
+### The same 512 connections under tracing
+
+On the VPS use one worker, one warm request on each connection, then
+two seconds of S1max. Take the middle half of the system call trace to
+leave out setup and close. Trace buffer addresses without the data. A
+request arrived as 161 bytes and went on as 193. Its reply arrived as
+1,186 and went on as 1,255, including the 1 KiB body. All receives asked
+for 16,384 bytes except the one-byte check. All sends used sendto on a
+connected stream with no address. The two directions may have other
+connections between them.
+
+| Build | Client readable, in order | Server readable, in order | Waits per 1,000 requests | Events per wait, mean |
+| --- | --- | --- | ---: | ---: |
+| Blood | recvfrom DONTWAIT, recvfrom on server PEEK and DONTWAIT, send DONTWAIT and NOSIGNAL | recvfrom DONTWAIT, send DONTWAIT and NOSIGNAL | 3.9 | 511.65 |
+| hot | read, poll one server for IN, PRI and RDHUP with timeout zero, send flags zero | read, send flags zero | 3.9 | 510.86 |
+| Goose | recvfrom flags zero, send NOSIGNAL | recvfrom flags zero, send NOSIGNAL | 15.6 | 128 |
+| splice | recvfrom DONTWAIT, send flags zero | recvfrom DONTWAIT, send flags zero | 3.9 | 511.76 |
+| whole | as hot | as hot | 3.9 | 511.42 |
+
+The peek returned EAGAIN. Poll returned zero. These calls and the wait
+were the entire steady trace on each worker. No worker changed a watch,
+set a socket option, allocated pages or called the kernel to read time
+in those samples. A separate Blood thread checked available CPUs and
+control groups. For example, alongside 19,737 requests on hot it made
+130 openat, 240 read, 120 close, 10 clock_gettime, seven futex and five
+sched_getaffinity calls. Goose had one rt_sigtimedwait on another thread.
+
+All four used **one receive address** across both directions and all
+512 connections. Blood lent a buffer from its worker. Hot reused its
+16 KiB input, Goose its loop buffer and splice its pump buffer. Blood
+sent from two addresses, the others from one. Changing where receives
+land cannot explain the difference between hot and splice.
+
+All set REUSEADDR on the listener and NODELAY there and on each dial.
+The three proxies also set KEEPALIVE with KEEPIDLE and KEEPINTVL both
+30 seconds. Splice left keepalive off. The Blood builds including splice
+set QUICKACK to zero on each dial. Goose set NOTSENT_LOWAT to 131,072 on
+the listener. Accepted sockets inherited the listener settings.
+
+Blood, hot and splice called epoll_pwait2 with space for 512 events, a
+one-second timeout, null signal mask and size eight. The socket watches
+were level triggered for IN and RDHUP. Blood and hot also used OUT
+while connecting. Goose called epoll_wait for 128 events with the
+remaining timeout in milliseconds. It watched IN, PRI, OUT and RDHUP
+with ET, and used EXCLUSIVE on the listener. Both proxies in Blood and
+Goose keep a heap of deadlines, with a slot number and time in each
+entry. A later deadline can wait for the old entry to come due. The
+ordinary read and response limits are 30 and 300 seconds. Hot keeps
+the current start time in its small record and still checks the queued
+time in the full slot. Splice has no such timers.
+
+| Build | Instructions | Data misses in 48 KiB | Data misses in 256 KiB |
+| --- | ---: | ---: | ---: |
+| Blood | 7,916 | 63.1 | 60.38 |
+| hot | 2,285 | 33.3 | 30.75 |
+| Goose | 4,971 | 41.7 | 34.30 |
+| splice | 3,727 | 7.5 | < 0.1 |
+| whole | 2,106 | 33.3 | 30.65 |
+
+These are separate Callgrind runs. Subtract one second from four
+at saturation, then divide by the extra successful requests. Use
+64-byte lines, 12 ways at the first level and eight at the last.
+At 256 KiB the difference between hot and splice amounts to about
+1,960 bytes of cache line fills a request. The check of the queued
+time alone accounts for two misses. The run record, the walk to the
+two patterns and the comparisons account for most of the rest.
+Goose misses slightly more often than hot in this model and still
+wins on the laptop. The model omits the kernel and says nothing about
+the time that a processor can hide behind other work.
+
+#### How much of each connection stays in use?
+
+Run S1max again with four warm requests per connection. Start half a
+second into the eight measured seconds. In two consecutive three-second
+windows use Lackey to trace every user-space data load, store and
+modification. Count the union of addresses in the two windows. Exclude
+instruction fetches and the kernel. Subtract the count at 64 connections
+from the count at 512, then divide by 448. Repeat for distinct 64-byte
+lines. All warm-ups and timed requests succeeded.
+
+| Build | Bytes at 64 | Bytes at 512 | Bytes per added pair | Lines per added pair |
+| --- | ---: | ---: | ---: | ---: |
+| Blood | 115,980 | 774,092 | 1,469 | 42.11 |
+| hot | 74,746 | 461,818 | 864 | 27.27 |
+| Goose | 90,440 | 592,518 | 1,121 | 19.28 |
+| splice | 26,256 | 74,640 | 108 | 3.94 |
+| whole | 73,838 | 460,910 | 864 | 27.31 |
+| models | 56,166 | 320,038 | 589 | 12.18 |
+
+These are estimates of the working set, including any runtime work
+that grows with the load. Goose touches more bytes than hot but they
+fit on fewer lines. The misses in the previous table count a line
+each time it has to come back. Here a line counts just once.
+
+### What one tunnel costs
+
+In a separate trace on one core, send 500 new tunnels/s for three
+seconds, with 64 bytes through each. All five programs including hot
+completed all 1,500. Each did one accept4, socket and connect, six
+receives including the two ends of stream, four sends, one shutdown
+and two socket closes. Hot was like Blood. Whole used read for two
+receives and recvfrom for the rest. The others used recvfrom throughout.
+
+| Per tunnel | Blood | whole | Goose | splice |
+| --- | ---: | ---: | ---: | ---: |
+| Wait for events | 8.47 | 7.55 | 7.47 | 6.90 |
+| Check dial with poll | 0 | 1 | 0 | 0 |
+| Change a watch | 4 | 3 | 2 | 3 |
+| Set socket options | 5 | 5 | 4 | 2 |
+| getrandom | 2 | 2 | 1 | 2 |
+| Log write | 1 | 1 | 1 | 0 |
+| Change signal mask around write | 2 | 2 | 0 | 0 |
+
+Blood registers the client for reads, the server for writes then
+reads, and changes the client watch on EOF. Whole can register the
+server for reads straight away after a ready dial. Splice also adds two
+read watches and removes the first to finish. Goose leaves both edge
+watches until close. Three calls separate the socket options in Blood
+and splice. All three are for keepalive. Wait counts depend on the
+arrival rate. They will be lower when many events arrive together.
+
+For program work, use the earlier S2 counts at 150/s. Take the difference
+between four seconds and one second after warm-up. Attribute calls by
+their instruction addresses in the executable and the matching build
+with symbols. Here is a partition for the closing build, rounded to the
+nearest instruction. Each charge includes work called from that site.
+
+| Part | Instructions per successful tunnel |
+| --- | ---: |
+| Worker wait including the runtime | 11,580 |
+| Accept, reserve a place, check the client and start its session | 3,708 |
+| Issue a token from a warm ticket | 33,223 |
+| Close and release the place, including the log | 7,448 |
+| Other work requested by the session, including dial | 2,246 |
+| Rest of the socket events, including parsing, writing, timers and watches | 26,475 |
+| Other worker and runtime work | 2,097 |
+| Total | 86,777 |
+
+The event handler accounts for 69,392, of which 42,917 are calls from
+serve to meet. The latter splits into the token, close and other requests
+above. Inside close, emitting the line costs 5,378 before counting the
+construction of its attributes. The call that splits the numeric upstream
+address takes 828. There is no DNS lookup for this address. The normal
+limits take one successful reservation and one return. Neither queues
+a client nor wakes other workers at this load. The request and exchange
+handlers account for 4,879 and 3,495. Checking the watches costs 2,122.
+These finer counts overlap rows above.
+
+The same warm token path runs in splice. It costs about 33,100 there out
+of 50,442. Both check ticket lifetime and the source and return the breaker
+retry time. Neither opens the breaker nor fetches a new ticket on each
+success. Almost none of the 36,335 extra instructions is the cost of
+issuing a token. Whole takes 68,207 against 40,681 for the trained relay.
+These counts explain the program work at low load. They cannot assign
+the gap in tunnels/s to user and kernel time at saturation.
+
+### A worker that learns when to sleep
+
+On `compete/blood-ceiling-awake` at `46bcc9b1`, build from the port
+directory with the same flags as whole.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/awake"
+```
+
+Active waited for a reply only. It counted the time handling the batch
+against the wait, capped it at 96 polls, and stopped waiting above a
+mean of 100 µs that included the worker's own wake-up. In one local
+run at 3,000/s it reached the poll limit before time ran out in 4,981
+of 6,132 windows. It caught an event after an empty poll 1,112 times.
+
+Awake starts after the batch, in either direction. A full window lasts
+60 µs. A hit adds five points, a miss costs three. The worker starts
+at 80 out of 160 and samples every seventh gap below 80. Stop at an
+earlier timer. Pause for 10 ms after a long step between polls or
+16 successive compact replies slower than 300 µs. The latter check
+keeps overlapping arrivals from masking a long round trip. Polling
+alone cannot start the next window or make a worker give up a tunnel.
+
+With the same probes awake caught 5,800 events in 11,616 windows.
+Adding 500 µs of delay cut the polling time from 460 ms to 7.4 ms
+over the run including warm-up. With no traffic for 30 seconds the
+release build used 1.1 ms of scheduled time on one worker and 1.6 ms
+on two. All 64 idle tunnels answered afterwards in both runs. Check
+the latency tails and the competing process separately on the laptop.
+
+In a three-way lab check at 3,000/s with `-rtt 500us`, the first
+version of awake used 32.1 µs of CPU per request. Whole used 17.4 and
+the revised awake 14.5. All three rows were valid with 1,800 successes
+each. In a separate run at 16,000/s the revised worker used 53.4 µs
+locally, 11.6 with delay and 44.2 after removing the delay. It learns
+both ways. Do not rank the times on this machine.
+
+With a continuously runnable process pinned to the same core, repeat
+three seconds of S1 four times in alternating order. No errors or
+missed arrivals. The other process got 2.44 s of scheduled time at
+3,000/s and 2.07 s at 16,000/s with awake, against 2.87 and 2.36 with
+whole. The medians of the four p99.9 values went from 9.72 to 8.76 ms
+and 14.67 to 6.54 ms. Both builds had an outlier above 55 ms. In an
+earlier two-second sample awake lost at both rates. Tail safety remains
+an open question for the laptop. Both worker counts passed all 245 wire
+requirements. The 21 native requirements are separate.
+
+### Adding duties to the relays
+
+These are controls for trusted peers in a private loopback network.
+Use a disposable KDC. Neither program is a proxy for general use.
+Both take one setting at launch. Use the same binary at every step
+within a series so that a different link cannot move the loop.
+
+| Series | Branch after `compete/blood-ceiling-` | Commit | Entry | Environment |
+| --- | --- | --- | --- | --- |
+| S1max at 512 | steps | `512b2005` | `proxy.floor.steps.main` | `BLOOD_FLOOR_LEVEL` |
+| S2max | setup | `7bdf9445` | `proxy.floor.setup.main` | `BLOOD_FLOOR_SETUP` |
+
+Build from the port directory. Set `name` to the branch suffix in
+the table. The log in each checkout also gives a loop to make six
+wrappers for the lab.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build "proxy.floor.$name.main" -o "$out/$name"
+```
+
+All levels are cumulative. Include the old splice relay in each race to
+check the cost of the new branches at level zero. Here are the VPS counts
+before a race. The S1 runs used the same two cache sizes and subtraction
+as above. In S2 warm up for one second, then subtract one second from
+four more at 150/s. The last column is instruction misses at 32 KiB.
+Every run used in these tables finished with no errors or missed arrivals.
+
+| S1 level | Change | Instructions | Data misses in 256 KiB |
+| ---: | --- | ---: | ---: |
+| 0 | Relay alone | 3,900 | 0.02 |
+| 1 | Keepalive | 3,904 | 0.04 |
+| 2 | Read into a fixed worker buffer | 3,611 | 0.06 |
+| 3 | Check the idle server with poll | 3,669 | 0.02 |
+| 4 | Learn both patterns on each connection | 3,150 | 30.54 |
+| 5 | Schedule read and reply deadlines | 3,341 | 31.50 |
+
+Level four removed 519 instructions and added almost the entire cache
+footprint of hot. The pattern test checks that the third head takes
+the learned route in both directions. Each level completed a separate
+1,000 requests and a transfer through four tunnels.
+
+| S2 level | Change | Instructions | Instruction misses |
+| ---: | --- | ---: | ---: |
+| 0 | Relay alone | 50,658 | 965 |
+| 1 | Keepalive | 50,738 | 967 |
+| 2 | Count bytes and write the log | 57,386 | 1,373 |
+| 3 | Proxy parsers and writers, route and port checks | 64,872 | 1,707 |
+| 4 | Parse the numeric upstream and check the dial | 66,105 | 1,731 |
+| 5 | Client address check and active place | 65,722 | 1,737 |
+| | Whole in the same run | 68,951 | 1,927 |
+| | Whole with batched logs | 67,186 | 1,894 |
+
+Levels two and three account for about 14,100 of the 18,300 extra
+instructions between the relay and whole in this comparison. The
+last small fall is within the variation in runtime work. Level five
+measures the uncontended active count. It has no admission queue or
+general session, and none of these controls has the whole proxy's
+failure handling. The checked dial must be ready at once. The important
+question is which steps change the rate of complete tunnels.
+
+### Changes to the complete proxy
+
+Each branch starts from whole at `02594962`. There is a fresh profile
+of the same six loads for each one. The name is the part of the branch
+after `compete/blood-ceiling-`. Build in its port directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+```
+
+#### Fewer writes at close
+
+In ledger at `a4675988` each worker appends the fields straight to a
+buffer at close. Take the time then. Write before the next wait and
+on exit. Start another batch before a record would take it over 4,096
+bytes with the newline. A longer line goes alone. Debug mode still
+writes at once. Avoid formatting addresses a second time for disabled
+debug messages. A later warning can come out before a completion.
+
+On the VPS count write calls for the process over two seconds of S2.
+Read and parse the log separately. Each success produced one completion
+with 64 bytes each way. The call counts include other writes.
+
+| Offered per second | Workers | Successes each | Whole writes | Ledger writes |
+| ---: | ---: | ---: | ---: | ---: |
+| 3,000 | 1 | 6,000 | 6,001 | 5,653 |
+| 3,000 | 2 | 6,000 | 6,018 | 5,483 |
+| 13,000 | 1 | 26,000 | 26,001 | 11,449 |
+| 13,000 | 2 | 26,000 | 26,387 | 23,453 |
+
+The last row is a repeat with ledger first. With whole first, whole
+finished 26,000 with 26,026 writes. Ledger finished 21,008 with 8,778
+writes and the generator missed 4,992 arrivals. Neither attempt had a
+request error. Check both rates and saturation on the laptop. Batching
+helps most when many completions reach the same worker together.
+
+#### Less distance between the patterns
+
+Models at `caa0749d` gives each run its own sequence of pieces for both
+directions. For each fixed part store its complete input, the length of
+the prefix common to input and output, then the remaining output bytes.
+Check the entire input span before copying the prefix. Check the path
+or field that follows as before. On a mismatch throw away the scratch
+output and give the ordinary session the input. The original patterns
+stay there. The second copy asks for up to 40 KiB plus ten pieces and
+bookkeeping. No bytes are shared across clients.
+
+At 512 connections the simulated misses fell from 33.3 to 19.1 in
+48 KiB and from 30.65 to 14.42 in 256 KiB. Instructions rose from
+2,106 to 2,154. At 64 connections the misses in 48 KiB fell from
+31.4 to 8.6. Both fit well in 256 KiB with fewer than 0.3 misses.
+Compare S1max at 64 and 512 and with changing fields.
+Check for the cost of making a fresh copy when the run is short.
+
+#### Reuse a wake-up
+
+Alarms at `257ab4be` keeps a wake-up with its slot. A new session in
+the same place needs another entry only if its deadline is earlier.
+Check the current session when the time comes. Clear the entry even
+if the slot is empty. A move to another worker leaves the wake-up
+behind. Rebuild the heap from the earliest times when it exceeds
+twice the number of slots plus 64. This bounds the number of entries
+even when deadlines move earlier many times in a row.
+
+The test for 10,000 replacements took the heap from two entries to
+10,002 on whole. It stayed at two with alarms. The same test checks
+an empty slot at expiry and a succession of earlier deadlines.
+
+Send 3,000 new tunnels/s to one worker for 40 seconds. Sample
+`Pss_Anon` in the process's `smaps_rollup`. Both versions finished
+120,000 tunnels with no errors or missed arrivals.
+
+| Seconds | 2 | 7 | 12 | 17 | 22 | 27 | 32 | 37 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole, KiB | 1,624 | 1,960 | 2,192 | 2,436 | 2,672 | 2,904 | 3,048 | 3,048 |
+| Alarms, KiB | 1,420 | 1,420 | 1,480 | 1,480 | 1,480 | 1,480 | 1,480 | 1,480 |
+
+Whole levelled off after the 30 s read limit. Its rise is consistent
+with 16 bytes per new tunnel over that interval. Alarms did not have
+to wait for expiry to reuse the space. This is anonymous memory in
+the process. It leaves out sockets and other kernel memory. In the
+short S2 count at 150/s alarms took 69,550 instructions per tunnel,
+within 1 % of whole. That count ends before the first expiry.
+
+#### Room for slow readers
+
+Room at `72166c8d` starts with 64 KiB when the reply head shows a
+long body. As in paced, hold the server receive buffer and limit
+the unsent bytes at the client and the amount spliced at once.
+Keep the proxy's ways out for a client that starts sending, a
+stalled peer and a slow server. Before growing the limit subtract
+unacknowledged bytes from the count passed to the socket. At full
+speed stop asking the kernel. A slow interval can lower it again.
+
+One five-second S6 block at 3,000/s gave peaks of 24.0 MiB for whole,
+23.5 for room and 17.5 for paced. Other activity on the VPS cost the
+second block. We also tried leaving the rest of a blocked write in
+its pipe while the limit applies and more plain body bytes are due.
+A second control kept the limit at 64 KiB even for a fast reader.
+The three private builds used the room profile without retraining.
+
+| Two short S6 blocks | Peak MiB, first | Second |
+| --- | ---: | ---: |
+| Whole | 22.2 | 22.1 |
+| Room | 23.0 | 23.8 |
+| Room with a fixed limit | 22.7 | 23.8 |
+| Room keeping the pipe | 21.8 | 20.6 |
+| Both | 20.1 | 23.2 |
+| Paced relay | 16.9 | 16.8 |
+
+These blocks ran for 600 ms at 3,000/s beside 64 slow readers.
+All 12 rows were valid. A separate unlocked attempt exceeded the
+lab's CPU allowance. None of its rows count. In two short S3 blocks
+whole, room and the version keeping the pipe completed every transfer
+without errors. A helper limited one download each for room and the
+version keeping the pipe. A private test filled the client socket,
+sent another request and checked all 600,000 body bytes after the pipe
+was released. The fixed limit alone looks unpromising. We have yet to
+recover the relay's saving in a full proxy.
+
+With five seconds per row, the first build of room took 23.4 and
+23.6 MiB against 23.7 and 23.6 for whole. Keeping the pipe took
+21.6 and 21.1. The relay took 17.5 and 17.4. The eight rows retained
+by the lab all passed. In the revised room at `f3cf277c` keep the
+pipe only once the client socket has taken bytes of the final reply
+and the ordinary output buffer is empty. A new request ends the limit.
+The last bytes of a body take the ordinary route. The number of pipes
+stays bounded. Other transfers have to copy when the pool runs out.
+The full socket test passed twelve times with the verdict cache off.
+
+On the revised binary, two five-second S6 blocks at 3,000/s gave
+peaks of 26.9 and 25.1 MiB against 24.8 and 26.5 for whole. PSS fell
+from 9.2 and 9.3 to 5.6 and 7.0. All rows retained by the lab passed.
+At S3 the short runs at 500 µs added round trip gave 5.26 GiB/s down
+and 6.00 up against 4.76 and 4.43 for whole. Without delay the figures
+were 11.45 and 9.52 against 12.55 and 12.77. Only one of the two
+blocks without delay supplied download rates. A helper limited the
+other. Check throughput in both directions on the laptop.
+
+For two more five-second blocks sample the proxy's control group
+about every 100 ms. For each run take the sample with the largest
+`memory.current` and show three charges from `memory.stat` at that
+point. The lab records `memory.peak` separately. The samples may miss
+that moment and the kernel updates the counters at different times.
+All figures are MiB. The six retained rows passed.
+
+| Build | Peak | Largest sample | Anonymous | Kernel | Sockets |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Whole | 24.46 | 24.46 | 9.28 | 1.20 | 13.89 |
+| Room | 23.42 | 23.02 | 6.48 | 1.55 | 14.78 |
+| Paced | 17.43 | 17.41 | 1.23 | 1.67 | 14.50 |
+| Whole | 25.84 | 25.84 | 9.39 | 1.21 | 15.00 |
+| Room | 22.18 | 21.71 | 6.39 | 1.56 | 13.77 |
+| Paced | 17.60 | 17.37 | 1.23 | 1.67 | 14.47 |
+
+Room saved about 3 MiB of anonymous memory here. The kernel charge
+rose by about 0.35 MiB. Socket memory moved in both directions.
+About 5 MiB of anonymous memory still separated room from the relay.
+
+#### The read that chooses a pipe
+
+Count the capacities of the four buffers in each active session and
+the number of pipes with bytes for a client. Sample at 250 ms intervals
+in private builds. A separate run with the generator alone as client
+put all 64 slow readers on pipes. The lab put only some of them there.
+The same binaries and server gave different results as the reads
+split differently. After a short read the worker would copy the next
+bytes into a buffer. Another short read could keep it copying.
+
+In two 600 ms S6 blocks at 3,000/s, 21 and 35 of the 64 slow readers
+held pipes. The other 43 and 29 held 5.37 and 3.62 MiB of output
+buffers. Input buffers took no space at either sample. Try a pipe
+on the strength of the known body length while pacing, even if the
+last read was short. Both samples then had 64 pipes and no space
+reserved by the client output buffers. In the first block the peak
+rose from 21.7 to 24.4 MiB. In the second it fell from 19.8 to 19.2.
+The process PSS fell in both. These were instrumented builds.
+
+The final trial on this branch at `5748fb24` adds a fallback read when
+the pipe takes nothing and the socket has neither ended nor failed.
+The short read test failed on the previous build. It checks a pause
+after the head, with and without a pipe.
+
+| Five seconds at 3,000/s | Peak MiB, first | Second | Process PSS MiB, first | Second |
+| --- | ---: | ---: | ---: | ---: |
+| Whole | 25.55 | 24.17 | 9.79 | 9.94 |
+| Room | 20.18 | 20.32 | 2.63 | 2.86 |
+| Paced | 17.45 | 17.43 | 2.41 | 2.32 |
+
+These are the lab's own figures. It kept six rows with no errors or
+missed arrivals. An extra sampler stopped during the discarded runs
+when a control group disappeared. Use only the lab figures above.
+In two more 600 ms blocks the sampler caught about 2 MiB of anonymous
+memory for room against 7.6 and 7.8 for whole. Socket charges went
+the other way, 18.6 and 16.6 against 12.5 and 13.1. The short peaks
+were 22.7 and 20.6 for room, 22.1 and 23.0 for whole. A saving in the
+process can thus be much smaller in total or vanish altogether.
+
+There is a cost to check. Two short S3 blocks with 500 µs added round
+trip gave 4.57 GiB/s down for room against 5.61 for whole. Repeat with
+six blocks. Room lost all six downloads, with a median ratio of 0.912
+in the same block. The median rates were 4.18 and 4.59 GiB/s down,
+4.54 and 4.87 up. Without delay the helpers limited both rows of whole.
+All these transfers completed without errors. Keep room separate.
+Before taking it further, test whether the same loss occurs on the
+laptop and whether it is confined to the first long answer.
+
+### Which to race
+
+Use awake with the next set. For the set after that, use whole as the
+common reference. All the builds below are for scouting. No gain in
+the proxy follows from a count or a short run on the VPS.
+
+| Build | Question | Opportunity | Risk |
+| --- | --- | --- | --- |
+| awake | Can it match burst on S1light and S1mid without a worse p99.9, with and without delay? | Up to 30 % off the median | Medium, another task on the same core |
+| setup 0 to 5 | Where does S2max fall as the checks return? | About 45 to 50 % over Blood in the relay | Low as a control, incomplete outside the private network |
+| ledger | Does writing many lines at once raise S2max with one and two workers? | 56 % fewer write calls in one run on one worker | Medium, records can wait for the rest of the batch |
+| alarms | Does reusing wake-ups help S2max after the first 30 seconds? | About half the anonymous memory at 3,000/s | Medium, reuse and worker moves |
+| steps 0 to 5 | Which step changes S1max at 512 connections? | About 20 % over hot in the relay | Low as a control, same restriction as setup |
+| models | Do fewer cache lines improve S1max at 512 without losing on changing fields? | About 55 % fewer lines per connection than whole | Medium, extra allocation on a short run |
+| room | Does S6 memory fall, and what happens to S3 with and without delay? | 4 to 5 MiB off two five-second peaks on the VPS | High, downloads slowed with delay and slow readers hold pipes |
+
+All five full proxy builds passed the 245 wire checks with one worker
+and again with two. Each passed check, lint and nine KDC tests.
+The ordinary test counts were 336 for room, 335 for awake, 333 for
+ledger and 332 each for models and alarms. The compiler
+reported no stale functions. The builds with the saved profiles
+matched those used for the wire checks byte for byte. The number
+of training runs differed where the lab repeated a load. On each
+branch the lab's native command passed 19 checks, marked FEAT-RULE-67
+inapplicable and left P2 FEAT-AUTH-10 uncovered. The native command
+uses the build lines in the lab catalogue. Live checks and judging
+remain for the final designs.
+
+## What the counts on Bravo change
+
+On [Bravo](../../docs/plans/port-comparison/kernel-side.md) the cost of
+a tunnel falls from 599,000 cycles in Blood to 564,000 in whole. Goose
+takes 557,000 and the trained relay takes 486,000. Of the 78,000 cycles
+between whole and the trained relay, about 40,000 are in the program.
+Try both the log writer and the watch on a half-closed socket. Keep
+the three keepalive options. The relays omit them.
+
+At 3,000 requests/s the trained relay and Goose take 154,000 and
+155,000 cycles. Whole takes 163,000. At 512 busy connections the
+kernel misses the last-level cache 302 times per request with hot,
+245 with whole and 210 with splice. The program misses 37, 36 and 8
+times. These counts do not identify the cause. The difference in
+cycles between hot and splice on Bravo is only 2.3 %. On the laptop,
+adding a poll to splice cost 4 % of throughput at 512 connections.
+Writing 30 private lines per connection cost 10 % there and about
+2 % at 16 connections. These were separate controls. Their costs
+need not add up. Try reducing the working set first.
+
+### An orderly close between requests
+
+Keep the check after reading the next head. In Goose,
+[the worker](../goose/src/events.goose) advances its turn after a wait
+and steps each connection as it visits its event. After a short plain
+read, [doubt](../goose/src/net.goose) asks again in the same turn.
+On a later turn [fits](../goose/src/exchange.goose) can use the
+saved state until the worker has seen the server event. A later turn
+alone does not show that the socket is still open. Blood's check is
+also a snapshot. It says nothing about a close after the check.
+
+A proposed case for both routes is a normal idle timeout.
+Use a persistent client and short complete answers. The next client
+event is already with the worker when the server finishes its write
+side. The kernel reports EOF before the worker handles the request.
+Require that no further request goes to that server socket. Allow a
+fresh connection. The test in [lane_tests.blood](lane_tests.blood)
+uses a real poller and a pair of local sockets to set this order
+without a sleep. It passed on Blood and quill. It failed on a copy
+of Blood that relied on its saved EOF flag.
+
+I then checked both routes with two ordinary GETs and one worker.
+With the orderly close pending, the first connection carried both
+requests in three of three runs per route on Goose. It carried only
+the first in all runs on closing Blood, hush, wave, spring and
+share. With the connection still open, all six programs reused it
+on both routes.
+
+This is a proposed continuity rule. [STD-I3](../../lab/contract/catalogue.json)
+concerns which response bytes reach the client. A FIN alone carries
+none. Keep the two verdicts separate. The cost of the later check
+on Bravo at 512 connections was 1.3 % of cycles in hot and 2.6 % in
+Blood. Neither figure measures its effect on the laptop.
+
+### Tunnel calls under tracing
+
+Quill at `d3a22e3b` starts with ledger. It writes the completed lines
+straight from the buffer. Ignoring SIGPIPE is checked at startup.
+Other log messages keep the signal guard. Flush before waiting for
+tunnels from another worker on a poller failure. The old version
+failed that test. There can still be one unwritten batch per worker
+if the process crashes. Each of quill and hush completed 1,100 tunnels
+with two workers after the reader of the log pipe had exited. Both
+then drained and exited normally.
+
+Hush at `b592aad6` gives the other end of the tunnel one more turn.
+The worker still has to read zero. On the first repeat of that event,
+if there is nothing to write, remember the repeat. A further report
+switches to an edge watch. Errors and writes still get service.
+The test failed on quill at the first repeat. It also checks for
+sleep and delivery of a later reply.
+
+On the VPS trace a single worker for two seconds with 64 bytes each
+way. Count only changes of an existing watch in the MOD columns.
+Each tunnel needs two registrations too. All six runs had one record
+per success with both byte counts right. No errors or missed arrivals.
+
+| Tunnels/s | Build | MOD per tunnel | Waits per tunnel | Total log writes | Times SIGPIPE blocked |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 150 | ledger | 1.00 | 8.05 | 303 | 303 |
+| 150 | quill | 1.00 | 7.68 | 295 | 3 |
+| 150 | hush | 0.78 | 8.05 | 303 | 3 |
+| 3,000 | ledger | 1.00 | 1.39 | 3,422 | 3,422 |
+| 3,000 | quill | 1.00 | 1.28 | 4,290 | 3 |
+| 3,000 | hush | 0.31 | 1.15 | 2,426 | 3 |
+
+The last two columns include startup and exit. Tracing changes when
+the other end gets to run. The same Callgrind count as above at 150/s
+gave 67,186 program instructions for ledger, 63,712 for quill and
+62,082 for hush. Judge by S2max and latency. A peer that takes longer
+to finish can cost hush one more wait.
+
+### Where a short exchange lives
+
+Dense at `b1f64b33` puts each active pair, timer and two patterns in
+one 704-byte row. Both descriptors, both serials, the clock and the
+counters fit in the first 64 bytes. The next lines hold the direction,
+body length, pattern lengths, up to ten pieces and 544 bytes of text.
+A larger pair uses the ordinary session. A change of deadline needs
+no visit to the session. Copy the queued time back on leaving. The
+timer test failed when that copy was left out.
+
+Shapes at `f0e3e8ef` keeps the two sets of lengths and offsets once per distinct
+layout in the worker. Compare the entire layout on entry. Count the
+owners and reuse an entry only when none are left. At 64 active
+layouts, new ones stay in the ordinary session. A worker also stores
+one copy of its own HTTP/1.1 Via line. Every fixed byte of input still
+has to match this client's own pattern. No field value from either
+peer enters the table. The two-client test checks sharing as well as
+different values, bodies and a change of layout. It failed when the
+lookup was disabled.
+
+For a separate count on the VPS, record the lengths when the first
+slot enters a run. At 16 connections send 1,000/s for one second.
+At 512 send 3,000/s for two seconds. Each had two layouts in that
+slot, first one gap and then two. No missed arrivals or errors.
+Count the distinct 64-byte lines containing the fields and text
+read or written across a request and its answer. The lines are the
+footprint of the private row. They exclude shared storage, speculative
+loads, the stack and all kernel work.
+
+| Row | Bytes before text | Request text | Reply text, first then second | Private lines, first then second | Pages of 4 KiB |
+| --- | ---: | ---: | ---: | ---: | --- |
+| dense | 156 | 158 | 336, 206 | 11, 9 | 1 or 2 |
+| shapes | 70 | 126 | 304, 174 | 8, 6 | 1 or 2 |
+
+A full 512-row array spans 352 KiB in dense and 320 KiB in shapes,
+or 88 and 80 pages plus up to one page for the starting offset.
+Both still use the worker's event list, scratch input, scratch
+output, date, limits and stop flag. Shapes also reads a shared
+layout and Via. The timer heap sees a push only for an earlier
+wake. A miss, a partial send, a signal or a real timeout still
+takes the session back.
+
+Repeat the [working set trace](#how-much-of-each-connection-stays-in-use)
+after four warm requests. Count distinct data addresses, lines and
+4 KiB pages across both windows. The pages include the worker and
+runtime. Divide the increase from 64 to 512 connections by 448.
+
+| Build | Pages at 16 | Pages at 64 | Pages at 512 | Bytes per added pair | Lines per added pair |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whole | | 153 | 809 | 864 | 27.31 |
+| models | | 138 | 901 | 589 | 12.18 |
+| dense | 52 | 63 | 142 | 491 | 9.44 |
+| shapes | 55 | 65 | 137 | 397 | 6.44 |
+| splice | | 49 | 76 | 108 | 3.94 |
+
+Use the same Callgrind method as above. In a separate pass give the
+first data cache 64 entries of 4 KiB each, fully associative. Its misses
+estimate how often another page has to come in. It cannot measure the
+cost of a page walk or the effect of translation by a virtual machine.
+These are program counts. They omit the kernel.
+
+| Build | Connections | Instructions per request | Data misses in 48 KiB | Data misses in 256 KiB | Page misses per request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whole | 512 | 2,106 | 33.3 | 30.65 | 7.19 |
+| models | 512 | 2,154 | 19.1 | 14.42 | 5.51 |
+| dense | 512 | 2,062 | 12.5 | 6.29 | 1.75 |
+| shapes | 512 | 2,253 | 10.3 | < 0.1 | 1.66 |
+| splice | 512 | 3,727 | 7.5 | < 0.1 | 0.01 |
+| dense | 16 | 2,212 | < 0.1 | < 0.1 | < 0.1 |
+| shapes | 16 | 2,406 | < 0.1 | < 0.1 | < 0.1 |
+
+Small negative estimates after subtraction count as below 0.1.
+Shapes trades a further three lines per pair for 9 % more
+instructions than dense at 512. The 256 KiB count suggests why
+that might pay on some machines. At 16 there is little left to
+save in the model. At 150 tunnels/s the two builds took 68,968 and
+69,310 instructions per tunnel, close to whole at 69,171.
+
+### What to measure with large pages
+
+Pages at `ce52d77d` uses dense with one extra reservation per
+worker in place of its growing array. Take the next whole 2 MiB
+inside a Blood vector with space for just over 4 MiB. Ask for a
+large page there before filling it. Start at the first whole row
+and leave room at the end so no active row crosses that boundary.
+This accommodates 2,977 pairs. A higher slot number takes the
+ordinary path. The default is MADV_HUGEPAGE. A refusal by the kernel
+leaves ordinary pages. BLOOD_SMALL_PAGES=1 asks for MADV_NOHUGEPAGE
+on the same range. Compare both with dense to separate the cost
+of alignment and padding.
+
+Build each of dense, shapes, pages, quill and hush in its own port
+directory as for whole. Build pages once. Give the lab a second
+name for it with the small-page setting.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+```
+
+With an absolute output directory, make the second entry as follows.
+
+```sh
+printf '#!/bin/sh\nBLOOD_SMALL_PAGES=1 exec "%s/pages" "$@"\n' "$out" > "$out/small-pages"
+chmod +x "$out/small-pages"
+```
+
+On Linux check the range with the hg or nh flag in the process's
+smaps during the run. The advice can succeed without a large page.
+On the VPS the active part in small pages took 12 KiB at 16
+connections and 352 to 356 KiB at 512. The large page took 2,048 KiB in
+both cases. These figures exclude padding before the aligned range.
+
+In four blocks on the VPS, give each mode two seconds of S1max
+on one worker and alternate the order. The table gives the ratio
+of requests/s on large pages to requests/s on small pages in the
+same block. Repeat after all other checks have finished.
+
+| Connections | While other checks ran, range | Repeat, all four ratios |
+| ---: | --- | --- |
+| 16 | 0.29 to 0.90 | 1.43, 1.00, 0.86, 0.72 |
+| 512 | 0.64 to 1.53 | 1.08, 1.40, 0.92, 1.03 |
+
+All 32 runs used the requested page size and had no errors or
+missed arrivals. Even the repeat leaves the result open.
+
+### Next scouting comparisons
+
+Use the same block for each comparison. Test changing fields too.
+A count gives the opportunity, not the gain in throughput.
+
+| Build against reference | Question | Opportunity | Risk |
+| --- | --- | --- | --- |
+| dense against models | Does S1max rise at 512 without falling at 16? | 142 pages in use at 512, down from 901 | Medium, a larger row and fallback on long heads |
+| shapes against dense | Do three fewer lines per connection pay for the extra instructions? | 6.44 lines per added pair | Medium, the layout table can fill |
+| pages in both modes against dense | Does translation account for the difference between machines? | One page for the active array | Medium, up to 4 MiB reserved per worker |
+| quill against ledger | Does writing from the worker buffer help S2max? | About 3,500 fewer instructions per tunnel | Low, the signal rule has to hold at startup |
+| hush against quill | Does saving the watch change help S2max and what happens at light load? | About 0.69 fewer changes at 3,000/s under tracing | Medium, a late peer costs another turn |
+
+On Bravo compare dense, shapes and both modes of pages with models.
+Count cycles, data TLB misses and last-level cache misses separately
+in the kernel and program at 16 and 512. Check the actual mapping
+on each machine.
+
+All five builds passed check and lint, nine KDC tests and 245 wire
+checks with one worker and again with two. The ordinary test counts
+were 334 for quill, 335 each for hush and dense, 337 for shapes and
+336 for pages. Each passed 19 native checks. FEAT-RULE-67 did not
+apply and P2 FEAT-AUTH-10 still has no native check. Each saved
+profile covered all six loads. The compiler reported no stale
+functions and each rebuild matched the tested file byte for byte.
+
+With a new trace field value on every request, dense, shapes and
+pages each completed 6,000 requests at 16 connections and 6,000 at
+512. No errors or missed arrivals. The focused release tests passed
+on all three. Live checks and judgement remain for the finalists.
+
+## Short tunnels at saturation, 1 January 2027
+
+In the comparison of the four languages, Go led at S2max. There
+were six blocks on one core and four on two. All rows were valid.
+On two cores the proxies used 81 to 85 % of the budget.
+
+| Thousands of tunnels/s | Blood | Go | Goose | Rust | Direct |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One core | 12.7 | 17.7 | 14.2 | 13.2 | 66 |
+| Two cores | 22.0 | 26.8 | 23.2 | 18.3 | 66 |
+
+On one core Blood needs 39 % more tunnels/s to catch Go. There is
+room beyond that. Splice and recycle reached 19.4 and 20.3 thousand
+in the earlier race. At 3,000 and 4,800 tunnels/s the medians were 0.438 and
+0.610 ms for Go and 0.488 and 0.676 ms for Blood. At 600/s Go used
+10 % more CPU. At 4,800/s they drew level. At saturation Go used
+29 % less per tunnel. On one busy core that largely restates the
+difference in throughput.
+
+### Who does what
+
+At `cf11a86c` the Go code lives at the root. For a plain CONNECT to
+a numeric upstream with a warm ticket, the paths look like this.
+
+| Step | Go | Closing Blood |
+| --- | --- | --- |
+| Accept | One goroutine keeps accepting until it must wait. It registers each client with the next loop in turn. | Each worker watches the listener. It accepts one client plus one per 64 events. |
+| Start | The loop notes all the events in a batch before handling any. It admits the new clients and dispatches events. | The worker visits each event in order. A new client waits for the next poll. |
+| Dial | The loop starts a non-blocking connect and tries the write straight away. It waits for writable if necessary. | The worker waits for the dial event. In whole and its descendants it first checks whether the socket is already writable. |
+| Reply | For a simple 200 the loop queues the reply with any early server bytes. It pumps up then down in the same visit. Other replies can go back to a goroutine. | The worker parses the reply and flushes both ways in that visit. The same worker handles other replies too. |
+| End | Each EOF leads to a shutdown of the other write side. A separate goroutine takes groups of finished tunnels after 5 ms and logs each. | The first EOF leads to a shutdown after pending output. Closing the client socket sends the last FIN. The worker logs the tunnel. Hush collects the lines in each turn. |
+
+### How much the workers group together
+
+On the VPS I used one core, 64 clients, four source addresses and 64
+bytes each way for two seconds with no rate limit. I used the generator
+and upstream at `512f8bdc`. I traced the proxy from start to exit with
+strace following its threads. Count successful accepts per wait of
+the tunnel loop, including waits with none. Go also used 0.070
+waits per tunnel in the runtime poller. The last column counts
+accepted client descriptors still open at waits with at least one.
+A client can start another exchange while its last tunnel finishes.
+
+| Build | Tunnels | Waits per tunnel | Events per wait | Accepts per wait | Open clients |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Go | 6,641 | 0.073 | 82.4 | 13.75 | 84.5 |
+| Closing Blood | 6,138 | 1.002 | 9.0 | 1.00 | 9.6 |
+| whole | 6,262 | 1.002 | 8.1 | 1.00 | 7.6 |
+| hush | 6,675 | 1.002 | 8.0 | 1.00 | 7.4 |
+| wave | 7,041 | 0.091 | 77.7 | 10.98 | 72.0 |
+| spring | 7,168 | 0.072 | 83.9 | 13.84 | 74.3 |
+| relay-single | 7,415 | 1.004 | 7.0 | 1.00 | 9.1 |
+| relay-wave | 8,343 | 0.081 | 75.1 | 12.41 | 77.0 |
+
+The busiest Go batch had 64 accepts between calls to the loop
+poller. That counts work in another goroutine during the same
+interval. Wave took at most 32 itself. The older loop usually
+left most clients waiting for acceptance.
+
+| Calls per tunnel | Go | Closing Blood | whole | hush | wave | spring |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All threads including startup and exit | 30.12 | 31.26 | 31.22 | 28.11 | 26.43 | 26.37 |
+| accept4 including misses | 1.036 | 1.000 | 1.000 | 1.000 | 1.026 | 1.000 |
+| epoll_ctl | 2.08 | 4.00 | 3.01 | 2.05 | 2.02 | 2.02 |
+| poll for the dial | 0 | 0 | 0.99 | 0.99 | 0.99 | 0.99 |
+| setsockopt | 6.09 | 5.00 | 5.00 | 5.00 | 5.00 | 5.00 |
+| shutdown | 2 | 1 | 1 | 1 | 1 | 1 |
+| getrandom | 1 | 2 | 2 | 2 | 2 | 2 |
+| Log writes, about | 1 | 1 | 1 | 0.86 | 0.08 | 0.07 |
+
+The normal path has six socket reads, including two ends, and
+four sends. Go uses write for both socket and log. It makes one
+more keepalive setting. Its total includes 2.31 ppoll calls
+per tunnel across threads. Tracing itself slows progress and
+changes what runs together. These counts suggest a way to group
+work. They cannot establish a saving in total CPU.
+
+Repeat without tracing in fresh private networks. The TCP counters
+gave 20.00 segments per tunnel at saturation for Go, Blood, whole,
+hush and wave. There were no retransmits. At 600/s Go and Blood
+both gave 20.03, including the small fixed startup cost. At
+4,800/s both gave 20.00. The proxy threads together switched
+context 8.07 and 5.93 times per tunnel at 600/s, 4.79 and 4.62 at
+4,800/s and 0.037 and 0.047 at saturation. This includes switches
+away from the CPU while runnable. A wait call need not sleep.
+
+Two more passes at saturation, the second in reverse order, gave
+these rates on the VPS. Each run lasted two seconds. There were
+no errors, missed arrivals or retransmits. Both relays came from
+the wave branch. Relay-single is the splice entry. The shared
+host changed speed too much to settle the order.
+
+| Thousands of tunnels/s | First | Second |
+| --- | ---: | ---: |
+| Go | 18.8 | 18.5 |
+| Closing Blood | 20.1 | 15.2 |
+| hush | 17.1 | 16.2 |
+| wave | 20.9 | 16.7 |
+| spring | 20.8 | 19.9 |
+| relay-single | 22.3 | 19.9 |
+| relay-wave | 19.3 | 19.1 |
+
+The drop in log writes held without tracing. From the process
+counters, hush wrote 0.49 times per tunnel on both passes. Wave
+and spring wrote 0.09 to 0.11 times. The upstream threads switched
+context 2.21 to 2.27 times per tunnel with hush and 1.31 to 1.79
+with wave and spring.
+
+### Small requests beside bulk transfers
+
+On one laptop core the p99 in S1bulk was 12.4 ms on Blood, against
+6.6 on Go, 7.1 on Rust and 7.2 on Goose. Two copies of Blood gave
+12.4 and 14.2 ms. Check the concurrent direct requests and the
+bulk rate before attributing the difference to the order of work.
+
+A plain Blood tunnel can read up to 64 KiB by copying or 1 MiB
+through a pipe in each direction per turn. The loop gives each
+ready event one visit. A write of data held over from a previous
+turn can also finish. In Go the loop can read four times in each
+direction each time it pumps the tunnel. It can visit the same
+tunnel again before the next wait.
+
+To see the actual amounts, trace only splice and the waits on
+one core of the VPS. Offer 3,000 small requests/s and 750 direct
+requests/s beside four downloads. Sum the bytes from the four
+upstream sockets into pipes between successive waits of the
+tunnel loop. Count only turns that moved some of those bytes.
+The trace changes the timing and the number of sockets ready.
+
+| Build | Busy turns | Mean KiB per busy turn | Largest turn, MiB | Most from one socket in a turn, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 1,092 | 15,925 | 28 | 8 |
+| whole | 3,937 | 4,041 | 4 | 1 |
+| share | 11,643 | 839 | 1 | 1 |
+
+Go moved more between waits here. A smaller allowance in Blood
+can still help. In share, divide 1 MiB by the number of events
+returned. Allow each ready tunnel direction at least 64 KiB.
+This limits reads into pipes. The worker visits every event as
+before, including a write that can proceed again. Above 16 events
+the sum may exceed 1 MiB. No socket has to wait for a fresh edge.
+
+Repeat without tracing at 16,000 requests/s with 64 connections
+and 4,000/s direct on 16. The four downloads ran alongside both.
+Each two-second run completed 40,000 requests and all four flows.
+The order in the table is the order of the runs.
+
+| Build | Median ms | p99 ms | Direct p99 ms | Bulk GiB/s |
+| --- | ---: | ---: | ---: | ---: |
+| share | 0.343 | 1.47 | 1.71 | 9.63 |
+| whole | 1.274 | 2.68 | 1.99 | 10.37 |
+| whole | 1.528 | 6.96 | 5.19 | 9.51 |
+| share | 0.349 | 2.60 | 2.37 | 9.78 |
+
+The median moved far enough to warrant a race. The direct p99
+varied too widely to tell what the proxy added at the tail.
+
+### What to race next
+
+| Comparison | Change and opportunity | Risk |
+| --- | --- | --- |
+| share `8ead6931` against whole `02594962` | Give busy tunnels smaller reads. The small median fell in both orders. | Medium. More calls per GiB can cost bulk rate. |
+| wave `1c40638a` against hush `b592aad6` | With four or more events accept up to 32 clients on one worker or eight on a shared listener. About eleven times as many accepts per wait. | Medium. A burst can delay other visits or go to one worker. |
+| spring `3e50aaa7` against wave | Watch the newly admitted client and read once before the next wait. About fourteen accepts per wait. | Medium. An empty socket costs a read. Setup work can hold the loop longer. |
+| relay-wave against relay-single | The same accept rule on the splice relay, with one accept as the control. About twelve times as many accepts per wait. | Low as a private control. Both omit the duties listed above. |
+
+Measure S2max and all three S2 rates on one and two cores. Include
+Go in the same blocks. Check S1bulk against S1light with the direct
+latency and bulk rate, then S4 both ways. Build in each branch's
+Blood directory. The two relays use the wave branch and a private
+network with trusted peers.
+
+```sh
+export BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20
+blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+blood build proxy.floor.splice.main -o "$out/relay-single"
+blood build proxy.floor.wave.main -o "$out/relay-wave"
+```
+
+Wave passed 336 ordinary tests, spring 337 and share 332. Each
+passed check, lint, nine KDC tests, 19 native checks and all 245
+wire checks on one worker and again on two. FEAT-RULE-67 did
+not apply. P2 FEAT-AUTH-10 still has no native check. Each saved
+profile covers all six loads. S2 contributed two runs on spring
+and share and one on wave. Each rebuild matched the tested file
+byte for byte with no stale functions. These are scouting builds.
+Live checks and judgement remain for the finalists.
+
+## Greedy admission, 1 January 2027
+
+The lab isolated the accept rule by repeating the listener event
+on closing Blood. In eight or nine pairs on the VPS, tunnels/s
+rose to 1.07 times the original rate (95 % interval 1.02 to 1.12).
+CPU per tunnel fell to 0.93 (0.89 to 0.97) and wakes of other
+CPUs to 0.52 (0.41 to 0.67). With the change, the ratio against
+Go was 1.00 (0.97 to 1.03).
+
+Greedy at `3241e32f` starts with the same proxy and build flags
+as the closing round. Take up to 64 clients on a listener event,
+even if it is the only one. Take the normal admission path for
+each. A worker can leave the first accept to another that holds
+the lock. Once it starts, it waits for the lock on each subsequent
+accept. Stop at an empty listener, an interruption, a full house,
+an error or shutdown. Keep the earlier dial and first read so the
+race can separate them from admission.
+
+### Who owns the sockets?
+
+A smaller group on a shared listener left the split to chance.
+Instead keep the first client local and offer every second one
+to the next worker. Only new clients ready to send a head can
+move. Pass their places and original start times with them, before
+the first watch. Reserve one delivery under the same lock that
+marks the worker closed. If the worker has left or has an outstanding
+delivery, keep the clients here. Post the group once per turn.
+A worker that stops still receives what it has been promised.
+
+Queue 16 or 64 clients together on a paused proxy in a private
+network. Resume it and count the clients on each worker's epoll
+descriptor before they send anything. Each row has 24 trials.
+The two fixed watches per worker are the listener and the waker.
+
+| Build | Clients | Smallest share in clients | Even splits | All on one worker |
+| --- | ---: | ---: | ---: | ---: |
+| Closing Blood | 16 | 0 | 5 | 1 |
+| First try, cap of eight | 16 | 0 | 1 | 1 |
+| Greedy | 16 | 8 | 24 | 0 |
+| Closing Blood | 64 | 4 | 1 | 0 |
+| First try, cap of eight | 64 | 0 | 0 | 1 |
+| Greedy | 64 | 32 | 24 | 0 |
+
+An even split is an observation here. It is not guaranteed. A
+worker can get an odd number of clients or find its neighbour busy.
+At low rates a single client stays with the first worker to wake.
+
+### Short tunnels with 64 clients
+
+Repeat the two-second trace above. Count accept4 successes by
+thread and completion records by the worker writing to the log.
+Every tunnel completed and had both byte counts right. On two
+cores greedy made 362 wake-up writes from the workers to one
+another. The token task made a further 208.
+
+| Build | Cores | Tunnels | Waits per tunnel | Events per wait | Accepts by worker | Completions by worker |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Closing Blood | 1 | 5,555 | 1.002 | 9.17 | 5,555 | 5,555 |
+| Greedy | 1 | 6,126 | 0.094 | 85.53 | 6,126 | 6,126 |
+| Closing Blood | 2 | 4,593 | 1.051 | 8.72 | 2,155 and 2,438 | 2,155 and 2,438 |
+| Greedy | 2 | 5,134 | 0.210 | 39.39 | 3,202 and 1,932 | 2,797 and 2,337 |
+
+Without tracing, run closing Blood, greedy, greedy and closing
+Blood at each rate on the VPS. Each run lasted two seconds.
+All 380,641 tunnels had one completion record with 64 bytes each
+way. No errors or missed arrivals. To estimate work per thread,
+take the bytes written less eight per write. That removes eventfd
+writes and leaves one similar-sized record per tunnel. At saturation
+the smaller worker share was 49.5 and 49.9 % on greedy, 48.0 and
+49.1 % on closing Blood. At 600/s the shares were 35.7 and 29.1 %
+on greedy, 3.6 and 44.6 % on closing Blood.
+
+| Cores | Tunnels/s | Closing median ms | Greedy median ms | Closing p99 ms | Greedy p99 ms |
+| ---: | ---: | --- | --- | --- | --- |
+| 1 | 600 | 0.409, 0.419 | 0.400, 0.439 | 2.63, 1.81 | 1.32, 2.51 |
+| 1 | 3,000 | 0.251, 0.259 | 0.243, 0.258 | 3.32, 3.47 | 2.88, 6.47 |
+| 2 | 600 | 0.441, 0.445 | 0.394, 0.443 | 2.45, 3.10 | 1.97, 3.33 |
+| 2 | 3,000 | 0.254, 0.258 | 0.290, 0.252 | 2.60, 3.51 | 4.34, 5.42 |
+
+At saturation on one core closing Blood reached 15.2 and 18.2
+thousand tunnels/s. Greedy reached 17.6 twice. The upstream threads
+switched context 2.06 and 1.83 times per tunnel with closing Blood,
+1.24 and 1.34 with greedy. On two cores closing Blood reached 25.6
+and 24.2 thousand, greedy 19.8 and 23.0. The number of waits fell
+on both core counts. The rate on two cores warrants a closer look.
+The machine was shared and other checks ran during these trials.
+
+Repeat on two cores in six adjacent pairs of three seconds each,
+alternating which build ran first. All 876,753 tunnels completed
+with the correct byte counts. Greedy won three pairs and lost
+three. The median of its rate divided by closing Blood's was
+1.00, ranging from 0.70 to 1.21. Its smaller worker share ranged
+from 43.4 to 49.6 %. This settles neither the speed nor the cost
+of the handover.
+
+| Change | Size of the opportunity | Risk |
+| --- | --- | --- |
+| Accept until the listener empties or the turn limit is reached | 0.91 fewer waits per tunnel on one core | Medium. An extra empty accept at low rates and a longer turn during bursts |
+| Share a group with the next worker | Both workers owned half of each burst in this sample | Medium. Extra messages, contention and a delay until the last accept |
+| Cap each visit to a shared listener at eight, with no transfer | One worker could still take all 64 | Dropped. The limit did not guarantee a share |
+
+For scouting, build in the Blood directory on
+`compete/blood-ceiling-greedy` with the closing flags.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --pgo use=proxy.profdata -o "$out/greedy"
+```
+
+Race S2max and the three fixed rates on one and two cores against
+closing Blood, the repeated listener event, wave and Go. Look for
+a change in tails at 600 and 3,000/s. Watch the two-core rate in
+particular. Check S1bulk and S4 for delays to established clients.
+The first write after connect and the grouping of requests by
+direction remain separate questions.
+
+Greedy passed check, lint, 332 ordinary tests, nine KDC tests,
+19 native checks and 245 wire checks with one worker and again
+with two. FEAT-RULE-67 did not apply. P2 FEAT-AUTH-10 still has
+no native check. The profile covers all six loads, with three
+runs for S2 and one each for the rest. The compiler reported no
+stale functions. A rebuild from the saved profile matched the
+tested binary byte for byte. Live checks and judgement remain
+for the finalists.

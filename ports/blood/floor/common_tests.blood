@@ -49,3 +49,8 @@ test "floor relays put the same bytes on the wire as the ordinary writers" {
         }
     }
 }
+
+test "the descriptor batch covers a full group of exchanges" {
+    let batch = std.os.poll_batch(-1, 0)
+    assert batch.items.len() >= BATCH_MOST
+}
