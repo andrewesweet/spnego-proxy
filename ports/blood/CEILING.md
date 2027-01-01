@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -1317,8 +1317,14 @@ Require that no further request goes to that server socket. Allow a
 fresh connection. The test in [lane_tests.blood](lane_tests.blood)
 uses a real poller and a pair of local sockets to set this order
 without a sleep. It passed on Blood and quill. It failed on a copy
-of Blood that relied on its saved EOF flag. The comparison with Goose
-is from its source, without a run of that case against Goose.
+of Blood that relied on its saved EOF flag.
+
+I then checked both routes with two ordinary GETs and one worker.
+With the orderly close pending, the first connection carried both
+requests in three of three runs per route on Goose. It carried only
+the first in all runs on closing Blood, hush, wave, spring and
+share. With the connection still open, all six programs reused it
+on both routes.
 
 This is a proposed continuity rule. [STD-I3](../../lab/contract/catalogue.json)
 concerns which response bytes reach the client. A FIN alone carries
@@ -1519,3 +1525,191 @@ With a new trace field value on every request, dense, shapes and
 pages each completed 6,000 requests at 16 connections and 6,000 at
 512. No errors or missed arrivals. The focused release tests passed
 on all three. Live checks and judgement remain for the finalists.
+
+## Short tunnels at saturation, 1 January 2027
+
+In the comparison of the four languages, Go led at S2max. There
+were six blocks on one core and four on two. All rows were valid.
+On two cores the proxies used 81 to 85 % of the budget.
+
+| Thousands of tunnels/s | Blood | Go | Goose | Rust | Direct |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One core | 12.7 | 17.7 | 14.2 | 13.2 | 66 |
+| Two cores | 22.0 | 26.8 | 23.2 | 18.3 | 66 |
+
+On one core Blood needs 39 % more tunnels/s to catch Go. There is
+room beyond that. Splice and recycle reached 19.4 and 20.3 thousand
+in the earlier race. At 3,000 and 4,800 tunnels/s the medians were 0.438 and
+0.610 ms for Go and 0.488 and 0.676 ms for Blood. At 600/s Go used
+10 % more CPU. At 4,800/s they drew level. At saturation Go used
+29 % less per tunnel. On one busy core that largely restates the
+difference in throughput.
+
+### Who does what
+
+At `cf11a86c` the Go code lives at the root. For a plain CONNECT to
+a numeric upstream with a warm ticket, the paths look like this.
+
+| Step | Go | Closing Blood |
+| --- | --- | --- |
+| Accept | One goroutine keeps accepting until it must wait. It registers each client with the next loop in turn. | Each worker watches the listener. It accepts one client plus one per 64 events. |
+| Start | The loop notes all the events in a batch before handling any. It admits the new clients and dispatches events. | The worker visits each event in order. A new client waits for the next poll. |
+| Dial | The loop starts a non-blocking connect and tries the write straight away. It waits for writable if necessary. | The worker waits for the dial event. In whole and its descendants it first checks whether the socket is already writable. |
+| Reply | For a simple 200 the loop queues the reply with any early server bytes. It pumps up then down in the same visit. Other replies can go back to a goroutine. | The worker parses the reply and flushes both ways in that visit. The same worker handles other replies too. |
+| End | Each EOF leads to a shutdown of the other write side. A separate goroutine takes groups of finished tunnels after 5 ms and logs each. | The first EOF leads to a shutdown after pending output. Closing the client socket sends the last FIN. The worker logs the tunnel. Hush collects the lines in each turn. |
+
+### How much the workers group together
+
+On the VPS I used one core, 64 clients, four source addresses and 64
+bytes each way for two seconds with no rate limit. I used the generator
+and upstream at `512f8bdc`. I traced the proxy from start to exit with
+strace following its threads. Count successful accepts per wait of
+the tunnel loop, including waits with none. Go also used 0.070
+waits per tunnel in the runtime poller. The last column counts
+accepted client descriptors still open at waits with at least one.
+A client can start another exchange while its last tunnel finishes.
+
+| Build | Tunnels | Waits per tunnel | Events per wait | Accepts per wait | Open clients |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Go | 6,641 | 0.073 | 82.4 | 13.75 | 84.5 |
+| Closing Blood | 6,138 | 1.002 | 9.0 | 1.00 | 9.6 |
+| whole | 6,262 | 1.002 | 8.1 | 1.00 | 7.6 |
+| hush | 6,675 | 1.002 | 8.0 | 1.00 | 7.4 |
+| wave | 7,041 | 0.091 | 77.7 | 10.98 | 72.0 |
+| spring | 7,168 | 0.072 | 83.9 | 13.84 | 74.3 |
+| relay-single | 7,415 | 1.004 | 7.0 | 1.00 | 9.1 |
+| relay-wave | 8,343 | 0.081 | 75.1 | 12.41 | 77.0 |
+
+The busiest Go batch had 64 accepts between calls to the loop
+poller. That counts work in another goroutine during the same
+interval. Wave took at most 32 itself. The older loop usually
+left most clients waiting for acceptance.
+
+| Calls per tunnel | Go | Closing Blood | whole | hush | wave | spring |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| All threads including startup and exit | 30.12 | 31.26 | 31.22 | 28.11 | 26.43 | 26.37 |
+| accept4 including misses | 1.036 | 1.000 | 1.000 | 1.000 | 1.026 | 1.000 |
+| epoll_ctl | 2.08 | 4.00 | 3.01 | 2.05 | 2.02 | 2.02 |
+| poll for the dial | 0 | 0 | 0.99 | 0.99 | 0.99 | 0.99 |
+| setsockopt | 6.09 | 5.00 | 5.00 | 5.00 | 5.00 | 5.00 |
+| shutdown | 2 | 1 | 1 | 1 | 1 | 1 |
+| getrandom | 1 | 2 | 2 | 2 | 2 | 2 |
+| Log writes, about | 1 | 1 | 1 | 0.86 | 0.08 | 0.07 |
+
+The normal path has six socket reads, including two ends, and
+four sends. Go uses write for both socket and log. It makes one
+more keepalive setting. Its total includes 2.31 ppoll calls
+per tunnel across threads. Tracing itself slows progress and
+changes what runs together. These counts suggest a way to group
+work. They cannot establish a saving in total CPU.
+
+Repeat without tracing in fresh private networks. The TCP counters
+gave 20.00 segments per tunnel at saturation for Go, Blood, whole,
+hush and wave. There were no retransmits. At 600/s Go and Blood
+both gave 20.03, including the small fixed startup cost. At
+4,800/s both gave 20.00. The proxy threads together switched
+context 8.07 and 5.93 times per tunnel at 600/s, 4.79 and 4.62 at
+4,800/s and 0.037 and 0.047 at saturation. This includes switches
+away from the CPU while runnable. A wait call need not sleep.
+
+Two more passes at saturation, the second in reverse order, gave
+these rates on the VPS. Each run lasted two seconds. There were
+no errors, missed arrivals or retransmits. Both relays came from
+the wave branch. Relay-single is the splice entry. The shared
+host changed speed too much to settle the order.
+
+| Thousands of tunnels/s | First | Second |
+| --- | ---: | ---: |
+| Go | 18.8 | 18.5 |
+| Closing Blood | 20.1 | 15.2 |
+| hush | 17.1 | 16.2 |
+| wave | 20.9 | 16.7 |
+| spring | 20.8 | 19.9 |
+| relay-single | 22.3 | 19.9 |
+| relay-wave | 19.3 | 19.1 |
+
+The drop in log writes held without tracing. From the process
+counters, hush wrote 0.49 times per tunnel on both passes. Wave
+and spring wrote 0.09 to 0.11 times. The upstream threads switched
+context 2.21 to 2.27 times per tunnel with hush and 1.31 to 1.79
+with wave and spring.
+
+### Small requests beside bulk transfers
+
+On one laptop core the p99 in S1bulk was 12.4 ms on Blood, against
+6.6 on Go, 7.1 on Rust and 7.2 on Goose. Two copies of Blood gave
+12.4 and 14.2 ms. Check the concurrent direct requests and the
+bulk rate before attributing the difference to the order of work.
+
+A plain Blood tunnel can read up to 64 KiB by copying or 1 MiB
+through a pipe in each direction per turn. The loop gives each
+ready event one visit. A write of data held over from a previous
+turn can also finish. In Go the loop can read four times in each
+direction each time it pumps the tunnel. It can visit the same
+tunnel again before the next wait.
+
+To see the actual amounts, trace only splice and the waits on
+one core of the VPS. Offer 3,000 small requests/s and 750 direct
+requests/s beside four downloads. Sum the bytes from the four
+upstream sockets into pipes between successive waits of the
+tunnel loop. Count only turns that moved some of those bytes.
+The trace changes the timing and the number of sockets ready.
+
+| Build | Busy turns | Mean KiB per busy turn | Largest turn, MiB | Most from one socket in a turn, MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Go | 1,092 | 15,925 | 28 | 8 |
+| whole | 3,937 | 4,041 | 4 | 1 |
+| share | 11,643 | 839 | 1 | 1 |
+
+Go moved more between waits here. A smaller allowance in Blood
+can still help. In share, divide 1 MiB by the number of events
+returned. Allow each ready tunnel direction at least 64 KiB.
+This limits reads into pipes. The worker visits every event as
+before, including a write that can proceed again. Above 16 events
+the sum may exceed 1 MiB. No socket has to wait for a fresh edge.
+
+Repeat without tracing at 16,000 requests/s with 64 connections
+and 4,000/s direct on 16. The four downloads ran alongside both.
+Each two-second run completed 40,000 requests and all four flows.
+The order in the table is the order of the runs.
+
+| Build | Median ms | p99 ms | Direct p99 ms | Bulk GiB/s |
+| --- | ---: | ---: | ---: | ---: |
+| share | 0.343 | 1.47 | 1.71 | 9.63 |
+| whole | 1.274 | 2.68 | 1.99 | 10.37 |
+| whole | 1.528 | 6.96 | 5.19 | 9.51 |
+| share | 0.349 | 2.60 | 2.37 | 9.78 |
+
+The median moved far enough to warrant a race. The direct p99
+varied too widely to tell what the proxy added at the tail.
+
+### What to race next
+
+| Comparison | Change and opportunity | Risk |
+| --- | --- | --- |
+| share `8ead6931` against whole `02594962` | Give busy tunnels smaller reads. The small median fell in both orders. | Medium. More calls per GiB can cost bulk rate. |
+| wave `1c40638a` against hush `b592aad6` | With four or more events accept up to 32 clients on one worker or eight on a shared listener. About eleven times as many accepts per wait. | Medium. A burst can delay other visits or go to one worker. |
+| spring `3e50aaa7` against wave | Watch the newly admitted client and read once before the next wait. About fourteen accepts per wait. | Medium. An empty socket costs a read. Setup work can hold the loop longer. |
+| relay-wave against relay-single | The same accept rule on the splice relay, with one accept as the control. About twelve times as many accepts per wait. | Low as a private control. Both omit the duties listed above. |
+
+Measure S2max and all three S2 rates on one and two cores. Include
+Go in the same blocks. Check S1bulk against S1light with the direct
+latency and bulk rate, then S4 both ways. Build in each branch's
+Blood directory. The two relays use the wave branch and a private
+network with trusted peers.
+
+```sh
+export BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20
+blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+blood build proxy.floor.splice.main -o "$out/relay-single"
+blood build proxy.floor.wave.main -o "$out/relay-wave"
+```
+
+Wave passed 336 ordinary tests, spring 337 and share 332. Each
+passed check, lint, nine KDC tests, 19 native checks and all 245
+wire checks on one worker and again on two. FEAT-RULE-67 did
+not apply. P2 FEAT-AUTH-10 still has no native check. Each saved
+profile covers all six loads. S2 contributed two runs on spring
+and share and one on wave. Each rebuild matched the tested file
+byte for byte with no stale functions. These are scouting builds.
+Live checks and judgement remain for the finalists.
