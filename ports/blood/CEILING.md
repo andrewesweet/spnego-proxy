@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -1277,3 +1277,131 @@ branch the lab's native command passed 19 checks, marked FEAT-RULE-67
 inapplicable and left P2 FEAT-AUTH-10 uncovered. The native command
 uses the build lines in the lab catalogue. Live checks and judging
 remain for the final designs.
+
+## What the counts on Bravo change
+
+On [Bravo](../../docs/plans/port-comparison/kernel-side.md) the cost of
+a tunnel falls from 599,000 cycles in Blood to 564,000 in whole. Goose
+takes 557,000 and the trained relay takes 486,000. Of the 78,000 cycles
+between whole and the trained relay, about 40,000 are in the program.
+Try both the log writer and the watch on a half-closed socket. Keep
+the three keepalive options. The relays omit them.
+
+At 3,000 requests/s the trained relay and Goose take 154,000 and
+155,000 cycles. Whole takes 163,000. At 512 busy connections the
+kernel misses the last-level cache 302 times per request with hot,
+245 with whole and 210 with splice. The program misses 37, 36 and 8
+times. These counts do not identify the cause. The difference in
+cycles between hot and splice on Bravo is only 2.3 %. On the laptop,
+adding a poll to splice cost 4 % of throughput at 512 connections.
+Writing 30 private lines per connection cost 10 % there and about
+2 % at 16 connections. These were separate controls. Their costs
+need not add up. Try reducing the working set first.
+
+### An orderly close between requests
+
+Keep the check after reading the next head. In Goose,
+[the worker](../goose/src/events.goose) advances its turn after a wait
+and steps each connection as it visits its event. After a short plain
+read, [doubt](../goose/src/net.goose) asks again in the same turn.
+On a later turn [fits](../goose/src/exchange.goose) can use the
+saved state until the worker has seen the server event. A later turn
+alone does not show that the socket is still open. Blood's check is
+also a snapshot. It says nothing about a close after the check.
+
+A case for the contract, on both routes, is a normal idle timeout.
+Use a persistent client and short complete answers. The next client
+event is already with the worker when the server finishes its write
+side. The kernel reports EOF before the worker handles the request.
+Require that no further request goes to that server socket. Allow a
+fresh connection. The test in [lane_tests.blood](lane_tests.blood)
+uses a real poller and a pair of local sockets to set this order
+without a sleep. It passed on Blood and quill. It failed on a copy
+of Blood that relied on its saved EOF flag. The comparison with Goose
+is from its source, without a run of that case against Goose.
+
+This is a proposed continuity rule. [STD-I3](../../lab/contract/catalogue.json)
+concerns which response bytes reach the client. A FIN alone carries
+none. Keep the two verdicts separate. The cost of the later check
+on Bravo at 512 connections was 1.3 % of cycles in hot and 2.6 % in
+Blood. Neither figure measures its effect on the laptop.
+
+### Tunnel calls under tracing
+
+Quill at `d3a22e3b` starts with ledger. It writes the completed lines
+straight from the buffer. Ignoring SIGPIPE is checked at startup.
+Other log messages keep the signal guard. Flush before waiting for
+tunnels from another worker on a poller failure. The old version
+failed that test. There can still be one unwritten batch per worker
+if the process crashes. Each of quill and hush completed 1,100 tunnels
+with two workers after the reader of the log pipe had exited. Both
+then drained and exited normally.
+
+Hush at `b592aad6` gives the other end of the tunnel one more turn.
+The worker still has to read zero. On the first repeat of that event,
+if there is nothing to write, remember the repeat. A further report
+switches to an edge watch. Errors and writes still get service.
+The test failed on quill at the first repeat. It also checks for
+sleep and delivery of a later reply.
+
+On the VPS trace a single worker for two seconds with 64 bytes each
+way. Count only changes of an existing watch in the MOD columns.
+Each tunnel needs two registrations too. All six runs had one record
+per success with both byte counts right. No errors or missed arrivals.
+
+| Tunnels/s | Build | MOD per tunnel | Waits per tunnel | Total log writes | Times SIGPIPE blocked |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 150 | ledger | 1.00 | 8.05 | 303 | 303 |
+| 150 | quill | 1.00 | 7.68 | 295 | 3 |
+| 150 | hush | 0.78 | 8.05 | 303 | 3 |
+| 3,000 | ledger | 1.00 | 1.39 | 3,422 | 3,422 |
+| 3,000 | quill | 1.00 | 1.28 | 4,290 | 3 |
+| 3,000 | hush | 0.31 | 1.15 | 2,426 | 3 |
+
+The last two columns include startup and exit. Tracing changes when
+the other end gets to run. The same Callgrind count as above at 150/s
+gave 67,186 program instructions for ledger, 63,712 for quill and
+62,082 for hush. Judge by S2max and latency. A peer that takes longer
+to finish can cost hush one more wait.
+
+### Where a short exchange lives
+
+Dense at `b1f64b33` puts each active pair, timer and two patterns in
+one 704-byte row. Both descriptors, both serials, the clock and the
+counters fit in the first 64 bytes. The next lines hold the direction,
+body length, pattern lengths, up to ten pieces and 544 bytes of text.
+A larger pair uses the ordinary session. A change of deadline needs
+no visit to the session. Copy the queued time back on leaving. The
+timer test failed when that copy was left out.
+
+Shapes at `f0e3e8ef` keeps the two sets of lengths and offsets once per distinct
+layout in the worker. Compare the entire layout on entry. Count the
+owners and reuse an entry only when none are left. At 64 active
+layouts, new ones stay in the ordinary session. A worker also stores
+one copy of its own HTTP/1.1 Via line. Every fixed byte of input still
+has to match this client's own pattern. No field value from either
+peer enters the table. The two-client test checks sharing as well as
+different values, bodies and a change of layout. It failed when the
+lookup was disabled.
+
+For a separate count on the VPS, record the lengths when the first
+slot enters a run. At 16 connections send 1,000/s for one second.
+At 512 send 3,000/s for two seconds. Each had two layouts in that
+slot, first one gap and then two. No missed arrivals or errors.
+Count the distinct 64-byte lines containing the fields and text
+read or written across a request and its answer. The lines are the
+footprint of the private row. They exclude shared storage, speculative
+loads, the stack and all kernel work.
+
+| Row | Bytes before text | Request text | Reply text, first then second | Private lines, first then second | Pages of 4 KiB |
+| --- | ---: | ---: | ---: | ---: | --- |
+| dense | 156 | 158 | 336, 206 | 11, 9 | 1 or 2 |
+| shapes | 70 | 126 | 304, 174 | 8, 6 | 1 or 2 |
+
+A full 512-row array spans 352 KiB in dense and 320 KiB in shapes,
+or 88 and 80 pages plus up to one page for the starting offset.
+Both still use the worker's event list, scratch input, scratch
+output, date, limits and stop flag. Shapes also reads a shared
+layout and Via. The timer heap sees a push only for an earlier
+wake. A miss, a partial send, a signal or a real timeout still
+takes the session back.
