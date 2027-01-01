@@ -2428,3 +2428,29 @@ The test with two compact clients changes the path and body on each exchange.
 One client returns to the ordinary session for a new field while the other keeps
 its compact run. The test failed separately with a wrong choice of pattern and
 with a substituted body. It passed again when each change was undone.
+
+## Ceiling experiment, 1 January 2027, groups of ready connections
+
+The worker collects at most sixteen ready sockets, one per compact connection.
+It reads them, then fits the heads, sends the outputs and settles the results
+in separate passes. It never waits to fill a group. An ordinary event, including
+a second event for the same pair, ends the group before dispatch. So does
+the end of the ready list.
+
+The patterns stay on their own connection. Each row has its own input and output
+range. No row holds a view across a growth of the output. The check of an idle
+server still takes place just before each request. When a row leaves the group
+early, the session gets the input or the unsent tail and resumes with its own
+clock and counts. A test drives 33 clients and splits one answer. A second test
+ends the server connection between the read and the send.
+
+Build both the instrumented proxy and its consumer with `--lto full`.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```
+
+The separate buffers for sixteen rows caused frequent data cache misses.
+Here the next read starts at the end of the last one. Reserve space for
+sixteen full reads at the worker. Use one growing buffer for output, with
+a start and an end for each result. Clear both ranges at the next group.
