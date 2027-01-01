@@ -2746,3 +2746,10 @@ With the previous rule the test found three bytes on the
 accepting worker before the next turn. It now finds none.
 Both workers have all eight bytes after the second write.
 A separate test keeps the early read on a sole worker.
+
+Give 17 waiting clients one more turn without a worker
+wake. Check the marks on both sides of a listener or wake
+inside the group. In a separate trace of the test the turn
+used one poll of 16 sockets. Removing the call in dispatch
+removed this poll. The individual checks still let the
+functional test pass.

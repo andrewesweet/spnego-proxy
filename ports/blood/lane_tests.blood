@@ -2551,8 +2551,9 @@ test "the idle check sees a close after the wait and before the first send" {
             p.one.slots[i].session.phase = .Head
             p.one.serve(p.hub, i, 0)
         }
-        for _ in 0..3 {
+        for n in 0..4 {
             for i in 0..17 { say(mut p.clients[i], GET_ONE) }
+            if n == 3 { assert (try p.one.turn(p.hub, mut p.ready)).is_ok() }
             p.go_on()
             for i in 0..17 {
                 assert read_wire(mut p.servers[i])
@@ -2568,13 +2569,14 @@ test "the idle check sees a close after the wait and before the first send" {
         while read_wire(mut p.clients[late]) {}
         p.clients[late].rx.clear()
         let last = p.ready[16].token.raw & ((1 << SLOT_BITS) - 1)
-        let saved = p.ready[0].token.raw
+        let saved = p.ready[7].token.raw
+        let early = p.ready[6].token.raw & ((1 << SLOT_BITS) - 1)
         for token in [LISTENER, WAKE] {
-            p.ready[0].token.raw = token
+            p.ready[7].token.raw = token
             p.one.runs.check_idle(p.ready, 0)
-            assert !p.one.runs.pairs[late].quiet
+            assert p.one.runs.pairs[early].quiet && !p.one.runs.pairs[late].quiet
         }
-        p.ready[0].token.raw = saved
+        p.ready[7].token.raw = saved
         p.servers[closed].finish = true
         assert flush(mut p.servers[closed])
         p.one.runs.check_idle(p.ready, 0)
