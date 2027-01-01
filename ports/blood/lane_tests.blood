@@ -2145,3 +2145,32 @@ test "a dial that nobody answers is refused" {
         r.end()
     }
 }
+
+test "a stalled tunnel keeps its own tail when the next tunnel borrows the buffer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(2)?
+        assert Sockets.set_int(p.one.slots[0].session.server.fd, SOL_SOCKET, SO_SNDBUF, IntOption { value: 4096 }, 4) == 0
+        let body = pattern(32_768)
+        p.clients[0].tx.push_bytes(body.view_of())
+        let _ = flush(mut p.clients[0])
+        assert p.clients[0].waiting() == 0
+        let up = p.one.slots[0].session.client.serial
+        assert p.one.stream(p.hub, 0, up, 0)
+        let held = p.one.slots[0].session.server.waiting()
+        assert held > 0 && held + p.one.slots[0].session.server.passed == body.len()
+
+        p.servers[1].tx.resize(body.len(), 'z')
+        let _ = flush(mut p.servers[1])
+        let down = p.one.slots[1].session.server.serial
+        assert p.one.stream(p.hub, 1, down, 0)
+        assert p.one.slots[1].session.client.passed == body.len()
+        for _ in 0..32 {
+            while read_wire(mut p.servers[0]) {}
+            if p.servers[0].rx.len() == body.len() { break }
+            p.go_on()
+        }
+        assert p.servers[0].rx.view_of() == body.view_of()
+        assert p.one.slots[0].session.server.passed == body.len()
+        p.end()
+    }
+}
