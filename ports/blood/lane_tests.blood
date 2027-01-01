@@ -942,6 +942,7 @@ test "a client that is quiet stays watched, and one that sends too early does no
             r.go_on()
         }
         assert r.l.slots[0].session.phase is .Head
+        r.l.resume(0)
         assert r.l.slots[0].session.work[0].served == 5
         close_wire(far)
         r.end()
@@ -2142,6 +2143,65 @@ test "a dial that nobody answers is refused" {
         r.go_on()
         let _ = read_wire(mut r.client)
         assert (r.client.rx.to_str() ?? "").contains("error=connection_refused")
+        r.end()
+    }
+}
+
+test "repeated exchanges keep each new path and body and resume on a split answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        r.hub.config.read_timeout = Timeout.of(9 * SECOND)
+        r.hub.config.response_timeout = Timeout.of(2 * SECOND)
+        for i in 0..6 {
+            let path = "/page/$i"
+            say(mut r.client, "GET http://a.example$path HTTP/1.1\r\nHost: a.example\r\n\r\n")
+            r.go_on()
+            let _ = read_wire(mut far)
+            assert (far.rx.to_str() ?? "").starts_with("GET http://a.example$path HTTP/1.1\r\n")
+            far.rx.clear()
+            assert r.l.due_of(r.hub, 0) == 2 * SECOND
+            if i == 4 { assert r.l.runs.pairs[0].waiting && r.l.runs.pairs[0].count > 0 }
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+            if i == 5 {
+                say(mut far, "${head}v")
+                r.go_on()
+                say(mut far, "=$i")
+            } else { say(mut far, "${head}v=$i") }
+            r.go_on()
+            let _ = read_wire(mut r.client)
+            assert (r.client.rx.to_str() ?? "").ends_with("\r\n\r\nv=$i")
+            r.client.rx.clear()
+            assert r.l.due_of(r.hub, 0) == 9 * SECOND
+        }
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "the compact loop checks the server again before each request" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        for _ in 0..3 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            let _ = read_wire(mut far)
+            far.rx.clear()
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            r.go_on()
+        }
+        let serial = r.l.slots[0].session.client.serial
+        assert r.l.runs.pairs[0].client >= 0
+        far.finish = true
+        assert flush(mut far)
+        say(mut r.client, GET_ONE)
+        let step = r.l.runs.pairs[0].step(r.l.slots[0].session.work[0], serial, 1, mut r.l.runs.input, mut r.l.runs.output, mut r.l.runs.date)
+        assert step is .Input(n) && n == GET_ONE.len()
+        assert !r.l.runs.pairs[0].waiting
+        close_wire(far)
         r.end()
     }
 }

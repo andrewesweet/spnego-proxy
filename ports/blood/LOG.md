@@ -2377,3 +2377,24 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## Ceiling experiment, 1 January 2027, compact runs
+
+The worker keeps the last checked patterns with their own connection. A small record in a
+second table holds the descriptors, serials, direction, time and counts. Each whole request
+and answer uses the ordinary pattern matcher. The worker checks every gap, supplies a new
+Date where needed and copies the body that came with this answer. On a partial transfer,
+a change of shape, another event, a timeout or shutdown, the ordinary session takes over
+with the time, byte counts and outstanding request in the record. The original slot and its
+place remain live throughout. No connection borrows another one's head or token.
+
+STD-I3 protects the next exchange from a stale server connection. On a plain socket the loop
+asks poll with zero timeout just before sending. It asks for readable, priority and read-end
+events. Errors and hang-ups count too. Any event or uncertainty hands the request to the
+ordinary path with its fresh check. This path uses no TLS socket and does not change the
+receive low-water mark. The test `the compact loop checks the server again before each request`
+failed when the loop ignored the readiness result, and passed with the check restored.
+
+This is a scouting build. Compare 64 and 512 clients, changing fields and S7. The test for
+a quiet client brings the session up to date before inspecting its count. The new split-answer
+test checks both deadlines and a return from a run with changing paths and bodies.
