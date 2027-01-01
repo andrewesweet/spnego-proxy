@@ -201,7 +201,9 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   so the p99 of a piece is about its second slowest answer.
 - **The pauses have a table of their own.** It counts the pieces with an answer slower than 20 ms, and in how many of them a clock stood still
   too. For that a thread on each CPU of the proxy and of the lab sleeps for 2 ms again and again and notes when it wakes 5 ms or more
-  too late. If no clock stood still, look at the proxy. Each row has the pieces in `latency_windows` and the clocks in `clock_gaps`.
+  too late. A busy proxy alone delays the clock on its CPU by up to 10 ms, so the table counts only 10 ms and more, and it also counts the
+  pieces without a slow answer. Clocks that are late much more often in the slow pieces mean that the machine stood still. If not, look at the
+  proxy. Each row has the pieces in `latency_windows` and the clocks in `clock_gaps`.
 - **`-direct` adds the same exchange without a proxy,** as an entry called `direct` that runs in every block. The generator then sends the
   token itself. The report subtracts its percentiles from those of each program and calls the rest the part of the proxy.
   That is a difference of two percentiles, and not the percentile of a difference. For S1max and S2max it shows

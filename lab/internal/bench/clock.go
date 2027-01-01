@@ -18,6 +18,8 @@ const (
 	clockNap = 2 * time.Millisecond
 	// The scheduler may let another thread run for a few milliseconds first. Longer than this, the CPU was away.
 	clockGapMin = 5 * time.Millisecond
+	// A busy proxy alone makes the clock on its CPU up to 10 ms late.
+	clockStill = 10 * time.Millisecond
 )
 
 // clockGap is a time in which a CPU did not wake a thread that was due. It counts from the start of the load.
@@ -127,28 +129,38 @@ func steady(windows []load.Window, of func(load.Window) float64) float64 {
 	return median
 }
 
-// pausesOf counts the windows with an answer slower than 20 ms, and those of them in which a clock stood still too.
-func pausesOf(row Row) (windows, slow, clock int) {
+type pauses struct{ windows, slow, clock, calmClock int }
+
+// pausesOf counts the windows with an answer slower than 20 ms, and the windows in which a clock stood still, with and without one.
+func pausesOf(row Row) (p pauses) {
 	length := ms(load.TailWindow)
 	for i, w := range row.Windows {
 		if w.N == 0 {
 			continue
 		}
-		windows++
-		if w.Over20 == 0 {
-			continue
-		}
-		slow++
+		p.windows++
 		from := float64(i) * length
-		if slices.ContainsFunc(row.ClockGaps, func(g clockGap) bool { return g.StartMs < from+length+w.Max/1000 && g.StartMs+g.Ms > from }) {
-			clock++
+		late := slices.ContainsFunc(row.ClockGaps, func(g clockGap) bool {
+			return g.Ms >= ms(clockStill) && g.StartMs < from+length+w.Max/1000 && g.StartMs+g.Ms > from
+		})
+		switch {
+		case w.Over20 > 0:
+			p.slow++
+			if late {
+				p.clock++
+			}
+		case late:
+			p.calmClock++
 		}
 	}
-	return windows, slow, clock
+	return p
 }
 
 func renderPauses(b *strings.Builder, sc string, opts Options, rows []Row) {
-	type sum struct{ windows, slow, clock, runs, hit int }
+	type sum struct {
+		pauses
+		runs, hit int
+	}
 	seen := map[string]*sum{}
 	for _, row := range rows {
 		if row.Scenario != sc || !row.Valid || row.Discarded || !row.ClockWatched || len(row.Windows) == 0 {
@@ -159,9 +171,9 @@ func renderPauses(b *strings.Builder, sc string, opts Options, rows []Row) {
 			s = &sum{}
 			seen[row.Contestant] = s
 		}
-		windows, slow, clock := pausesOf(row)
-		s.windows, s.slow, s.clock, s.runs = s.windows+windows, s.slow+slow, s.clock+clock, s.runs+1
-		if slow > 0 {
+		p := pausesOf(row)
+		s.windows, s.slow, s.clock, s.calmClock, s.runs = s.windows+p.windows, s.slow+p.slow, s.clock+p.clock, s.calmClock+p.calmClock, s.runs+1
+		if p.slow > 0 {
 			s.hit++
 		}
 	}
@@ -169,11 +181,11 @@ func renderPauses(b *strings.Builder, sc string, opts Options, rows []Row) {
 		return
 	}
 	fmt.Fprintf(b, "### %s, pauses\n\nThe steady percentiles are the median over pieces of %d ms, so a single pause does not move them. This table counts the pieces with an answer slower than 20 ms. ", sc, load.TailWindow.Milliseconds())
-	fmt.Fprintf(b, "\"Clock too\" are those in which a CPU of the lab or of the proxy also woke a sleeping thread %d ms or more too late. That is not the work of the proxy.\n\n", clockGapMin.Milliseconds())
-	b.WriteString("| Program | Runs | Runs with a pause | Pieces | Slow pieces | Clock too |\n|---|---:|---:|---:|---:|---:|\n")
+	fmt.Fprintf(b, "A clock is late if a CPU of the lab or of the proxy woke a sleeping thread %d ms or more too late. Where that is much more frequent in the slow pieces than in the others, the machine stood still and not the proxy.\n\n", clockStill.Milliseconds())
+	b.WriteString("| Program | Runs | Runs with a pause | Pieces | Slow pieces | Clock late in them | Clock late in the others |\n|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, c := range opts.Contestants {
 		if s := seen[c.Name]; s != nil {
-			fmt.Fprintf(b, "| %s | %d | %d | %d | %d | %d |\n", c.Name, s.runs, s.hit, s.windows, s.slow, s.clock)
+			fmt.Fprintf(b, "| %s | %d | %d | %d | %d | %d | %d |\n", c.Name, s.runs, s.hit, s.windows, s.slow, s.clock, s.calmClock)
 		}
 	}
 	b.WriteString("\n")

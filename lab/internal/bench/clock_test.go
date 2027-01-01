@@ -44,7 +44,7 @@ func TestAPauseDoesNotMoveTheSteadyTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"| a | 8 | 4 | 160 | 4 | 1 |", "| b | 8 | 0 | 160 | 0 | 0 |", "| steady_p99_ms | a/b | 8 | 0.750"} {
+	for _, want := range []string{"| a | 8 | 4 | 160 | 4 | 1 | 0 |", "| b | 8 | 0 | 160 | 0 | 0 | 0 |", "| steady_p99_ms | a/b | 8 | 0.750"} {
 		if !strings.Contains(report, want) {
 			t.Errorf("the report lacks %q:\n%s", want, report)
 		}
@@ -112,5 +112,13 @@ func TestClockThreadsLiveOnWithTheirCPUs(t *testing.T) {
 		if got, err := parseCPUs(after[dir]); err != nil || !slices.Equal(got, allowed) {
 			t.Errorf("thread %s had the CPUs %s and has %q now, not %v", filepath.Base(dir), during[dir], after[dir], allowed)
 		}
+	}
+}
+
+func TestClocksAreCountedWithAndWithoutAPause(t *testing.T) {
+	row := pausedRow(0, "a", 0.9, true, false)
+	row.ClockGaps = []clockGap{{CPU: 2, StartMs: 800, Ms: 9}, {CPU: 2, StartMs: 2600, Ms: 10}, {CPU: 2, StartMs: 3100, Ms: 9}}
+	if got, want := pausesOf(row), (pauses{windows: 20, slow: 1, calmClock: 1}); got != want {
+		t.Errorf("%+v, want %+v", got, want)
 	}
 }
