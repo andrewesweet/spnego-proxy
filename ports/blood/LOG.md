@@ -2565,3 +2565,21 @@ to the wire. A worker that takes over sets a fresh watch.
 The new test failed on quill at the first repeat. It checks both
 ends finishing and a late reply after one end finishes. In the
 latter case the poller must fall quiet before the reply.
+
+## 1 January 2027, combine dense storage and hush
+
+The fourth laptop race could not separate dense, shapes and
+pages. The last two both add work to dense. Use dense alone.
+Use the worker buffer for the log. Defer a change to the watch
+on a finished tunnel end for one turn as in hush. Keep the
+other parts of blend, including the individual socket check.
+
+The spare pipes on blend can rise in successive quiet periods.
+Each worker lends at most 64 pipes and saves at most eight
+empty ones. On the first turn that ends with no clients,
+return all the spares to the system. This releases their
+descriptors even if the worker has no more work. It may have
+to open a pipe again for the next large transfer. In the bulk
+transfer test one spare remained after the last client left
+before the change. Now there are none. While the other half
+of the tunnel is still open the spare is still available.
