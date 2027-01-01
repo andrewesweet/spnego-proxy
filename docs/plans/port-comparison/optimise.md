@@ -8,6 +8,7 @@ are the same for all three threads. Round two has a first part of its own, witho
 [results](results-round-six.md), [ideas](ideas-round-six.md). The last exchange of these three and both rounds of
 Goose are finished too: [results](results-last-exchange.md). The four then ran [one race together](results-before-closing-round.md). One
 [closing round](closing-round.md) for all four followed, with the shared ideas only: [results](results-closing-round.md).
+After it, Blood looks for the [best design](blood-ceiling.md), under rules of its own.
 
 ## When a thread stops
 
