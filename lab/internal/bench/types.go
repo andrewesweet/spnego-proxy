@@ -27,6 +27,7 @@ type Options struct {
 	Unlocked bool
 
 	Root         string
+	HelperTree   string // where the generator and the upstream come from, if not from the revision of the lab
 	WorkDir      string
 	LoadgenBin   string
 	UpstreamdBin string

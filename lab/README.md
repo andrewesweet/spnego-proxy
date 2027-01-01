@@ -9,8 +9,8 @@ go run ./cmd/lab conform  -c go            # contract check, exit 1 on any faile
 go run ./cmd/lab conform  -c rust -slice b # only the required rules due by build slice b
 go run ./cmd/lab conform  -c go -workers 1 # one worker thread, as in the races on one core; the default is 2
 go run ./cmd/lab native   -c go            # each language's own tests for rules not seen on the wire
-go run ./cmd/lab bench    -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
-go run ./cmd/lab bench    -c go -scenarios S3,S6,S7 -blocks 2 -quick
+go run -buildvcs=true ./cmd/lab bench -c go,rust,blood -scenarios S1,S1max,S2 -blocks 6
+go run -buildvcs=true ./cmd/lab bench -c go -scenarios S3,S6,S7 -blocks 2 -quick
 go run ./cmd/lab build    -c go,rust,blood
 go run ./cmd/lab mutants                   # broken Go builds the contract must catch
 go run ./cmd/lab referee                   # judges the contract cases by a reference proxy
@@ -317,8 +317,11 @@ headlines and never certifies the whole round or its conformance checks.
   and hashes of the workload, the binaries, the generator and the upstream.
 - `git_revision` in a row is the revision that the lab program was built from, not the one of the checkout beside it.
   A build with local changes adds `+dirty` and the start of the program's SHA-256. A build without a revision, such as
-  `go run`, has only the SHA-256. The generator and the upstream are built from the checkout at each run, so
+  `go run` without `-buildvcs=true`, has only the SHA-256. The generator and the upstream are built from the checkout at each run, so
   sessions of one lab program can be pooled only if these two files are equal too. Older sessions did not record them.
+- `lab bench` refuses to start if that checkout is at another revision than the lab program, or has changes under `lab/`, and names both.
+  `-other-tree` allows it for development. `git_revision` of every row then names the checkout too, and such a session cannot be pooled
+  with an ordinary one. A lab program that was itself built with local changes still starts at the same revision. Its rows say `+dirty`.
 - Sessions within a profile must agree on revision, budget, binaries, mode, delay, workload and offered
   rates (within 1%, except S7). Separate profiles can use different budgets,
   workloads, delays and rates. For older results
