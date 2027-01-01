@@ -2428,3 +2428,14 @@ The test with two compact clients changes the path and body on each exchange.
 One client returns to the ordinary session for a new field while the other keeps
 its compact run. The test failed separately with a wrong choice of pattern and
 with a substituted body. It passed again when each change was undone.
+
+## Ceiling experiment, 1 January 2027, one compilation unit
+
+Give the linker the whole Blood program with `--lto full`. Use the same flag
+both times when collecting the profile and building the proxy. The loads
+and the checks are those of the combined design. The ordinary profile loses
+counts when the compiler changes the boundaries of functions.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```
