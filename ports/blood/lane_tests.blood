@@ -2196,12 +2196,12 @@ test "the compact loop checks the server again before each request" {
         assert r.l.runs.pairs[0].client >= 0
         say(mut r.client, GET_ONE)
         let f = Frame {}
-        f.take(0, r.l.runs.pairs[0])
-        f.shape(r.l.slots[0].session.work[0], 0, mut r.l.runs.date)
+        f.take(0, r.l.runs.pairs[0], 0, mut r.l.runs.input)
+        f.shape(r.l.slots[0].session.work[0], 0, mut r.l.runs.date, r.l.runs.input, mut r.l.runs.output)
         assert f.step is .Ready
         far.finish = true
         assert flush(mut far)
-        f.issue(mut r.l.runs.pairs[0], 1)
+        f.issue(mut r.l.runs.pairs[0], 1, r.l.runs.output)
         assert f.step is .Input && f.n == GET_ONE.len()
         assert !r.l.runs.pairs[0].waiting
         close_wire(far)

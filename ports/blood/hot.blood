@@ -20,6 +20,9 @@ struct Runs {
     pairs: Vec<Run> = []
     rows: Vec<Frame> = []
     used: u64 = 0
+    end: u64 = 0
+    input: std.bytes.Bytes = std.bytes.Bytes.zeroed(GROUP_ROOM)
+    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
     date: DateText = DateText {}
 }
 
@@ -68,6 +71,7 @@ fn Session.restore(mut s: Session, r: Run) {
 }
 
 const WIDTH: u64 = 16
+const GROUP_ROOM: u64 = WIDTH * HEAD_READ
 const POLLPRI: i16 = 2
 const POLLRDHUP: i16 = 0x2000
 
@@ -88,54 +92,57 @@ struct Frame {
     reply: bool = false
     step: Step = .Ignore
     n: u64 = 0
-    input: std.bytes.Bytes = std.bytes.Bytes.zeroed(HEAD_READ)
-    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(HEAD_READ)
+    start: u64 = 0
+    out: u64 = 0
+    limit: u64 = 0
 }
 
-fn Frame.take(mut f: Frame, i: u64, r: Run) needs { Sockets } {
+fn Frame.take(mut f: Frame, i: u64, r: Run, at: u64, mut input: std.bytes.Bytes) needs { Sockets } {
     f.slot = i
+    f.start = at
     f.reply = r.waiting
     f.n = 0
-    f.step = match try Sockets.read(if f.reply { r.server } else { r.client }, mut f.input.slice_mut(0, HEAD_READ)) {
+    f.step = match try Sockets.read(if f.reply { r.server } else { r.client }, mut input.slice_mut(at, at + HEAD_READ)) {
         .Ok(n) => { f.n = n.to_u64(); .Input },
         .Err(e) => if e.code == EAGAIN || e.code == EINTR { .Ignore } else { .Failed },
     }
 }
 
-fn Frame.shape(mut f: Frame, w: Work, body: u64, mut date: DateText) needs { std.sys.Clock } {
+fn Frame.shape(mut f: Frame, w: Work, body: u64, mut date: DateText, input: std.bytes.Bytes, mut output: std.bytes.Bytes) needs { std.sys.Clock } {
     if f.n == 0 { return }
-    f.output.clear()
+    f.out = output.len()
     if f.reply {
         let .Some(rep) = w.seen else { return }
-        let head = rep.view().pattern.fit(f.input.view_range(0, f.n), mut f.output)
+        let head = rep.view().pattern.fit(input.view_range(f.start, f.start + f.n), mut output)
         if head == 0 || f.n != head + body { return }
         let offset = rep.view().date_from_end
         if offset > 0 {
             date.turn_to(std.sys.Clock.wall())
-            f.output.copy_from_str(f.output.len() - offset, date.text, 0, date.text.len())
+            output.copy_from_str(output.len() - offset, date.text, 0, date.text.len())
         }
-        f.output.push_bytes(f.input.view_range(head, f.n))
+        output.push_bytes(input.view_range(f.start + head, f.start + f.n))
     } else {
         let .Some(req) = w.pattern else { return }
-        if req.view().fit(f.input.view_range(0, f.n), mut f.output) != f.n { return }
+        if req.view().fit(input.view_range(f.start, f.start + f.n), mut output) != f.n { return }
     }
+    f.limit = output.len()
     f.step = .Ready
 }
 
-fn Frame.issue(mut f: Frame, mut r: Run, now: u64) needs { Sockets } {
+fn Frame.issue(mut f: Frame, mut r: Run, now: u64, output: std.bytes.Bytes) needs { Sockets } {
     if !f.reply {
         let one = Polled { fd: r.server, wants: POLLIN | POLLPRI | POLLRDHUP }
         if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { f.step = .Input; return }
     }
-    let result = try Sockets.send(if f.reply { r.client } else { r.server }, f.output.view_of(), 0)
+    let result = try Sockets.send(if f.reply { r.client } else { r.server }, output.view_range(f.out, f.limit), 0)
     if f.reply {
         r.count += 1
-        r.returned += f.output.len()
-    } else { r.sent += f.output.len() }
+        r.returned += (f.limit - f.out)
+    } else { r.sent += (f.limit - f.out) }
     r.waiting = !f.reply
     r.mark = now
     f.step = match result {
-        .Ok(sent) => if sent.to_u64() == f.output.len() { .Sent } else { .Tail(sent.to_u64(), false) },
+        .Ok(sent) => if sent.to_u64() == (f.limit - f.out) { .Sent } else { .Tail(sent.to_u64(), false) },
         .Err(e) => .Tail(0, e.code != EAGAIN && e.code != EINTR),
     }
 }
@@ -148,7 +155,8 @@ fn Runs.collect(mut batch: Runs, ev: std.sys.PollEvent) -> bool needs { Sockets 
     if ev.token.raw >> SLOT_BITS != serial { return false }
     if batch.used == batch.rows.len() { batch.rows.push(Frame {}) }
     batch.pairs[i].staged = true
-    batch.rows[batch.used].take(i, batch.pairs[i])
+    batch.rows[batch.used].take(i, batch.pairs[i], batch.end, mut batch.input)
+    batch.end += batch.rows[batch.used].n
     batch.used += 1
     true
 }
@@ -156,15 +164,17 @@ fn Runs.collect(mut batch: Runs, ev: std.sys.PollEvent) -> bool needs { Sockets 
 fn Lane.submit(mut l: Lane, hub: Hub, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let n = std.mem.replace(mut l.runs.used, 0)
+    l.runs.end = 0
+    l.runs.output.clear()
     for k in 0..n {
         let i = l.runs.rows[k].slot
-        l.runs.rows[k].shape(l.slots[i].session.work[0], l.runs.pairs[i].body, mut l.runs.date)
+        l.runs.rows[k].shape(l.slots[i].session.work[0], l.runs.pairs[i].body, mut l.runs.date, l.runs.input, mut l.runs.output)
     }
     for k in 0..n {
         if !(l.runs.rows[k].step is .Ready) { continue }
         let i = l.runs.rows[k].slot
         if hub.stopping.load(.SeqCst) { l.runs.rows[k].step = .Input }
-        else { l.runs.rows[k].issue(mut l.runs.pairs[i], now) }
+        else { l.runs.rows[k].issue(mut l.runs.pairs[i], now, l.runs.output) }
     }
     for k in 0..n {
         let i = l.runs.rows[k].slot
@@ -174,34 +184,34 @@ fn Lane.submit(mut l: Lane, hub: Hub, now: u64)
             .Ignore => (),
             _ => {
                 l.resume(i)
-                l.runs.rows[k].restore(mut l.slots[i].session, now)
+                l.runs.rows[k].restore(mut l.slots[i].session, now, l.runs.input, l.runs.output)
                 l.serve(hub, i, now)
             },
         }
     }
 }
 
-fn Frame.restore(f: Frame, mut s: Session, now: u64) needs { std.sys.Net } {
+fn Frame.restore(f: Frame, mut s: Session, now: u64, input: std.bytes.Bytes, output: std.bytes.Bytes) needs { std.sys.Net } {
     match f.step {
         .Input => {
             if f.reply {
                 if f.n == 0 { s.server.eof = true }
                 else {
-                    s.server.rx.push_bytes(f.input.view_range(0, f.n))
+                    s.server.rx.push_bytes(input.view_range(f.start, f.start + f.n))
                     s.server.bulky = f.n == HEAD_READ
                     s.progress(now)
                 }
             } else if f.n == 0 { s.client.eof = true }
             else {
-                s.client.rx.push_bytes(f.input.view_range(0, f.n))
+                s.client.rx.push_bytes(input.view_range(f.start, f.start + f.n))
                 s.client.bulky = f.n == HEAD_READ
             }
         },
         .Failed => { if f.reply { s.server.broken = true } else { s.client.broken = true } },
         .Tail(sent, broken) => {
-            if f.reply { s.client.keep_tail(f.output, sent, broken) }
+            if f.reply { s.client.keep_tail(output.view_range(f.out, f.limit), sent, broken) }
             else {
-                s.server.keep_tail(f.output, sent, broken)
+                s.server.keep_tail(output.view_range(f.out, f.limit), sent, broken)
                 if broken { s.server_write_failed() }
             }
         },
@@ -209,10 +219,10 @@ fn Frame.restore(f: Frame, mut s: Session, now: u64) needs { std.sys.Net } {
     }
 }
 
-fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) needs { std.sys.Net } {
-    w.passed -= out.len() - sent
+fn Wire.keep_tail(mut w: Wire, out: [u8], sent: u64, broken: bool) needs { std.sys.Net } {
+    w.passed -= out.len - sent
     if broken {
         w.give_up()
         w.last_words(0)
-    } else { w.tx.push_bytes(out.view_range(sent, out.len())) }
+    } else { w.tx.push_bytes(out[sent..out.len]) }
 }
