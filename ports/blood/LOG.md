@@ -2439,3 +2439,42 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, waiting after a batch
+
+Start from whole. A non-empty batch earns at most 60 µs of polling
+after the worker has dealt with it. An earlier timer cuts this short.
+An empty batch cannot start another window. Stop opening windows on
+shutdown. Count time spent in the polls separately when sharing tunnels.
+
+An event after at least one empty poll earns five points. A full window
+without one costs three. The first poll finding work tells us nothing
+about whether it paid to wait. Start at 80, cap the score at 160 and
+try just every seventh gap below 80. The odd stride samples both sides
+of an alternating exchange. A gap of more than 30 µs between polls
+gives the core a rest for 10 ms. At most 4,096 polls fit in a window
+even if the clock stands still.
+
+The first version still charged 31 µs of CPU per request against 19
+for whole at 3,000/s with 500 µs of added round trip. A worker could
+catch traffic on other sockets long after a reply was due. Now measure
+the time between sending a compact request and receiving its reply.
+Sixteen consecutive replies beyond 300 µs suspend polling for 10 ms.
+Each further late reply renews the pause. The worker keeps measuring
+when it sleeps. This second check applies to complete repeated HTTP
+exchanges. Other traffic uses the score and the pause on interruption.
+
+In private builds with counters, send 3,000 requests/s on 64 connections
+for two seconds after a quarter second of warm-up. Count the warm-up too.
+On this machine 4,981 of 6,132 windows in active reached the limit of
+96 polls early. Active caught 1,112 events after an empty poll. Awake
+caught 5,800 in 11,616 windows. Adding a 500 µs round trip cut awake
+to 254 windows and 7.4 ms in polls, from 460 ms without delay.
+The counts include the cost of the probes. They do not measure latency
+on the race machine.
+
+The release build used about 1.1 and 1.6 ms of scheduled time over
+30 idle seconds with one and two workers. All 64 tunnels answered
+afterwards in each case. The score, recovery, late replies, interruption,
+an earlier deadline, shutdown and the return to sleep have unit tests.
+The 335 tests and nine separate KDC tests passed. Build as for whole.

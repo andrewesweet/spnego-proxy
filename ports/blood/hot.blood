@@ -125,8 +125,13 @@ fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEven
         return false
     }
     let reply = l.runs.pairs[i].waiting
+    let since = l.runs.pairs[i].mark
     let step = l.runs.pairs[i].step(l.slots[i].session.work[0], serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
-    if step is .Sent { l.arm(hub, i); return true }
+    if step is .Sent {
+        if reply { l.awake.reply(since, now) }
+        l.arm(hub, i)
+        return true
+    }
     l.resume(i)
     match step {
         .Ordinary => return false,

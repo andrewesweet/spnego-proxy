@@ -647,6 +647,7 @@ const WORTH_A_MOVE: u64 = 262_144
 struct Flow { slot: u64, serial: u64, bytes: u64 }
 
 struct Load {
+    polling: u64 = 0
     since: u64 = 0
     cpu: u64 = 0
     counting: bool = false
@@ -654,6 +655,7 @@ struct Load {
 }
 
 struct Lane {
+    awake: Awake = Awake {}
     runs: Runs = Runs {}
     buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(READ_SIZE)
     id: u64
@@ -718,8 +720,7 @@ fn Lane.is_needed(l: Lane, hub: Hub) -> bool { !l.stopping || l.live > 0 || hub.
 
 fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } fails { std.sys.IoError } {
-    let timeout = l.next_timeout(std.sys.Clock.now())
-    std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
+    l.wait_ready(mut ready)?
     let now = std.sys.Clock.now()
     for ev in ready {
         match ev.token.raw {
@@ -779,7 +780,8 @@ fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Socket
 
 fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
     let took = now - l.load.since
-    let spent = cpu - l.load.cpu
+    let used = cpu - l.load.cpu
+    let spent = used - std.num.min(used, l.load.polling)
     let flows = std.mem.take(mut l.load.flows)
     let counted = l.load.counting
     l.load = Load { since: now, cpu }
