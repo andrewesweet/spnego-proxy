@@ -2590,3 +2590,27 @@ for a malformed response on an orderly end to an ordinary
 request. The new test failed on that token. Keep the existing
 classification for a partial HTTP answer and for CONNECT.
 Do not send a request again when the answer is lost.
+
+## 1 January 2027, check idle servers together
+
+On this branch the worker looks ahead at up to sixteen events
+from a single wait. It collects the idle servers of repeated
+plain requests. No session changes owner. No result transfers
+to another connection. Poll the servers together with zero
+timeout if there are at least two. Mark each quiet pair for
+one use. Deal with the events in their original order.
+
+A quiet result only saves the individual poll after a complete
+request fits its pattern. The send spends the mark. On any
+other path the worker leaves the run and its mark behind.
+A pair still awaiting a reply at the start of the group has
+no mark. An unsuccessful group check falls back to individual
+polls. The ordinary session, including TLS, is unchanged.
+
+This checks the sockets after the wait, even for a full batch.
+A close can still arrive between the check and the write.
+The test covers a close on each side of the check and a
+seventeenth client outside the group. Marking all the sockets
+quiet made the first assertion about the closed socket fail.
+When the server closes later the client gets one 502 and
+can make a new request. The proxy does not replay the old one.

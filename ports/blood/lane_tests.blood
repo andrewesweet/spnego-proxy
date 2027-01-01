@@ -2560,6 +2560,9 @@ test "the idle check sees a close after the wait and before the first send" {
         for i in 0..17 { say(mut p.clients[i], GET_ONE) }
         assert (std.sys.Poll.wait(mut p.one.poller, mut p.ready, .Some(0)) ?? 0) == 17
         let closed = p.ready[7].token.raw & ((1 << SLOT_BITS) - 1)
+        let late = p.ready[15].token.raw & ((1 << SLOT_BITS) - 1)
+        while read_wire(mut p.clients[late]) {}
+        p.clients[late].rx.clear()
         let last = p.ready[16].token.raw & ((1 << SLOT_BITS) - 1)
         p.servers[closed].finish = true
         assert flush(mut p.servers[closed])
@@ -2567,12 +2570,20 @@ test "the idle check sees a close after the wait and before the first send" {
         for i in 0..17 {
             assert p.one.runs.pairs[i].quiet == (i != closed && i != last)
         }
+        p.servers[late].finish = true
+        assert flush(mut p.servers[late])
         for ev in p.ready { p.one.on_event(p.hub, ev, 0) }
         for i in 0..17 {
             let _ = read_wire(mut p.servers[i])
             assert p.servers[i].rx.is_empty() == (i == closed)
             if i != closed { assert p.one.runs.pairs[i].waiting && !p.one.runs.pairs[i].quiet }
         }
+        p.go_on()
+        assert read_wire(mut p.clients[late])
+        let answer = p.clients[late].rx.to_str() ?? ""
+        assert answer.starts_with("HTTP/1.1 502 ") && answer.contains("error=connection_terminated")
+        assert answer.split("HTTP/1.1 502 ").len() == 2
+        assert p.one.slots[late].session.phase is .Head
         p.end()
     }
 }
