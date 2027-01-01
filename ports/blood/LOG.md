@@ -2415,3 +2415,16 @@ back-pressure, TLS and final accounting.
 
 This is a scouting build. Compare new tunnels per second, the tail at several rates and
 bulk transfer on one and two cores. The listener still uses the normal acknowledgement policy.
+
+## Ceiling experiment, 1 January 2027, compact runs and plain tunnels
+
+The same worker now serves both paths. Each checked head stays in the work of its
+own connection. The slot number selects both that work and its pair of sockets.
+Each read uses only the bytes just received. Clear the output before fitting the
+head, take the body from this read and put any unsent tail on the destination.
+The tunnel buffer is separate.
+
+The test with two compact clients changes the path and body on each exchange.
+One client returns to the ordinary session for a new field while the other keeps
+its compact run. The test failed separately with a wrong choice of pattern and
+with a substituted body. It passed again when each change was undone.
