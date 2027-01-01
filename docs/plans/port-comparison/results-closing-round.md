@@ -1,7 +1,7 @@
 # Results of the closing round
 
 Go gained most in small requests, Rust and Blood in tunnels, and Goose in idle memory. Goose still leads in most loads. One loss, the peak
-memory of Blood, is over the limit of 5 % and waits for a decision of the operator.
+memory of Blood, is over the limit of 5 %. The operator accepted it on 1 January 2027.
 
 One race served as acceptance and as final race. It ran on the laptop from 31 December 2026, 21:10 UTC, to 1 January 2027, 04:30 UTC, in two
 sessions with different orders, 8 paired blocks each, so 16 for each of the 12 programs. It had 2,994 rows. None was invalid, and 114 were
@@ -82,7 +82,7 @@ so the 12 extra blocks that the rules allow once ran for both. Ratios are final 
 
 - **Blood** went from 31.1 to 33.8 MiB in the race. Single runs of both programs lie between 25 and 49 MiB. The probable cause is the
   stock of larger read buffers that came with the cheaper tunnel setup. We did not prove it. The older test, a whole interval above a loss
-  of 10 %, fails too.
+  of 10 %, fails too. The operator accepted the loss, for the 6 to 8 % less CPU for a tunnel that Blood gained in the same round.
 - **Rust** went from 0.75 to 0.79 ms over all 28 blocks. Beside that, single runs have a p99 of 7 to 30 ms: 6 of 28 with the final
   program and 3 of 28 with that of 30 December. The sample is too small to call this a difference between the two.
 
