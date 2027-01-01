@@ -2466,3 +2466,49 @@ Build as for whole. The profile uses the same six loads with full LTO.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## 1 January 2027, combine the changes from the third race
+
+Blend starts with whole. Models and ledger are separate commits
+so either part can change without changing the others. Keep the
+check of the idle socket just before the write.
+
+| Part | Job | Cost to check |
+| --- | --- | --- |
+| Models | Keep both learned patterns together per connection | Extra space and work to enter a run |
+| Ledger | Format one complete line per tunnel. Write lines together at the end of the turn | Shorter turns can make the groups smaller |
+| Room | Limit the first part of a long response until the client acknowledges it | A slow reader can hold a pipe |
+| Awake | Wait actively for up to 60 µs while the worker is catching events | CPU at light load and a wider spread when only some requests benefit |
+| Greedy | Accept up to 64 clients per turn and offer every second eligible client to the next worker | Waiting for the last accept and a second worker to wake |
+
+Finish the log before the next wait, including a wait for a
+handover when abandoning a worker. Even at shutdown an accepted
+client keeps its original start time and place. The tests cover
+handover during shutdown, a failed poller and both limits on
+admission. They also check the output of the log, per-connection
+patterns and pacing with outstanding bytes in a pipe.
+
+The worker still learns from replies to repeated HTTP requests.
+Busy polling does not count towards the load used to move tunnels.
+The first response bytes after a CONNECT now give a sample too.
+Take the session's last progress time before the read advances it.
+Only count a response once, even if its head arrives in pieces.
+After sixteen replies in a row take more than 300 µs each, stop
+active polling for 10 ms. Further slow replies renew the pause.
+A fast reply clears the count. During the pause the worker still
+handles requests and deadlines in the ordinary way.
+
+The test with a split CONNECT reply failed on the combination
+without the extra sample. The first piece now stops active waits
+after a run of slow replies. Its tail cannot undo that decision.
+With one worker and 1 ms round trips the time spent polling in
+two seconds at 600 tunnels/s fell from 56 to 0.37 ms. At 3,000/s
+it fell from 238 to 0.36 ms. The two measurements use counters
+in private builds. Without delay the windows still opened at
+both rates. See the comparison branch for the release figures.
+
+Build as for whole with a fresh profile of all six loads.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/blend"
+```
