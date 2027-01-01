@@ -353,3 +353,19 @@ loop. When the request itself started a plain upstream dial, take a writable res
 if it is unambiguous and in time. Keep a plain open tunnel in a transfer loop until a direction
 blocks, ends, fails or becomes busy enough for a pipe. The destination keeps any tail. Its
 slot still counts the bytes and holds the idle clock. Direct keeps the design described above.
+
+### Timing each ready socket
+
+This branch is for measurements only, on Linux x86-64. Build splice, burst or group as above.
+Use one worker and redirect standard error to a file. After the opening log line, each record
+has five little-endian 64-bit words. They give the side (zero for a request), number of ready
+events, position in service order from one, nanoseconds from the kernel receive timestamp to
+the return of the poller, and nanoseconds from there to the read. To inspect them use
+
+```sh
+tail -n +2 "$file" | od -An -tu8 -w40 -v
+```
+
+The first interval includes the rest of the preceding batch if the bytes arrived during it.
+The probe omits missing or out-of-order timestamps and the last part of a block of 1,024.
+It adds an extra copy, timing calls and a write per block. Use it for the breakdown only.

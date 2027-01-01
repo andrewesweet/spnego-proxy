@@ -19,6 +19,7 @@ struct Leg {
 fn Leg.blocked(s: Leg) -> bool { s.held != 0 || !s.pending.is_empty() }
 
 struct Pump {
+    ages: Ages
     id: u64
     remote: std.sys.SocketAddr
     mode: Transport
@@ -34,9 +35,13 @@ struct Pump {
 }
 
 fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, CMemory, RxTimes, Sockets, Kdc } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
+    let base = CMemory.alloc(1, READ_SIZE + 64)
+    if base == 0 { std.sys.Poll.close(mut poller) ?? (); return }
+    defer CMemory.free(base)
     let p = Pump {
+        ages: Ages { base }
         id, remote, mode, poller, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
         pipes: Pipes { empty: [], open: 0, large: large_pipes(id, hub.lanes) }
     }
@@ -45,7 +50,7 @@ fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport)
 }
 
 fn Pump.run(mut p: Pump, hub: Hub)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, CMemory, RxTimes, Sockets, Kdc } fails { std.sys.IoError } {
     std.sys.Poll.register(mut p.poller, hub.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let ready: Vec<std.sys.PollEvent> = []
     let backoff = Backoff {}
@@ -54,6 +59,9 @@ fn Pump.run(mut p: Pump, hub: Hub)
     loop {
         let busy = (p.mode == .Group && ready.len() >= 8) || (p.mode == .Burst && std.sys.Clock.now() < until)
         std.sys.Poll.wait(mut p.poller, mut ready, if busy { .Some(0) } else { .None })?
+        p.ages.returned = std.sys.Clock.wall().ns.to_u64()
+        p.ages.size = ready.len()
+        p.ages.position = 0
         if p.mode == .Burst && !ready.is_empty() { until = std.sys.Clock.now() + 60_000 }
         let accept = false
         let passes: u64 = if p.mode == .Group && ready.len() >= 8 { 2 } else { 1 }
@@ -64,10 +72,15 @@ fn Pump.run(mut p: Pump, hub: Hub)
                 let i = ev.token.raw - 2
                 if passes == 2 && i & 1 != first ^ pass { continue }
                 if p.legs[i].fd < 0 { continue }
+                p.ages.position += 1
                 if ev.error || !p.event(hub, i, ev) { p.release(i & ~1) }
             }
         }
         first ^= 1
+        if p.ages.samples.len() >= 40960 {
+            std.sys.Stdio.write_err_bytes(p.ages.samples.view_of()) ?? ()
+            p.ages.samples.clear()
+        }
         // Only now may an index from this batch name another pair.
         if accept && backoff.accept(hub.listener, 0, std.sys.Clock.now()) is .Client { fd, .. } {
             let i = p.legs.len()
@@ -78,6 +91,7 @@ fn Pump.run(mut p: Pump, hub: Hub)
                 p.legs.push(Leg {})
             }
             p.legs[i].fd = fd
+            record_arrival(fd)
             if p.mode == .Deferred && !p.read(hub, i) { p.release(i); continue }
             if !p.watch(i) { p.release(i) }
             else if p.mode == .Deferred && !p.watch(i + 1) { p.release(i) }
@@ -124,7 +138,7 @@ fn Pump.watch(mut p: Pump, i: u64) -> bool needs { std.sys.Poll } {
 }
 
 fn Pump.event(mut p: Pump, hub: Hub, i: u64, ev: std.sys.PollEvent) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, CMemory, RxTimes, Sockets, Kdc } {
     let j = i ^ 1
     if ev.writable && p.legs[j].blocked() && !p.flush(j) { return false }
     if (ev.readable || ev.hangup) && !p.legs[i].eof && !p.legs[i].blocked() {
@@ -150,7 +164,7 @@ fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.sys.Poll, Sockets, std.s
     true
 }
 
-fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, CMemory, RxTimes, Sockets, Kdc } {
     let left = p.legs[i].left
     if p.mode != .Copy && p.legs[i].bulk && left > 0 {
         if p.pipes.lend() is .Some(pipe) { return p.transfer(i, pipe) }
@@ -160,7 +174,7 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
     let start = p.input.len()
     let fd = std.os.from_raw(p.legs[i].fd)
     let most = if left == 0 { HEAD_READ } else { std.num.min(left, READ_SIZE) }
-    let got = try std.sys.Net.recv_upto(fd, mut p.input, most)
+    let got = try p.ages.read(fd, mut p.input, most, i & 1)
     let _ = std.os.into_raw(move fd)
     let n = match got {
         .Ok(0) => return p.finish(i),
@@ -186,6 +200,7 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
         let .Some(fresh) = floor_token(hub, p.id) else { return false }
         token = fresh
         p.legs[j].fd = p.dial()
+        record_arrival(p.legs[j].fd)
         if p.legs[j].fd < 0 { return false }
         if p.mode == .Delay {
             let _ = Sockets.set_int(p.legs[j].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)

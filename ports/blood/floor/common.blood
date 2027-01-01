@@ -8,7 +8,7 @@ pub enum Transport { Copy, Splice, Edge, Peek, Ring, Paced, Group, Delay, Deferr
 const TCP_DEFER_ACCEPT: i32 = 9
 
 pub fn floor_main(mode: Transport) -> u8
-    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, RxTimes, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let .Ok(opts) = try Options.parse(std.os.args()) else { return 2 }
     let .Ok(local) = try std.sys.SocketAddr.parse(opts.addr) else { return 2 }
     let .Ok(remote) = try std.sys.SocketAddr.parse(opts.proxy) else { return 2 }
@@ -17,7 +17,7 @@ pub fn floor_main(mode: Transport) -> u8
 }
 
 fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport) -> u8
-    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, RxTimes, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let .Ok(guard) = try open_source(opts) else { return 1 }
     let .Ok(config) = try build_config(opts) else { return 1 }
     let .Ok(signals) = try std.sys.Signals.open([.Int, .Term]) else { return 1 }

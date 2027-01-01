@@ -1,7 +1,7 @@
 namespace proxy.floor.quiet
 
 pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
-    provide { proxy.Log.Live(false), proxy.Krb5, proxy.Krb5Grant.Live, proxy.CMemory, proxy.Ciphers, proxy.Resolver,
+    provide { proxy.Log.Live(false), proxy.Krb5, proxy.Krb5Grant.Live, proxy.RxTimes, proxy.CMemory, proxy.Ciphers, proxy.Resolver,
         proxy.Directory.Live, proxy.Sockets, proxy.OpenSsl, std.tasks.PoolTasks } {
         proxy.floor_main(.Quiet)
     }

@@ -1,0 +1,64 @@
+namespace proxy
+
+/// Linux x86-64 msghdr. The vector, ancillary bytes and data live in one
+/// allocation for the lifetime of the worker.
+@repr(C) @derive(Copy)
+struct Message {
+    name: u64 = 0
+    size: u64 = 0
+    vectors: u64
+    count: u64 = 1
+    control: u64
+    room: u64 = 48
+    flags: u64 = 0
+}
+
+pub shareable extern service RxTimes {
+    fn receive(fd: i32, mut message: Message, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+}
+
+const SO_TIMESTAMPNS: i32 = 35
+
+fn record_arrival(fd: i32) needs { Sockets } {
+    let _ = Sockets.set_int(fd, SOL_SOCKET, SO_TIMESTAMPNS, IntOption { value: 1 }, 4)
+}
+
+struct Ages {
+    base: u64
+    returned: u64 = 0
+    size: u64 = 0
+    position: u64 = 0
+    stamp: std.bytes.Bytes = std.bytes.Bytes.zeroed(32)
+    vector: std.bytes.Bytes = std.bytes.Bytes.zeroed(16)
+    samples: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65536)
+}
+
+fn Ages.read(mut a: Ages, fd: std.os.Fd, mut input: std.bytes.Bytes, most: u64, side: u64) -> u64
+    needs { std.sys.Clock, RxTimes, CMemory } fails { std.sys.IoError } {
+    let data = a.base + 64
+    a.vector.put_u64_le(0, data)
+    a.vector.put_u64_le(8, most)
+    let _ = CMemory.copy_in(a.base, a.vector.view_of(), 16)
+    let message = Message { vectors: a.base, control: a.base + 16 }
+    let before = std.sys.Clock.wall().ns.to_u64()
+    let got = try RxTimes.receive(fd.borrow().raw_fd(), mut message, 0)
+    let len = match got { .Ok(n) => n, .Err(e) => fail std.sys.io_of(e.code, "") }
+    let n = len.to_u64()
+    let start = input.len()
+    input.resize(start + n, 0)
+    let _ = CMemory.copy_out(mut input.slice_mut(start, start + n), data, n)
+    if n > 0 && message.room >= 32 {
+        let _ = CMemory.copy_out(mut a.stamp.slice_mut(0, 32), a.base + 16, 32)
+        if std.bytes.load_u32_le(a.stamp.view_of(), 12) == SO_TIMESTAMPNS.to_u32() {
+            let at = std.bytes.load_u64_le(a.stamp.view_of(), 16) * SECOND + std.bytes.load_u64_le(a.stamp.view_of(), 24)
+            if at <= a.returned && a.returned <= before {
+                a.samples.push_u64_le(side)
+                a.samples.push_u64_le(a.size)
+                a.samples.push_u64_le(a.position)
+                a.samples.push_u64_le(a.returned - at)
+                a.samples.push_u64_le(before - a.returned)
+            }
+        }
+    }
+    n
+}
