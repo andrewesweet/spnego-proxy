@@ -31,6 +31,7 @@ test "one active window ends at the next deadline and cannot renew itself" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Test, std.sys.Clock.Test } {
         std.sys.Clock.Test.set_step(std.time.Duration { ns: 10_000 })
         let l = Lane.new(0, std.sys.Poll.open()?)
+        l.live = 1
         let ev = std.sys.epoll_event_of(2, 1)
         let ready: Vec<std.sys.PollEvent> = [ev]
         l.accept_at = std.sys.Clock.Test.reading() + 20_000
@@ -47,9 +48,14 @@ test "one active window ends at the next deadline and cannot renew itself" {
         assert (try l.wait_ready(mut ready)).is_ok()
         assert std.sys.test_poll_waits(l.poller) == waits + 1
         ready.push(ev)
-        l.stopping = true
+        l.live = 0
         assert (try l.wait_ready(mut ready)).is_ok()
         assert std.sys.test_poll_waits(l.poller) == waits + 2
+        l.live = 1
+        ready.push(ev)
+        l.stopping = true
+        assert (try l.wait_ready(mut ready)).is_ok()
+        assert std.sys.test_poll_waits(l.poller) == waits + 3
         l.end()
     }
 }

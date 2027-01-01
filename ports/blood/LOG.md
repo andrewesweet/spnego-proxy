@@ -2753,3 +2753,16 @@ inside the group. In a separate trace of the test the turn
 used one poll of 16 sockets. Removing the call in dispatch
 removed this poll. The individual checks still let the
 functional test pass.
+
+## 1 January 2027, sleep with no clients
+
+The last close on a worker can leave the wait score high
+when only the listener and mail remain. Block straight away
+if the worker has no clients. Keep the next timer, the
+listener and the wake handle. Keep both scores for the
+next client. No other wait changes.
+
+The test gives the worker a previous event but no clients.
+On the candidate the poll count rose by seven. It now rises
+by one. The same test checks the bound with a live client,
+an empty event list and shutdown.
