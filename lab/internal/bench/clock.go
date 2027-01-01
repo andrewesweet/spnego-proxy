@@ -47,13 +47,14 @@ func watchClocks(cpus []int) (stop func() (gaps []clockGap, ok bool)) {
 	var wg sync.WaitGroup
 	for _, cpu := range cpus {
 		wg.Go(func() {
-			runtime.LockOSThread() // never unlocked: the thread ends with its affinity
-			if err := stayOn(cpu); err != nil {
+			back, err := stayOn(cpu)
+			if err != nil {
 				mu.Lock()
 				all = false
 				mu.Unlock()
 				return
 			}
+			defer back()
 			for {
 				select {
 				case <-quit:
@@ -82,13 +83,33 @@ func watchClocks(cpus []int) (stop func() (gaps []clockGap, ok bool)) {
 
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
-func stayOn(cpu int) error {
+// stayOn keeps the goroutine on one CPU until back. The thread must live on: the kernel kills the KDC when the thread that started it ends.
+func stayOn(cpu int) (back func(), err error) {
+	runtime.LockOSThread()
+	before := make([]uint64, 1024)
+	n, err := affinity(syscall.SYS_SCHED_GETAFFINITY, before)
+	if err != nil {
+		runtime.UnlockOSThread()
+		return nil, err
+	}
 	mask := make([]uint64, cpu/64+1)
 	mask[cpu/64] = 1 << (cpu % 64)
-	if _, _, e := syscall.RawSyscall(syscall.SYS_SCHED_SETAFFINITY, 0, uintptr(8*len(mask)), uintptr(unsafe.Pointer(&mask[0]))); e != 0 {
-		return e
+	if _, err := affinity(syscall.SYS_SCHED_SETAFFINITY, mask); err != nil {
+		runtime.UnlockOSThread()
+		return nil, err
 	}
-	return nil
+	return func() {
+		_, _ = affinity(syscall.SYS_SCHED_SETAFFINITY, before[:n/8])
+		runtime.UnlockOSThread()
+	}, nil
+}
+
+func affinity(call uintptr, mask []uint64) (int, error) {
+	n, _, e := syscall.RawSyscall(call, 0, uintptr(8*len(mask)), uintptr(unsafe.Pointer(&mask[0])))
+	if e != 0 {
+		return 0, e
+	}
+	return int(n), nil
 }
 
 // steady is the median over the windows of a run, in milliseconds. One pause spoils one or two windows and not the run.

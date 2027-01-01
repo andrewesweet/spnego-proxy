@@ -3,6 +3,9 @@ package bench
 import (
 	"math"
 	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -78,5 +81,36 @@ func TestClockNeedsItsCPU(t *testing.T) {
 	stop = watchClocks([]int{1 << 20})
 	if _, ok := stop(); ok {
 		t.Error("a clock on a CPU that does not exist")
+	}
+}
+
+func TestClockThreadsLiveOnWithTheirCPUs(t *testing.T) {
+	threads := func() map[string]string {
+		dirs, err := filepath.Glob("/proc/self/task/*")
+		if err != nil || len(dirs) == 0 {
+			t.Skip("no threads in /proc")
+		}
+		cpus := map[string]string{}
+		for _, dir := range dirs {
+			status, _ := os.ReadFile(dir + "/status")
+			_, list, _ := strings.Cut(string(status), "Cpus_allowed_list:")
+			cpus[dir], _, _ = strings.Cut(strings.TrimSpace(list), "\n")
+		}
+		return cpus
+	}
+	allowed, err := parseCPUs(threads()["/proc/self/task/"+strconv.Itoa(os.Getpid())])
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := watchClocks(allowed)
+	time.Sleep(20 * time.Millisecond)
+	during := threads()
+	stop()
+	time.Sleep(20 * time.Millisecond)
+	after := threads()
+	for dir := range during {
+		if got, err := parseCPUs(after[dir]); err != nil || !slices.Equal(got, allowed) {
+			t.Errorf("thread %s had the CPUs %s and has %q now, not %v", filepath.Base(dir), during[dir], after[dir], allowed)
+		}
 	}
 }
