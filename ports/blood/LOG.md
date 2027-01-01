@@ -2439,3 +2439,28 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, tunnel records
+
+Each worker puts the same JSON records into a single buffer as tunnels
+close. It takes the time at close, escapes each string as before and
+counts only the bytes of the tunnel. It writes before the next wait and
+on exit. A batch fits in 4,096 bytes with its last newline. A longer
+record goes alone. Debug mode still writes at once. A warning can now
+appear before a completion from the same batch.
+
+The capture test compares every byte with the ordinary formatter. It
+covers a direct connection, escaping, two records at once, an overlong
+record and a final partial batch. Leaving the separator in the buffer
+after a full write failed that test. The debug test checks the first
+record before any flush.
+
+At 13,000 new tunnels/s on one worker there were 11,449 write calls
+against 26,001 for whole. Both produced all 26,000 records. This is a
+count on the VPS. The laptop must settle the rate at saturation.
+
+Build as for whole. The profile uses the same six loads with full LTO.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```

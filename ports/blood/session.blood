@@ -1190,7 +1190,9 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         },
         .Tunnel => {
             write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
-            Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+            if Log.enabled(.Debug) {
+                Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+            }
             s.commit(now)
             return .Again
         },

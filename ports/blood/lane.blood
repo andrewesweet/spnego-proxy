@@ -654,6 +654,7 @@ struct Load {
 }
 
 struct Lane {
+    reports: std.bytes.Bytes = std.bytes.Bytes.new()
     runs: Runs = Runs {}
     buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(READ_SIZE)
     id: u64
@@ -702,6 +703,7 @@ pub fn run_lane(hub: Hub, id: u64)
             },
         }
     }
+    if !l.reports.is_empty() { Log.flush(mut l.reports) }
     l.end()
     let _ = hub.ended.fetch_add(1, .SeqCst)
     let _ = hub.finished.send(())
@@ -733,6 +735,7 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     l.fire_timers(hub, now)
     if hub.lanes > 1 && now >= l.load.since + LOOK { l.share(hub, now, thread_time()) }
     l.free.append_move(std.mem.take(mut l.closed))
+    if !l.reports.is_empty() { Log.flush(mut l.reports) }
 }
 
 fn Lane.next_timeout(l: Lane, now: u64) -> Option<u64> {
@@ -1009,7 +1012,7 @@ fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
-    Log.event(.Debug, "new client", [attr("client_addr", peer.text())])
+    if Log.enabled(.Debug) { Log.event(.Debug, "new client", [attr("client_addr", session.peer)]) }
     if place.queued { session.wait_in_queue() }
     if !hub.config.allowed.allows(ip) {
         Log.event(.Warn, "client IP not in allowlist", [attr("client_addr", peer.text())])
@@ -1232,7 +1235,7 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
         && !(session.cut_short() is .Close(false))) {
         session.client.reset()
     }
-    Log.event(.Debug, "stop processing request", [attr("client_addr", session.peer)])
+    if Log.enabled(.Debug) { Log.event(.Debug, "stop processing request", [attr("client_addr", session.peer)]) }
     l.pipes.drop(mut session.client)
     l.pipes.drop(mut session.server)
     let down = session.client.passed
@@ -1242,13 +1245,8 @@ fn Lane.close(mut l: Lane, hub: Hub, i: u64, reset: bool) needs { std.sys.Net, S
     close_wire(session.client)
     close_wire(session.server)
     if !(session.ending is .Open) {
-        let attrs: Vec<Attr> = [
-            attr("client_addr", session.peer), attr("target", session.target), attr("reason", session.ending.text())
-            Attr { key: "bytes_up", value: .Number(up) }
-            Attr { key: "bytes_down", value: .Number(down - std.num.min(down, session.before_tunnel)) }
-        ]
-        if !session.direct { attrs.push(attr("upstream_addr", hub.config.upstream)) }
-        Log.event(.Info, "tunnel closed", attrs)
+        Log.tunnel(mut l.reports, session.peer, session.target, session.ending.text(), up,
+            down - std.num.min(down, session.before_tunnel), if session.direct { "" } else { hub.config.upstream })
     }
     if move place is .Some(p) { hub.give_back(p) }
 }

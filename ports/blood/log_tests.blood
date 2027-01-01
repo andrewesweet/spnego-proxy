@@ -1,0 +1,39 @@
+namespace proxy
+
+fn expected_record(target: str, server: str) -> str needs { std.sys.Clock } {
+    let attrs: Vec<Attr> = [
+        attr("client_addr", "client"), attr("target", target), attr("reason", "completed")
+        Attr { key: "bytes_up", value: .Number(123) }
+        Attr { key: "bytes_down", value: .Number(456) }
+    ]
+    if !server.is_empty() { attrs.push(attr("upstream_addr", server)) }
+    let line = log_line(std.sys.Clock.wall(), .Info, "tunnel closed", attrs)
+    "$line\n"
+}
+
+test "tunnel records keep their fields and order across a full pipe write" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, Log.Live(false) } {
+        let lines = std.bytes.Bytes.new()
+        let expected = ""
+        let first = "a\n\"λ"
+        for target in [first, "b", "c".repeat(3700), "d".repeat(5000), "last"] {
+            let server = if target == "b" { "" } else { "upstream" }
+            Log.tunnel(mut lines, "client", target, "completed", 123, 456, server)
+            assert lines.len() < PIPE_BYTES
+            expected.push(expected_record(target, server))
+            if target == "b" { assert std.sys.Stdio.Capture.stderr_text()? == "" }
+            if target.len() == 5000 { assert std.sys.Stdio.Capture.stderr_text()? == expected }
+        }
+        Log.flush(mut lines)
+        Log.flush(mut lines)
+        assert std.sys.Stdio.Capture.stderr_text()? == expected
+    }
+}
+
+test "debug output never waits for the next socket" {
+    provide { std.sys.Stdio.Capture, std.sys.Clock.Test, Log.Live(true) } {
+        let lines = std.bytes.Bytes.new()
+        Log.tunnel(mut lines, "client", "one", "completed", 123, 456, "upstream")
+        assert std.sys.Stdio.Capture.stderr_text()? == expected_record("one", "upstream")
+    }
+}
