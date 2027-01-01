@@ -722,7 +722,11 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } fails { std.sys.IoError } {
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
-    let now = std.sys.Clock.now()
+    l.dispatch(hub, mut ready, std.sys.Clock.now())
+}
+
+fn Lane.dispatch(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for ev in ready {
         match ev.token.raw {
             LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
@@ -1138,6 +1142,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let moved = if l.slots[i].session.phase is .Tunnel {
             Taken { server: l.slots[i].session.server.passed > before_up, client: l.slots[i].session.client.passed > before_down }
         } else { Taken { server: up, client: down } }
+        if l.slots[i].session.tracks_client() { moved.unacked = unacknowledged(l.slots[i].session.client.fd) ?? 0 }
         l.slots[i].session.wrote(moved, now)
         if l.load.counting && l.slots[i].session.phase is .Tunnel && (moved.server || moved.client) {
             let bytes = l.slots[i].session.server.passed - before_up + l.slots[i].session.client.passed - before_down

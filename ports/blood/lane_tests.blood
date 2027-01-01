@@ -1484,7 +1484,9 @@ fn is_held(fd: i32) -> bool needs { Sockets } { option_of(fd, SOL_SOCKET, SO_BUF
 
 fn Rig.soon(mut r: Rig)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 { r.turn() }
+    if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 {
+        r.l.dispatch(r.hub, mut r.ready, std.sys.Clock.now())
+    }
 }
 
 test "both sockets of a long answer get their limits and lose them with the answer" {
@@ -1546,6 +1548,37 @@ test "both sockets of a long answer get their limits and lose them with the answ
         assert client.rx.view_range(start, client.rx.len()) == pattern(600_000).view_of()
         assert r.l.slots[1].session.phase is .Head && unsent_limit(r.l.slots[1].session.client.fd) == 0
         assert r.l.slots[1].session.server.is_open() && !is_held(r.l.slots[1].session.server.fd)
+        close_wire(client)
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "a full client socket does not grow the room of a slow reader" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let (client, guest) = tcp_pair()?
+        assert Sockets.set_int(client.fd, SOL_SOCKET, SO_RCVBUF, IntOption { value: 16_384 }, 4) == 0
+        assert Sockets.set_int(guest.fd, SOL_SOCKET, SO_SNDBUF, IntOption { value: 4_000_000 }, 4) == 0
+        let r = new_rig()?
+        let _ = r.hub.active.fetch_add(1, .SeqCst)
+        r.l.admit(r.hub, guest.fd, loopback(0), 0, Place { queued: false })
+        say(mut client, GET_ONE)
+        for _ in 0..RIG_TURNS {
+            if r.l.slots[1].session.phase is .Token { break }
+            r.soon()
+        }
+        let far = r.meet_server(1)
+        far.tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 600000\r\n\r\n")
+        far.tx.push_bytes(pattern(600_000))
+        for _ in 0..RIG_TURNS {
+            let _ = flush(mut far)
+            r.soon()
+        }
+        let fd = r.l.slots[1].session.client.fd
+        assert r.l.slots[1].session.most_down() == FIRST_ROOM
+        assert unsent_limit(fd) == FIRST_ROOM
+        assert is_held(r.l.slots[1].session.server.fd)
+        assert r.l.slots[1].session.client.passed > FIRST_ROOM
         close_wire(client)
         close_wire(far)
         r.end()

@@ -1351,6 +1351,39 @@ fn long_answer(cfg: Config) -> Session needs { Log, std.sys.Random, std.sys.Cloc
     s
 }
 
+test "a long answer starts its bound before its first body bytes are counted" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        s.wrote(Taken { server: false, client: true }, 0)
+        assert s.is_paced() && s.most_down() == FIRST_ROOM && s.most_unsent() == 65_536
+        assert s.new_unsent() is .Some(65_536)
+        assert s.new_hold() is .Some(on) && on
+    }
+}
+
+test "bytes in the client's socket do not grow its room without acknowledgement" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        for step in 0..10 {
+            s.client.passed += FIRST_ROOM
+            s.wrote(Taken { server: false, client: true, unacked: s.client.passed }, step * MS)
+            assert s.is_paced() && s.most_down() == FIRST_ROOM && s.most_unsent() == 65_536
+        }
+        let taken = s.client.passed + 2 * FIRST_ROOM
+        s.client.passed = taken
+        s.wrote(Taken { server: false, client: true }, 50 * MS)
+        assert s.most_down() == 2 * FIRST_ROOM && s.most_unsent() == 2 * FIRST_ROOM
+    }
+}
+
 test "the server's room stays small for a slow client and grows if the proxy waits" {
     let cfg = test_config("")
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
@@ -1453,7 +1486,7 @@ test "the room of a client counts from one long answer to the next only if it is
             assert s.drive(cfg, false, 900 * SECOND) is .Nothing
             let _ = drain(mut s.client)
             s.wrote(Taken { server: false, client: true }, 900 * SECOND)
-            assert s.most_unsent() == 0
+            assert (s.most_unsent() == 0) == fast
             takes(mut s, HEAD_READ, 900 * SECOND)
             assert s.most_down() == (if fast { MOST_HELD } else { FIRST_ROOM })
             takes(mut s, MOST_HELD - 1, 900 * SECOND)
