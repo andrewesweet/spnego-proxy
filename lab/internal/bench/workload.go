@@ -64,6 +64,8 @@ func (w Workload) apply(cfg *load.Config) {
 	case load.ModeS3:
 		set(&cfg.Conns, w.BulkConns)
 		set(&cfg.BodySize, w.BulkSize)
+	case load.ModeFlow:
+		set(&cfg.Tunnels, w.Tunnels)
 	case load.ModeS4:
 		set(&cfg.Tunnels, w.Tunnels)
 		set(&cfg.Chunk, w.Chunk)

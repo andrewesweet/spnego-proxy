@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -248,6 +249,9 @@ func (c *Config) normalize() error {
 	}
 	if c.QueueCap <= 0 {
 		c.QueueCap = 64
+	}
+	if c.Sources < 0 || c.Sources > maxSources {
+		return fmt.Errorf("load: %d source addresses, want 0 to %d", c.Sources, maxSources)
 	}
 	if c.BodySize <= 0 {
 		c.BodySize = 1024
@@ -598,6 +602,9 @@ func dialTCP(ctx context.Context, target string, timeout time.Duration) (net.Con
 
 // ipBindAddressNoPort is IP_BIND_ADDRESS_NO_PORT: connect chooses the port, so that each source address has all of them for itself.
 const ipBindAddressNoPort = 24
+
+// maxSources keeps the addresses of sourceOf within 127.0.0.0/24.
+const maxSources = 250
 
 // sourceOf gives each worker one of n loopback addresses.
 func sourceOf(worker, n int) *net.TCPAddr {

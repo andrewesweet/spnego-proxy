@@ -34,13 +34,14 @@ var bulkFaults = []fault{
 	{"zeros", 4 << 10, func(b []byte) []byte { clear(b); return b }},
 }
 
+// startBulkRelay puts the fault into the first tunnel and into the first of the other connections.
 func startBulkRelay(t *testing.T, to string, f *fault, up bool, at int64) string {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	var conns atomic.Int64
+	var conns, tunnels, others atomic.Int64
 	relay := func(client net.Conn) {
 		defer client.Close()
 		server, err := net.Dial("tcp4", to)
@@ -50,16 +51,21 @@ func startBulkRelay(t *testing.T, to string, f *fault, up bool, at int64) string
 		defer server.Close()
 		n := conns.Add(1)
 		in, out := bufio.NewReader(client), bufio.NewReader(server)
+		kind := &others
+		if method, _ := in.Peek(7); string(method) == "CONNECT" {
+			kind = &tunnels
+		}
+		faulty := kind.Add(1) == 1
 		token := base64.StdEncoding.EncodeToString(fmt.Appendf(nil, "%s-%d", t.Name(), n))
 		if passHeader(server, in, "Proxy-Authorization: Negotiate "+token+"\r\n") != nil {
 			return
 		}
 		go func() {
 			defer server.Close()
-			pass(server, in, f, up && n == 1, at)
+			pass(server, in, f, up && faulty, at)
 		}()
 		if passHeader(client, out, "") == nil {
-			pass(client, out, f, !up && n == 1, at)
+			pass(client, out, f, !up && faulty, at)
 		}
 	}
 	go func() {

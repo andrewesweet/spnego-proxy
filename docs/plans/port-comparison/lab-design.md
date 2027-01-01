@@ -135,7 +135,7 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S2max | S2, each of 64 clients opening the next tunnel when the last one is closed | tunnels/s |
 | S1light, S1mid, S1high, S2light, S2mid, S2high | S1 and S2 at three fixed rates | p50, p99, p99.9 and p99 minus p50, from the time a request was due |
 | S3 | 1 MiB bodies, 16 connections, each way | CPU s per GiB, one figure per direction |
-| S3down, S3up, S3both | 1 MiB bodies, 16 connections, as fast as they go for 5 s | GiB/s |
+| S3down, S3up, S3both | 1 MiB bodies, 16 connections, as fast as they go for 5 s; in S3both 8 download and 8 upload | GiB/s |
 | S4down, S4up, S4both | 16 tunnels, as fast as they go for 5 s; each MiB has a checked tag | GiB/s |
 | S1bulk | S1light beside 4 downloading tunnels at full speed | p50, p99, p99.9 and p99 minus p50 of the small requests |
 | S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s; on two cores the time for the fixed bytes instead |

@@ -80,11 +80,17 @@ func TestSmallRequestsBesideFlows(t *testing.T) {
 	if res.Success != 30 || res.Latency.Count != 20 || res.Beside.Count != 10 || res.Errors.Total() != 0 || res.BulkTunnels != 2 || res.BulkErrors.Total() != 0 || res.BytesReceived == 0 {
 		t.Errorf("%+v, upstream %+v", res, st)
 	}
-	if fakes := len(st.TokenSample); fakes == 0 || !OwnToken(fakeToken()) || OwnToken("bWl4") {
-		t.Error("the lab mixes up its own tokens and those of a proxy")
+	own := 0
+	for _, token := range st.TokenSample {
+		if OwnToken(token) {
+			own++
+		}
+	}
+	if own != 1 || len(st.TokenSample) != 5 {
+		t.Errorf("%d of %d tokens count as the lab's, want 1 of 5", own, len(st.TokenSample))
 	}
 	lost, _ := runFlowThrough(t, ModeS1bulk, &bulkFaults[1], false, false, 100_000)
-	if lost.BulkTunnels > 1 && lost.Errors.Total() == 0 {
+	if lost.BulkTunnels != 1 || lost.BulkErrors.Total() == 0 || lost.Errors.Total() != 0 {
 		t.Errorf("a lost byte beside the requests went unnoticed: %+v", lost)
 	}
 }

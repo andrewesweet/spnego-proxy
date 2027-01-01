@@ -33,6 +33,9 @@ func TestBenchRefusesHelpersOfAnotherTree(t *testing.T) {
 	t.Setenv("LAB_NO_LOCK", "1")
 	t.Setenv(netEnv, "host")
 	for _, allowed := range []bool{false, true} {
+		if tree, err := helperTree(t.Context(), root, allowed); (err == nil) != allowed || (tree != "") != allowed {
+			t.Errorf("allowed=%t: tree %q, %v", allowed, tree, err)
+		}
 		args := []string{"-c", "go", "-scenarios", "S8"}
 		if allowed {
 			args = append(args, "-other-tree")
@@ -50,7 +53,7 @@ func TestBenchRefusesHelpersOfAnotherTree(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if refused := strings.Contains(string(said), "give -other-tree"); code == 0 || refused == allowed {
+		if refused := strings.Contains(string(said), "give -other-tree"); code == 0 || refused == allowed || strings.Contains(string(said), "not defined") {
 			t.Errorf("-other-tree=%t: code %d: %s", allowed, code, said)
 		}
 	}

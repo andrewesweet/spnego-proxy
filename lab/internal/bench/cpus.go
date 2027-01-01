@@ -12,6 +12,7 @@ import (
 type helperCPUs struct {
 	generator, upstream         string
 	bulkGenerator, bulkUpstream string
+	named                       bool // the user chose CPUs, so no scenario swaps them
 }
 
 // split gives the side that sends most of the bytes most of the CPUs.
@@ -19,7 +20,7 @@ func (h helperCPUs) split(scenario string) (generator, upstream string) {
 	switch {
 	case scenario == "S4" || scenario == "S4up":
 		return h.bulkGenerator, h.bulkUpstream
-	case scenario == "S4down" && h.bulkGenerator != h.generator:
+	case scenario == "S4down" && !h.named:
 		return h.bulkUpstream, h.bulkGenerator
 	}
 	return h.generator, h.upstream
@@ -43,7 +44,7 @@ func chooseHelperCPUs(online []int, generator, upstream string) (helperCPUs, err
 		}
 	}
 	if generator != "" && upstream != "" {
-		return helperCPUs{generator, upstream, generator, upstream}, nil
+		return helperCPUs{generator, upstream, generator, upstream, true}, nil
 	}
 	var free []int
 	for _, cpu := range online {
@@ -56,14 +57,14 @@ func chooseHelperCPUs(online []int, generator, upstream string) (helperCPUs, err
 			"Name CPUs with both LAB_GENERATOR_CPUS and LAB_UPSTREAM_CPUS. With -budget 1 the proxy uses only 0 and 2", formatCPUs(online))
 	}
 	half, quarter := len(free)/2, max(1, len(free)/4)
-	h := helperCPUs{formatCPUs(free[half:]), formatCPUs(free[:half]), formatCPUs(free[quarter:]), formatCPUs(free[:quarter])}
+	h := helperCPUs{formatCPUs(free[half:]), formatCPUs(free[:half]), formatCPUs(free[quarter:]), formatCPUs(free[:quarter]), false}
 	if generator != "" || upstream != "" {
 		if generator != "" {
 			h.generator = generator
 		} else {
 			h.upstream = upstream
 		}
-		h.bulkGenerator, h.bulkUpstream = h.generator, h.upstream
+		h.bulkGenerator, h.bulkUpstream, h.named = h.generator, h.upstream, true
 	}
 	return h, nil
 }
