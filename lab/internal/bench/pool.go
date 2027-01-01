@@ -360,7 +360,7 @@ func (in *comparisonInput) add(prefix string, p *pool, compared func(scenario st
 		over[sc] = p.tooManyExcused(sc)
 	}
 	for _, row := range p.rows {
-		if row.Discarded || !compares(row.Contestant) {
+		if row.Discarded {
 			continue
 		}
 		k := slot{row.Scenario, row.Contestant, row.Block}
@@ -368,7 +368,7 @@ func (in *comparisonInput) add(prefix string, p *pool, compared func(scenario st
 			return fmt.Errorf("duplicate retained row for %s block %d %s", k.scenario, k.block, k.name)
 		}
 		seen[k] = true
-		if !row.Valid || over[row.Scenario][row.Contestant] != "" {
+		if !compares(row.Contestant) || !row.Valid || over[row.Scenario][row.Contestant] != "" {
 			continue
 		}
 		metrics := map[string]float64{}

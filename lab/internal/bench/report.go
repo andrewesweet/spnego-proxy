@@ -66,7 +66,11 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		var parts []string
 		for _, sc := range opts.Scenarios {
 			if r := rates[sc]; r > 0 {
-				parts = append(parts, fmt.Sprintf("%s=%.0f req/s", sc, r))
+				unit := "req/s"
+				if loadLevels[sc].of == "S2" {
+					unit = "tunnels/s"
+				}
+				parts = append(parts, fmt.Sprintf("%s=%.0f %s", sc, r, unit))
 			}
 		}
 		fmt.Fprintf(&b, "%s\n", strings.Join(parts, ", "))

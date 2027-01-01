@@ -2,6 +2,7 @@ package bench
 
 import (
 	"fmt"
+	"math"
 	"math/rand"
 	"slices"
 	"strings"
@@ -50,7 +51,7 @@ func checkLoads(opts Options) error {
 			continue
 		}
 		rates := opts.Loads[l.of]
-		if len(rates) != 3 || rates[0] <= 0 || rates[1] <= rates[0] || rates[2] <= rates[1] {
+		if len(rates) != 3 || !(0 < rates[0] && rates[0] < rates[1] && rates[1] < rates[2] && !math.IsInf(rates[2], 1)) {
 			return fmt.Errorf("%s needs -loads-s%s with a light, a middle and a high rate, e.g. 2000,8000,14000", sc, l.of[1:])
 		}
 	}

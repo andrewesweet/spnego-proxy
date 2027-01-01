@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -73,6 +74,30 @@ func TestDirectIsComparedOnlyOnRequest(t *testing.T) {
 	}
 }
 
+func TestDirectIsComparedAfterTheRace(t *testing.T) {
+	var rows []Row
+	for block := range 8 {
+		rows = append(rows, latencyRow(block, "a", 3*time.Millisecond), latencyRow(block, DirectName, time.Millisecond))
+	}
+	dir := plantedSession(t, rows)
+	text, err := Report([]string{"p=" + dir}, ReportOptions{Pair: [2]string{"a", DirectName}, Metrics: []string{"p/" + rows[0].Scenario + "/p50_ms"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"| p/S2light/p50_ms | lower | 8 | 3.0", "S2light=200 tunnels/s"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the report lacks %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestTwoRowsOfDirectForOneBlock(t *testing.T) {
+	rows := []Row{latencyRow(0, "a", time.Millisecond), latencyRow(0, "b", time.Millisecond), latencyRow(0, DirectName, time.Millisecond), latencyRow(0, DirectName, time.Millisecond)}
+	if _, err := PoolReport([]string{plantedSession(t, rows)}, nil); err == nil || !strings.Contains(err.Error(), "duplicate") {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestLoadsAreRisingAndComplete(t *testing.T) {
 	for _, tc := range []struct {
 		scenario string
@@ -84,6 +109,8 @@ func TestLoadsAreRisingAndComplete(t *testing.T) {
 		{"S1mid", []float64{1, 2}, false},
 		{"S1mid", []float64{1, 3, 2}, false},
 		{"S1mid", []float64{0, 1, 2}, false},
+		{"S1mid", []float64{1, math.NaN(), 2}, false},
+		{"S1mid", []float64{1, 2, math.Inf(1)}, false},
 		{"S1", nil, true},
 	} {
 		if err := checkLoads(Options{Scenarios: []string{tc.scenario}, Loads: map[string][]float64{"S1": tc.loads}}); (err == nil) != tc.ok {
