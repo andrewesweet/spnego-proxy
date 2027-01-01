@@ -3,6 +3,7 @@ namespace proxy
 /// A pair in this table owes either a whole request or a whole answer. The
 /// ordinary session stays at the start of the first request until we leave.
 struct Run {
+    model: Model = Model {}
     client: i32 = -1
     server: i32 = -1
     from: u64 = 0
@@ -41,10 +42,11 @@ fn Session.run(s: Session) -> Run {
         .Empty => 0,
         _ => return Run {},
     }
+    if rep.view().pattern.went.len() > HEAD_READ { return Run {} }
     if rep.view().pattern.came.len() + body > HEAD_READ || req.view().went.len() > HEAD_READ { return Run {} }
     Run {
         client: s.client.fd, server: s.server.fd, from: s.client.serial, back: s.server.serial, mark: s.mark
-        body
+        body, model: Model.of(req.view(), rep.view().pattern, rep.view().date_from_end)
     }
 }
 
@@ -78,7 +80,7 @@ enum Step {
 const POLLPRI: i16 = 2
 const POLLRDHUP: i16 = 0x2000
 
-fn Run.step(mut r: Run, w: Work, serial: u64, now: u64, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, mut date: DateText)
+fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, mut date: DateText)
     -> Step needs { std.sys.Clock, Sockets } {
     if serial != (if r.waiting { r.back } else { r.from }) { return .Ordinary }
     let got = try Sockets.read(if r.waiting { r.server } else { r.client }, mut input.slice_mut(0, HEAD_READ))
@@ -89,18 +91,16 @@ fn Run.step(mut r: Run, w: Work, serial: u64, now: u64, mut input: std.bytes.Byt
     }
     out.clear()
     if r.waiting {
-        let .Some(rep) = w.seen else { return .Input(n) }
-        let head = rep.view().pattern.fit(input.view_range(0, n), mut out)
+        let head = r.model.fit(true, input.view_range(0, n), mut out)
         if head == 0 || n != head + r.body { return .Input(n) }
-        let offset = rep.view().date_from_end
+        let offset = r.model.date
         if offset > 0 {
             date.turn_to(std.sys.Clock.wall())
             out.copy_from_str(out.len() - offset, date.text, 0, date.text.len())
         }
         out.push_bytes(input.view_range(head, n))
     } else {
-        let .Some(req) = w.pattern else { return .Input(n) }
-        if req.view().fit(input.view_range(0, n), mut out) != n { return .Input(n) }
+        if r.model.fit(false, input.view_range(0, n), mut out) != n { return .Input(n) }
         let one = Polled { fd: r.server, wants: POLLIN | POLLPRI | POLLRDHUP }
         if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { return .Input(n) }
     }
@@ -125,7 +125,7 @@ fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEven
         return false
     }
     let reply = l.runs.pairs[i].waiting
-    let step = l.runs.pairs[i].step(l.slots[i].session.work[0], serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
+    let step = l.runs.pairs[i].step(serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
     if step is .Sent { l.arm(hub, i); return true }
     l.resume(i)
     match step {
