@@ -281,7 +281,10 @@ func (r *runner) runTunnels(ctx context.Context, name string, c Contestant, budg
 	}
 	r.opts.Workload.apply(&cfg)
 	if needsManyPorts(name) {
-		cfg.Sources = manySources
+		row.Sources, row.BindMs = r.sources, r.bindMs
+		if r.sources > 1 {
+			cfg.Sources = r.sources
+		}
 	}
 	if isLoadLevel(name) {
 		cfg.Workers = loadLevelTunnels

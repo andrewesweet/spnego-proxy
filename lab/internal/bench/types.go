@@ -201,6 +201,8 @@ type Row struct {
 	Windows             []load.Window      `json:"latency_windows,omitempty"`
 	ClockGaps           []clockGap         `json:"clock_gaps,omitempty"`
 	ClockWatched        bool               `json:"clock_watched,omitempty"`
+	Sources             int                `json:"generator_sources,omitempty"`
+	BindMs              float64            `json:"bind_ms,omitempty"`
 	LabCPU              float64            `json:"lab_cpu_seconds"`
 	SystemCPU           float64            `json:"system_cpu_seconds"`
 	UnassignedCPU       float64            `json:"unassigned_cpu_seconds"`

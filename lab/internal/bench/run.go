@@ -335,6 +335,15 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		r.winNote = "powershell.exe absent"
 	}
 
+	if slices.ContainsFunc(opts.Scenarios, needsManyPorts) {
+		binds, err := timeBinds(bindProbes)
+		if err != nil {
+			return nil, fmt.Errorf("time of a bind(): %w", err)
+		}
+		r.sources, r.bindMs = sourcesFor(binds)
+		r.progressf("one bind() takes %.3f ms: new tunnels come from %d of the loopback addresses", r.bindMs, r.sources)
+	}
+
 	scenarioSet := map[string]bool{}
 	for _, sc := range opts.Scenarios {
 		scenarioSet[sc] = true

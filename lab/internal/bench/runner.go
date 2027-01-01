@@ -358,6 +358,8 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 type runner struct {
 	kdc          *env.KDC
 	genPID       int
+	sources      int
+	bindMs       float64
 	cpus         helperCPUs
 	up           *upstreamProc
 	upstreams    map[string]*upstreamProc
