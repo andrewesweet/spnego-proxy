@@ -2439,3 +2439,40 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, from splice towards hot
+
+A measurement relay for S1 only. Use a private network, trusted loopback
+peers and a disposable KDC as for the other relays. Build one executable
+and set BLOOD_FLOOR_LEVEL in its environment. Each level keeps the earlier
+changes. Level zero measures the cost of the scaffolding against splice.
+
+| Level | Addition |
+| --- | --- |
+| 0 | Relay with no extra work selected |
+| 1 | The proxy's keepalive settings on the listener and dials |
+| 2 | Read into a worker's fixed buffer |
+| 3 | Check the idle server with poll before each reuse |
+| 4 | Learn both head patterns for each pair, match the gaps and refresh the date |
+| 5 | Schedule read and reply deadlines in a heap by pair |
+
+The last two levels allocate separate tables. Earlier levels retain the
+original stride between sockets. A pattern carries only the head. The
+body always comes from the current input. The first request on a dial
+is ineligible for replay. A non-zero result from the check at level three
+ends the pair. Deadlines here cover complete small messages only. The
+relay still omits the proxy's policy and general handling of errors.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.steps.main -o "$out/steps"
+for level in 0 1 2 3 4 5
+do
+    printf '#!/bin/sh\nexport BLOOD_FLOOR_LEVEL=%s\nexec "$(dirname "$0")/steps" "$@"\n' "$level" > "$out/step$level"
+    chmod +x "$out/step$level"
+done
+```
+
+All six settings completed 700 requests each on 64 connections.
+A separate test learns the two directions and compares the third
+rewritten head with the ordinary relay output. The suite passed
+332 tests with no lint findings.

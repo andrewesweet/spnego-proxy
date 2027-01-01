@@ -9,14 +9,24 @@ const TCP_DEFER_ACCEPT: i32 = 9
 
 pub fn floor_main(mode: Transport) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    floor_start(mode, 0)
+}
+
+pub fn floor_steps_main(level: u8) -> u8
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    floor_start(.Splice, if level <= 5 { level } else { 0 })
+}
+
+fn floor_start(mode: Transport, level: u8) -> u8
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let .Ok(opts) = try Options.parse(std.os.args()) else { return 2 }
     let .Ok(local) = try std.sys.SocketAddr.parse(opts.addr) else { return 2 }
     let .Ok(remote) = try std.sys.SocketAddr.parse(opts.proxy) else { return 2 }
     if local.ip().text() != "127.0.0.1" || remote.ip().text() != "127.0.0.1" || opts.upstream_tls { return 2 }
-    floor_run(opts, remote, mode)
+    floor_run(opts, remote, mode, level)
 }
 
-fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport) -> u8
+fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport, level: u8) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let .Ok(guard) = try open_source(opts) else { return 1 }
     let .Ok(config) = try build_config(opts) else { return 1 }
@@ -28,7 +38,8 @@ fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport) -> u8
         signals.close() ?? ()
         return 1
     }
-    let .Ok(listener) = try listen(opts.addr, false, 0) else {
+    let keepalive = if level >= 1 { nanos(opts.keepalive) } else { 0 }
+    let .Ok(listener) = try listen(opts.addr, false, keepalive) else {
         free_boxes(move boxes)
         signals.close() ?? ()
         return 1
@@ -49,7 +60,7 @@ fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport) -> u8
         for id in 0..hub.lanes {
             tasks.push_linear(fork {
                 provide { Kdc.Mit(principal, spn) } {
-                    if mode == .Ring { ring_loop(hub, id, remote) } else { floor_loop(hub, id, remote, mode) }
+                    if mode == .Ring { ring_loop(hub, id, remote) } else { floor_loop(hub, id, remote, mode, level) }
                     std.os.exit(1)
                 }
             })
@@ -77,6 +88,7 @@ fn floor_token(hub: Hub, id: u64) -> Option<str> needs { Kdc, std.sys.Clock } {
 }
 
 struct Envelope {
+    date_at: u64 = 0
     via: str
     date: DateText = DateText {}
 }
@@ -102,6 +114,7 @@ fn Envelope.head(mut e: Envelope, raw: [u8], end: u64, side: u64, tunnel: bool, 
     if reply {
         e.date.turn_to(std.sys.Clock.wall())
         out.push_str("Date: ")
+        e.date_at = out.len()
         out.push_str(e.date.text)
         out.push_str("\r\n")
     }

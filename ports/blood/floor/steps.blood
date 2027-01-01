@@ -1,0 +1,11 @@
+namespace proxy.floor.steps
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let text = std.sys.Env.var("BLOOD_FLOOR_LEVEL") ?? ""
+    let n = std.num.parse_u64(text) ?? 6
+    let level: u8 = if n <= 5 { n.to_u8() } else { 0 }
+    provide { proxy.Log.Live(false), proxy.Krb5, proxy.Krb5Grant.Live, proxy.CMemory, proxy.Ciphers, proxy.Resolver,
+        proxy.Directory.Live, proxy.Sockets, proxy.OpenSsl, std.tasks.PoolTasks } {
+        proxy.floor_steps_main(level)
+    }
+}

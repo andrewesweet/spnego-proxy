@@ -1,0 +1,32 @@
+namespace proxy
+
+test "the relay learns both directions and copies only a matching head" {
+    provide { std.sys.Clock.Test } {
+        let envelopes = Envelope { via: "Via: 1.1 relay\r\n" }
+        let hits: u64 = 0
+        for request in [true, false] {
+            let r = Repeat {}
+            for n in 0..3 {
+                let wire = if request { "GET http://example.test/a$n HTTP/1.1\r\nHost: example.test\r\n\r\n" } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nX-Sequence: $n\r\n\r\n"
+                }
+                let source = std.bytes.of_str(wire)
+                let raw = source.view_of()
+                let out = std.bytes.Bytes.new()
+                let side: u64 = if request { 0 } else { 1 }
+                let _ = envelopes.head(raw, raw.len, side, false, "", mut out)
+                if n == 2 {
+                    let fitted = std.bytes.Bytes.new()
+                    assert r.fit(raw, mut fitted) == raw.len
+                    assert fitted.to_str()? == out.to_str()?
+                    if !request { assert r.body == 3 && r.date_from_end == out.len() - envelopes.date_at }
+                    hits += 1
+                    break
+                }
+                let offset = if request { 0 } else { out.len() - envelopes.date_at }
+                r.learn(side, raw, raw.len, out.view_of(), offset, true)
+            }
+        }
+        assert hits == 2
+    }
+}

@@ -1,5 +1,27 @@
 namespace proxy
 
+struct Repeat {
+    pattern: Option<Box<HeadPattern>> = .None
+    last: Option<Box<Head>> = .None
+    changes: Vec<u64> = []
+    path_changes: bool = false
+    has_path: bool = false
+    last_path: std.bytes.Span = std.bytes.Span { off: 0, len: 0 }
+    served: u64 = 0
+    patience: u8 = MOST_MISSES
+    body: u64 = 0
+    date_from_end: u64 = 0
+}
+
+@derive(Copy, Eq, Ord)
+struct StepDue {
+    at: u64
+    pair: u64
+}
+
+@derive(Copy)
+struct Alarm { deadline: u64 = NEVER, scheduled: u64 = NEVER }
+
 /// Even indices read the client and odd ones read the server. A blocked write
 /// belongs to the source. It suspends just that source until its peer has room.
 struct Leg {
@@ -24,21 +46,31 @@ struct Pump {
     mode: Transport
     poller: std.sys.Poller
     envelope: Envelope
+    level: u8 = 0
+    keepalive: u64 = 0
     legs: Vec<Leg> = []
     spare: Vec<u64> = []
     available: i32 = -1
     pipes: Pipes
     probe: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
     input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
+    input_used: u64 = 0
     output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072)
+    repeats: Vec<Repeat> = []
+    alarms: Vec<Alarm> = []
+    now: u64 = 0
+    timers: std.BinaryHeap<std.Reverse<StepDue>>
 }
 
-fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport)
+fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport, level: u8)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let p = Pump {
-        id, remote, mode, poller, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
+        id, remote, mode, poller, level, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
+        keepalive: if level >= 1 { hub.config.keepalive } else { 0 }
         pipes: Pipes { empty: [], open: 0, large: large_pipes(id, hub.lanes) }
+        input: if level >= 2 { std.bytes.Bytes.zeroed(READ_SIZE) } else { std.bytes.Bytes.with_capacity(READ_SIZE) }
+        timers: std.BinaryHeap.new()
     }
     p.run(hub) ?? ()
     std.sys.Poll.close(mut p.poller) ?? ()
@@ -53,7 +85,14 @@ fn Pump.run(mut p: Pump, hub: Hub)
     let until: u64 = 0
     loop {
         let busy = (p.mode == .Group && ready.len() >= 8) || (p.mode == .Burst && std.sys.Clock.now() < until)
-        std.sys.Poll.wait(mut p.poller, mut ready, if busy { .Some(0) } else { .None })?
+        let wait: Option<u64> = if busy {
+            .Some(0)
+        } else if p.level >= 5 && p.timers.peek_cloned() is .Some(top) {
+            let now = std.sys.Clock.now()
+            .Some(if top.value.at > now { top.value.at - now } else { 0 })
+        } else { .None }
+        std.sys.Poll.wait(mut p.poller, mut ready, wait)?
+        if p.level >= 5 { p.now = std.sys.Clock.now() }
         if p.mode == .Burst && !ready.is_empty() { until = std.sys.Clock.now() + 60_000 }
         let accept = false
         let passes: u64 = if p.mode == .Group && ready.len() >= 8 { 2 } else { 1 }
@@ -68,14 +107,17 @@ fn Pump.run(mut p: Pump, hub: Hub)
             }
         }
         first ^= 1
+        if p.level >= 5 { p.fire(p.now) }
         // Only now may an index from this batch name another pair.
-        if accept && backoff.accept(hub.listener, 0, std.sys.Clock.now()) is .Client { fd, .. } {
+        if accept && backoff.accept(hub.listener, p.keepalive, std.sys.Clock.now()) is .Client { fd, .. } {
             let i = p.legs.len()
             if (try p.spare.pop()).ok() is .Some(k) {
                 i = k
             } else {
                 p.legs.push(Leg {})
                 p.legs.push(Leg {})
+                if p.level >= 4 { p.repeats.push(Repeat {}); p.repeats.push(Repeat {}) }
+                if p.level >= 5 { p.alarms.push(Alarm {}) }
             }
             p.legs[i].fd = fd
             if p.mode == .Deferred && !p.read(hub, i) { p.release(i); continue }
@@ -93,7 +135,9 @@ fn Pump.release(mut p: Pump, pair: u64) needs { std.sys.Net } {
             p.pipes.open -= 1
         }
         p.legs[k] = Leg {}
+        if p.level >= 4 { p.repeats[k] = Repeat {} }
     }
+    if p.level >= 5 { p.alarms[pair / 2] = Alarm {} }
     p.spare.push(pair)
 }
 
@@ -150,23 +194,156 @@ fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.sys.Poll, Sockets, std.s
     true
 }
 
+fn map_out(raw: [u8], end: u64, old: u64) -> u64 {
+    let field = "\r\nContent-Length: "
+    let at = std.bytes.find(raw, 0, end, field)
+    if at >= end { return old }
+    let first = at + 2
+    let after = at + field.len()
+    if after > end { return old }
+    let around = after
+    let _ = std.bytes.parse_u64(raw[0..end], 10, mut around) ?? 0
+    let second = std.num.min(around + 2, end - 2)
+    if old <= first { old } else if old >= second { first + (old - second) } else { first }
+}
+
+
+fn Repeat.fit(r: Repeat, raw: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let .Some(p) = r.pattern else { return 0 }
+    p.view().fit(raw, mut out)
+}
+
+fn Repeat.learn(mut r: Repeat, side: u64, raw: [u8], end: u64, went_head: [u8], date_from_end: u64, allow: bool) {
+    let request = side & 1 == 0
+    let parsed = if request { try Head.request(raw[0..end]) } else { try Head.response(raw[0..end]) }
+    let h = match parsed {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let path_span: std.bytes.Span = if request {
+        let target = match try Target.of(h) {
+            .Ok(t) => t,
+            .Err(_) => return,
+        }
+        target.path
+    } else { std.bytes.Span { off: 0, len: 0 } }
+    let build = allow
+    let body: u64 = if request {
+        match try Head.request_framing(h) {
+            .Ok(.Empty) => 0,
+            _ => {
+                build = false
+                0
+            },
+        }
+    } else {
+        match try Head.response_framing(h, false) {
+            .Ok(.Length(n)) => n,
+            .Ok(.Empty) => 0,
+            _ => {
+                build = false
+                0
+            },
+        }
+    }
+    r.pattern = .None
+    if r.patience > 0 && r.last is .Some(kept) {
+        let old = kept.view()
+        let moved_path = request && r.has_path && old.bytes(r.last_path) != h.bytes(path_span)
+        r.changes = changing(old, h, r.changes)
+        if moved_path { r.path_changes = true }
+        r.patience -= 1
+    }
+    for k in 0..h.fields.len() {
+        let v = h.fields[k].value
+        h.fields[k].sent = map_out(raw, end, v.off.to_u64()).to_u32()
+    }
+    let path: Option<Path> = if request && r.path_changes {
+        .Some(Path { came: path_span, sent: map_out(raw, end, path_span.off.to_u64()) })
+    } else { .None }
+    if build && r.served > 0 && r.patience > 0 {
+        if HeadPattern.of(h, path, r.changes, went_head) is .Some(p) {
+            r.pattern = .Some(Box.new(p))
+            r.body = body
+            r.date_from_end = if request { 0 } else { date_from_end }
+        }
+    }
+    if request {
+        r.last_path = path_span
+        r.has_path = true
+    }
+    r.last = .Some(Box.new(h))
+    r.served += 1
+}
+
+fn Pump.arm(mut p: Pump, pair: u64, due: u64) {
+    p.alarms[pair / 2].deadline = due
+    if due < p.alarms[pair / 2].scheduled {
+        p.alarms[pair / 2].scheduled = due
+        p.timers.push(std.Reverse { value: StepDue { at: due, pair } })
+    }
+}
+
+fn Pump.after_send(mut p: Pump, hub: Hub, i: u64, now: u64, tunnel: bool) {
+    if p.level < 5 || tunnel || p.legs[i].left != 0 { return }
+    let pair = i & ~1
+    let due = if i & 1 != 0 { hub.config.read_timeout.after(now) } else { hub.config.response_timeout.after(now) }
+    p.arm(pair, due)
+}
+
+fn Pump.fire(mut p: Pump, now: u64) needs { std.sys.Net } {
+    if p.level < 5 { return }
+    while p.timers.peek_cloned() is .Some(top) && top.value.at <= now {
+        let _ = p.timers.pop()
+        let pair = top.value.pair
+        if pair + 1 >= p.legs.len() || p.legs[pair].fd < 0 { continue }
+        if p.alarms[pair / 2].scheduled != top.value.at { continue }
+        p.alarms[pair / 2].scheduled = NEVER
+        let due = p.alarms[pair / 2].deadline
+        if due == NEVER { continue }
+        if due > now {
+            p.alarms[pair / 2].scheduled = due
+            p.timers.push(std.Reverse { value: StepDue { at: due, pair } })
+            continue
+        }
+        p.alarms[pair / 2].deadline = NEVER
+        p.release(pair)
+    }
+}
+
 fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
     let left = p.legs[i].left
     if p.mode != .Copy && p.legs[i].bulk && left > 0 {
         if p.pipes.lend() is .Some(pipe) { return p.transfer(i, pipe) }
     }
-    p.input.clear()
-    if !p.legs[i].partial.is_empty() { p.input.push_bytes(p.legs[i].partial.view_of()) }
-    let start = p.input.len()
-    let fd = std.os.from_raw(p.legs[i].fd)
     let most = if left == 0 { HEAD_READ } else { std.num.min(left, READ_SIZE) }
-    let got = try std.sys.Net.recv_upto(fd, mut p.input, most)
-    let _ = std.os.into_raw(move fd)
-    let n = match got {
-        .Ok(0) => return p.finish(i),
-        .Ok(n) => n,
-        .Err(e) => return e.kind is .WouldBlock,
+    let (start, used) = if p.level >= 2 {
+        let partial_len = p.legs[i].partial.len()
+        if partial_len + most > p.input.len() { p.input.resize(partial_len + most, 0) }
+        if partial_len > 0 { p.input.copy_from_slice(0, p.legs[i].partial.view_of(), 0, partial_len) }
+        let got = try Sockets.read(p.legs[i].fd, mut p.input.slice_mut(partial_len, partial_len + most))
+        let n = match got {
+            .Ok(0) => return p.finish(i),
+            .Ok(n) => n.to_u64(),
+            .Err(e) => return e.code == EAGAIN || e.code == EINTR,
+        }
+        (partial_len, partial_len + n)
+    } else {
+        p.input.clear()
+        if !p.legs[i].partial.is_empty() { p.input.push_bytes(p.legs[i].partial.view_of()) }
+        let before = p.input.len()
+        let fd = std.os.from_raw(p.legs[i].fd)
+        let got = try std.sys.Net.recv_upto(fd, mut p.input, most)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(0) => return p.finish(i),
+            .Ok(_) => (),
+            .Err(e) => return e.kind is .WouldBlock,
+        }
+        (before, p.input.len())
     }
+    p.input_used = used
+    let n = used - start
     let j = i ^ 1
     if n == most { p.legs[i].level = true }
     if left != 0 {
@@ -175,30 +352,66 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
         if p.legs[i].bulk { p.legs[i].level = true }
         return p.send(i, false)
     }
-    let .Some(end) = head_end(p.input.view_of(), start) else {
-        if p.input.len() > MAX_HEAD { return false }
+    let raw = p.input.view_range(0, used)
+    let .Some(end) = head_end(raw, start) else {
+        if used > MAX_HEAD { return false }
         if p.mode == .Quiet && i & 1 == 0 {
             // A client using Nagle may need the ACK before it can finish the head.
             let _ = Sockets.set_int(p.legs[i].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 1 }, 4)
         }
-        p.legs[i].partial.push_bytes(p.input.view_range(start, start + n))
+        p.legs[i].partial.push_bytes(raw[start..used])
         return true
     }
     p.legs[i].partial.clear()
+    let reply = i & 1 != 0
+    let reused = p.legs[j].fd >= 0
+    let tunnel = if reply { p.legs[j].left == NEVER } else { raw.starts_with("CONNECT ") }
+    p.output.clear()
+    let hit = false
     let token: str = ""
-    if p.legs[j].fd < 0 {
-        let .Some(fresh) = floor_token(hub, p.id) else { return false }
-        token = fresh
-        p.legs[j].fd = p.dial()
-        if p.legs[j].fd < 0 { return false }
-        if p.mode == .Delay {
-            let _ = Sockets.set_int(p.legs[j].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+    if p.level >= 4 && reused && !tunnel {
+        let fitted = p.repeats[i].fit(raw, mut p.output)
+        if fitted > 0 && fitted == end {
+            if reply {
+                let here = used - fitted
+                if here <= p.repeats[i].body {
+                    let offset = p.repeats[i].date_from_end
+                    if offset > 0 {
+                        p.envelope.date.turn_to(std.sys.Clock.wall())
+                        p.output.copy_from_str(p.output.len() - offset, p.envelope.date.text, 0, p.envelope.date.text.len())
+                    }
+                    p.output.push_bytes(raw[fitted..used])
+                    p.legs[i].left = p.repeats[i].body - here
+                    p.repeats[i].patience = MOST_MISSES
+                    hit = true
+                }
+            } else if used == fitted {
+                p.legs[i].left = 0
+                p.repeats[i].patience = MOST_MISSES
+                hit = true
+            }
+        }
+        if !hit { p.output.clear() }
+    }
+    if !hit {
+        if p.legs[j].fd < 0 {
+            let .Some(fresh) = floor_token(hub, p.id) else { return false }
+            token = fresh
+            p.legs[j].fd = p.dial()
+            if p.legs[j].fd < 0 { return false }
+            if p.keepalive != 0 { set_keepalive(p.legs[j].fd, p.keepalive) }
+            if p.mode == .Delay {
+                let _ = Sockets.set_int(p.legs[j].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+            }
+        }
+        p.legs[i].left = p.envelope.head(raw, end, i, tunnel, token, mut p.output)
+        if p.level >= 4 && !tunnel {
+            let out_head = p.output.len() - (used - end)
+            let went = p.output.view_range(0, out_head)
+            let date_from_end = if reply { out_head - p.envelope.date_at } else { 0 }
+            p.repeats[i].learn(i, raw, end, went, date_from_end, token.is_empty())
         }
     }
-    let reply = i & 1 != 0
-    let tunnel = if reply { p.legs[j].left == NEVER } else { p.input.view_of().starts_with("CONNECT ") }
-    p.output.clear()
-    p.legs[i].left = p.envelope.head(p.input.view_of(), end, i, tunnel, token, mut p.output)
     p.legs[i].bulk = !tunnel && p.legs[i].left >= HEAD_READ
     if p.legs[i].bulk { p.legs[i].level = true }
     if p.mode == .Paced && reply && p.legs[i].bulk {
@@ -209,11 +422,17 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
         let seen = try Sockets.peek(p.legs[j].fd, mut p.probe.slice_mut(0, 1), PEEK_FLAGS)
         if !(seen is .Err(e) && e.code == EAGAIN) { return false }
     }
-    p.send(i, true)
+    if p.level >= 3 && !reply && reused && !tunnel {
+        let one = Polled { fd: p.legs[j].fd, wants: POLLIN | POLLPRI | POLLRDHUP }
+        if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { return false }
+    }
+    let sent = p.send(i, true)
+    if sent && p.level >= 5 { p.after_send(hub, i, p.now, tunnel) }
+    sent
 }
 
 fn Pump.send(mut p: Pump, i: u64, head: bool) -> bool needs { Sockets } {
-    let data = if head { p.output.view_of() } else { p.input.view_of() }
+    let data = if head { p.output.view_of() } else { p.input.view_range(0, p.input_used) }
     let sent = match try Sockets.send(p.legs[i ^ 1].fd, data, 0) {
         .Ok(n) => n.to_u64(),
         .Err(e) => if e.code == EAGAIN { 0 } else { return false },
