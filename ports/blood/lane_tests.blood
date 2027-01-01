@@ -411,10 +411,12 @@ test "a failed write to the TLS peer releases both connections" {
 }
 
 test "a loop whose poller fails gives its connections and their places back" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Capture, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         assert r.hub.active.load(.SeqCst) == 1
         r.l.abandon(r.hub)
+        assert r.l.reports.is_empty()
+        assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("tunnel closed")
         assert !r.is_live() && r.l.stopping
         assert r.hub.active.load(.SeqCst) == 0
         assert r.hub.released.load(.SeqCst) == 1
@@ -910,6 +912,32 @@ test "an answer over TLS survives a write that failed before it was read" {
         }
         let answer = std.text.from_utf8_lossy(r.client.rx.view_of())
         assert answer.starts_with("HTTP/1.1 413 ") && answer.ends_with("full")
+        r.end()
+    }
+}
+
+test "a server can finish after the poller has returned the next client event" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        for _ in 0..3 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert read_wire(mut far)
+            far.rx.clear()
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            r.go_on()
+        }
+        say(mut r.client, GET_ONE)
+        assert r.woken() == 1
+        let ev = r.ready[0]
+        assert ev.readable && ev.token.raw >> SLOT_BITS == r.l.slots[0].session.client.serial
+        far.finish = true
+        assert flush(mut far)
+        r.l.on_event(r.hub, ev, 0)
+        assert !read_wire(mut far) && far.eof && far.rx.is_empty()
+        close_wire(far)
         r.end()
     }
 }

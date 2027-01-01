@@ -51,6 +51,10 @@ fn run(opts: Options)
     if opts.problem() is .Some(why) {
         fail Refusal { msg: "invalid flag value", attrs: [attr("error", why)], show_usage: true }
     }
+    // OpenSSL, splice and the tunnel log can all write to a closed pipe or socket.
+    if Sockets.on_signal(SIGPIPE, SIG_IGN) == std.u64.MAX {
+        fail Refusal { msg: "cannot ignore SIGPIPE" }
+    }
     let guard = open_source(opts)?
     let listener = listen(opts.addr, split_csv(opts.allowed_ips).is_empty(), nanos(opts.keepalive)) catch {
         Refusal { msg, attrs, .. } => {
@@ -60,8 +64,6 @@ fn run(opts: Options)
     }
     errdefer std.sys.Net.close_quiet(move listener)
     let config = build_config(opts)?
-    // OpenSSL and splice(2) raise SIGPIPE when they write to a connection that is gone.
-    let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
     // Threads inherit the blocked signals, so this comes before the first fork.
     let signals = std.sys.Signals.open([.Int, .Term]) catch {
         std.sys.IoError { kind, .. } => fail refused("cannot watch signals", io_text(kind)),

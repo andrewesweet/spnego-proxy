@@ -771,7 +771,10 @@ fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Socket
         if l.slots[i].is_live() { l.close(hub, i, !hub.force.load(.SeqCst)) }
     }
     if !l.stopping { l.leave_listener(hub) }
-    while hub.expects_tunnels(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
+    loop {
+        if !l.reports.is_empty() { Log.flush(mut l.reports) }
+        if !hub.expects_tunnels(l.id) { break }
+        let .Ok(mail) = try hub.boxes[l.id].letters.recv() else { break }
         if move mail is .Tunnels { parcels } {
             for i in l.settle(hub, parcels) {
                 l.close(hub, i, !hub.force.load(.SeqCst))

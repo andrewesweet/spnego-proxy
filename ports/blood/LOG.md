@@ -2464,3 +2464,22 @@ Build as for whole. The profile uses the same six loads with full LTO.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+### Write complete tunnel lines from the worker buffer
+
+`quill` starts with `ledger`. Write the newline into the worker's buffer.
+Pass whole records to the standard error stream as bytes. Reuse the
+buffer after an ordinary batch. Throw it away after an oversized line.
+Startup must succeed in ignoring SIGPIPE before any worker runs.
+Other messages still use the standard guarded line writer.
+
+A pipe with no reader must not stop forwarding. Each tunnel must still
+have one record with the final counts. Keep each write within the Linux
+pipe limit unless a single record exceeds it. As with ledger, a crash
+can lose up to one unfinished batch per worker. Debug records go out at
+once. On a poller failure flush before waiting for a worker to hand
+over its remaining tunnels. The poller failure test found a record
+still in memory before that change. It now checks the output too.
+
+The earlier race found no clear gain from the mask alone. Compare with
+ledger to measure the combined cost of the mask, allocation and copy.

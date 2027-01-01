@@ -31,11 +31,11 @@ pub shareable service Log {
 pub layer Log.Live(debug: bool): Log needs { std.sys.Stdio, std.sys.Clock } {
     fn tunnel(mut lines: std.bytes.Bytes, client: str, target: str, reason: str, up: u64, down: u64, server: str) {
         let start = lines.len()
-        if start > 0 { lines.push_byte('\n') }
         append_tunnel(mut lines, std.sys.Clock.wall(), client, target, reason, up, down, server)
-        if lines.len() >= PIPE_BYTES && start > 0 {
-            std.sys.Stdio.eprintln(lines.to_str_range(0, start) ?? "")
-            lines.consume(start + 1)
+        lines.push_byte('\n')
+        if lines.len() > PIPE_BYTES && start > 0 {
+            std.sys.Stdio.write_err_bytes(lines.view_range(0, start)) ?? ()
+            lines.consume(start)
         }
         if debug || lines.len() >= PIPE_BYTES { write_lines(mut lines) }
     }
@@ -79,12 +79,13 @@ pub fn log_line(at: std.time.Timestamp, level: Level, msg: str, attrs: Vec<Attr>
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-/// Leave room for the newline added by eprintln. A larger line travels alone.
+/// Linux pipes keep a write of this size together. A larger line travels alone.
 const PIPE_BYTES: u64 = 4096
 
 fn write_lines(mut lines: std.bytes.Bytes) needs { std.sys.Stdio } {
     if lines.is_empty() { return }
-    std.sys.Stdio.eprintln(std.bytes.Bytes.into_str_lossy(std.mem.take(mut lines)))
+    std.sys.Stdio.write_err_bytes(lines.view_of()) ?? ()
+    if lines.len() > PIPE_BYTES { lines = std.bytes.Bytes.new() } else { lines.clear() }
 }
 
 fn append_tunnel(mut out: std.bytes.Bytes, at: std.time.Timestamp, client: str, target: str, reason: str, up: u64, down: u64, server: str) {
