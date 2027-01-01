@@ -2398,3 +2398,16 @@ failed when the loop ignored the readiness result, and passed with the check res
 This is a scouting build. Compare 64 and 512 clients, changing fields and S7. The test for
 a quiet client brings the session up to date before inspecting its count. The new split-answer
 test checks both deadlines and a return from a run with changing paths and bodies.
+
+## Ceiling experiment, 1 January 2027, waiting for a quick reply
+
+In the compact loop, try the readiness queue without sleeping just after sending a request.
+Wait only while a reply is due, and stop at the next timer, twice the recent mean reply time,
+50 µs or 96 polls, whichever comes first. The clock starts when the batch came in. Work spent
+on other clients in the batch comes off the budget. A mean over 100 µs turns the wait off.
+A moving average gives the last sample one eighth of the weight and caps it at one millisecond.
+The estimate of active time for tunnel sharing leaves out empty polls. A stopped loop never
+starts an active wait.
+
+This is a scouting build. Compare median and tail latency against hot at several rates and
+with a LAN delay. Check throughput at saturation and the cost of the same traffic on two cores.

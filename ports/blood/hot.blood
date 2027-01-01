@@ -51,6 +51,7 @@ fn Session.run(s: Session) -> Run {
 fn Lane.resume(mut l: Lane, i: u64) {
     if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return }
     let r = std.mem.replace(mut l.runs.pairs[i], Run {})
+    if r.waiting { l.replies.waiting -= 1 }
     l.slots[i].session.restore(r)
 }
 
@@ -125,7 +126,11 @@ fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEven
         return false
     }
     let reply = l.runs.pairs[i].waiting
+    let since = l.runs.pairs[i].mark
     let step = l.runs.pairs[i].step(l.slots[i].session.work[0], serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
+    if step is .Sent | .Tail {
+        if reply { l.replies.received(since, now) } else { l.replies.expect(now) }
+    }
     if step is .Sent { l.arm(hub, i); return true }
     l.resume(i)
     match step {
@@ -166,4 +171,55 @@ fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) ne
         w.give_up()
         w.last_words(0)
     } else { w.tx.push_bytes(out.view_range(sent, out.len())) }
+}
+
+/// Only a complete request on an established run can start an active wait.
+/// A slow server or a long queue makes the next worker turn sleep as usual.
+@derive(Copy)
+struct Replies {
+    waiting: u64 = 0
+    mean: u64 = 25_000
+    until: u64 = 0
+}
+
+const MAX_ACTIVE: u64 = 50_000
+
+fn Replies.expect(mut q: Replies, now: u64) {
+    q.waiting += 1
+    if q.mean <= MAX_ACTIVE * 2 {
+        q.until = now + std.num.min(MAX_ACTIVE, 2 * q.mean)
+    }
+}
+
+fn Replies.received(mut q: Replies, since: u64, now: u64) {
+    q.waiting -= 1
+    q.mean = (7 * q.mean + std.num.min(MILLISECOND, now - since)) / 8
+}
+
+fn Replies.budget(q: Replies, now: u64) -> u64 {
+    if q.waiting == 0 || q.until <= now { 0 } else { q.until - now }
+}
+
+fn Lane.wait_ready(mut l: Lane, mut ready: Vec<std.sys.PollEvent>)
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let now = std.sys.Clock.now()
+    let timeout = l.next_timeout(now)
+    let budget = std.num.min(timeout ?? NEVER, l.replies.budget(now))
+    if !l.stopping && budget != 0 {
+        let start = now
+        // The iteration limit also bounds the work if the clock does not advance.
+        for _ in 0..96 {
+            let count = std.sys.Poll.wait(mut l.poller, mut ready, .Some(0))?
+            if count > 0 {
+                if now > start { l.load.polling += now - start }
+                return
+            }
+            now = std.sys.Clock.now()
+            if now - start >= budget { break }
+        }
+        l.load.polling += now - start
+        l.replies.until = 0
+        timeout = l.next_timeout(now)
+    }
+    let _ = std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
 }

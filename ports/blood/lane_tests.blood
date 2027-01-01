@@ -2205,3 +2205,21 @@ test "the compact loop checks the server again before each request" {
         r.end()
     }
 }
+
+test "active waits end on a reply or on their budget, and back off for a slow path" {
+    let q = Replies {}
+    assert q.budget(0) == 0
+    q.expect(100)
+    assert q.budget(100) == MAX_ACTIVE
+    assert q.budget(100 + MAX_ACTIVE) == 0
+    q.received(100, 100 + MILLISECOND)
+    q.expect(2 * MILLISECOND)
+    assert q.budget(2 * MILLISECOND) == 0
+    for _ in 0..12 {
+        q.received(0, 10000)
+        q.expect(2 * MILLISECOND)
+    }
+    assert q.budget(2 * MILLISECOND) > 0
+    q.received(0, 10000)
+    assert q.budget(2 * MILLISECOND) == 0
+}
