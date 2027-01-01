@@ -118,7 +118,7 @@ fn Envelope.head(mut e: Envelope, raw: [u8], end: u64, side: u64, tunnel: bool, 
     n - std.num.min(n, raw.len - end)
 }
 
-fn floor_dial(remote: std.sys.SocketAddr) -> i32 needs { std.sys.Net, Sockets } {
+fn floor_dial(remote: std.sys.SocketAddr) -> i32 needs { std.os.Libc, std.sys.Net, Sockets } {
     let .Ok(started) = try connect_quietly(remote) else { return -1 }
     let raw = match move started {
         .Connected { fd } | .InProgress { fd } => std.os.into_raw(move fd),

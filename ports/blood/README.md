@@ -5,7 +5,7 @@ A Blood implementation of `spnego-proxy`, an HTTP proxy that adds SPNEGO
 requests to an upstream proxy with a `Proxy-Authorization: Negotiate` header and
 keeps CONNECT tunnel payloads opaque.
 
-Build on Linux with Blood 0.0.28, MIT Kerberos and OpenSSL 3 development
+Build on Linux with Blood 0.0.30, MIT Kerberos and OpenSSL 3 development
 headers and libraries. From this directory run `blood build proxy.main -o proxy`,
 then `./proxy -help`. Run the port tests with `blood test`. The lab runs
 additional process checks with Python 3 and a disposable MIT KDC.

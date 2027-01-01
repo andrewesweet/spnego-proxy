@@ -1,7 +1,7 @@
 namespace proxy
 
 test "zero disables the dial deadline in the resolver and the event loop" {
-    provide { std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Env.Empty, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for limit in ["0", "2s"] {
             let opts = Options.parse(["-dial-timeout", limit.clone()])?
             assert opts.problem() is .None
@@ -68,7 +68,7 @@ fn wire_on(fd: i32) -> Wire {
     w
 }
 
-fn say(mut w: Wire, text: str) needs { std.sys.Net, Sockets, OpenSsl } {
+fn say(mut w: Wire, text: str) needs { std.os.Libc, std.sys.Net, Sockets, OpenSsl } {
     w.tx.push_str(text)
     let _ = flush(mut w)
 }
@@ -88,7 +88,7 @@ fn anonymous(ctx: u64) needs { OpenSsl, TestC } {
     assert OpenSsl.ctx_ctrl(ctx, CTRL_MAX_VERSION, TLS_1_2, 0) == 1
 }
 
-fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, Sockets, OpenSsl } {
+fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.os.Libc, std.sys.Net, Sockets, OpenSsl } {
     let _ = read_wire(mut from)
     let n = std.num.min(most, from.rx.len())
     to.tx.push_bytes(from.rx.view_range(0, n))
@@ -98,7 +98,7 @@ fn relay(mut from: Wire, mut to: Wire, most: u64) -> u64 needs { std.sys.Net, So
 }
 
 fn new_rig() -> Rig
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
     let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
     let (client, client_side) = socket_pair()
     let (outer_fd, server_side) = socket_pair()
@@ -148,7 +148,7 @@ fn new_rig() -> Rig
 }
 
 fn Rig.turn(mut r: Rig)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let done = try r.l.turn(r.hub, mut r.ready)
     assert done.is_ok()
 }
@@ -167,7 +167,7 @@ fn Hub.next_ask(h: Hub) -> Option<TokenAsk> {
 
 fn Rig.is_live(r: Rig) -> bool { r.l.live == 1 }
 
-fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
+fn Rig.end(move r: Rig) needs { std.os.Libc, std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     let Rig { hub, l, client, peer, inner, outer, .. } = move r
     if !l.stopping { l.abandon(hub) }
     l.end()
@@ -181,7 +181,7 @@ fn Rig.end(move r: Rig) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log
 const RIG_TURNS: u64 = 200
 
 test "a TLS 1.2 upload ends without close_notify and the reply comes back whole" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.client.finish = true
         say(mut r.client, "question")
@@ -212,7 +212,7 @@ test "a TLS 1.2 upload ends without close_notify and the reply comes back whole"
 }
 
 test "a TLS peer that never reads cannot hold the tunnel open" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.client.tx.resize(32 * 1024 * 1024, 'x')
         let quiet: u64 = 0
@@ -241,7 +241,7 @@ test "a TLS peer that never reads cannot hold the tunnel open" {
 }
 
 test "a TLS peer that sends but never reads cannot hold the tunnel open" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.client.tx.resize(32 * 1024 * 1024, 'x')
         let quiet: u64 = 0
@@ -272,7 +272,7 @@ test "a TLS peer that sends but never reads cannot hold the tunnel open" {
 }
 
 test "a reset preserves a banner read with a blocked agreement" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.l.slots[0].session.client.tx.resize(8 * 1024 * 1024, 'a')
         r.l.slots[0].session.server.rx.push_str("banner")
@@ -294,7 +294,7 @@ test "a reset preserves a banner read with a blocked agreement" {
 }
 
 test "writes of the agreement restart the write clock and not the idle clock" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for (speaks, limit) in [(false, 300 * MS), (true, 500 * MS)] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
@@ -316,7 +316,7 @@ test "writes of the agreement restart the write clock and not the idle clock" {
 }
 
 test "the first byte behind the agreement restarts the idle clock" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for (banner, limit) in [("", 300 * MS), ("b", 500 * MS)] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
@@ -332,7 +332,7 @@ test "the first byte behind the agreement restarts the idle clock" {
 }
 
 test "bytes in the middle of a TLS record keep the tunnel open" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let text = "0123456789".repeat(100)
         say(mut r.peer, text)
@@ -352,7 +352,7 @@ test "bytes in the middle of a TLS record keep the tunnel open" {
 }
 
 test "a TLS message without data leaves the idle clock alone" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         std.sys.Clock.Test.advance(std.time.Duration { ns: 200 * MS.to_i64() })
         // OpenSSL has no other message of its own after a TLS 1.2 handshake; a TLS 1.3 ticket or key update comes the same way.
@@ -369,7 +369,7 @@ test "a TLS message without data leaves the idle clock alone" {
 }
 
 test "a byte that waits when the idle limit runs out counts" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for from_client in [true, false] {
             let r = new_rig()?
             let far = r.without_tls()
@@ -394,7 +394,7 @@ test "a byte that waits when the idle limit runs out counts" {
 }
 
 test "a failed write to the TLS peer releases both connections" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         close_wire(std.mem.replace(mut r.outer, Wire.new()))
         say(mut r.client, "into the void")
@@ -411,7 +411,7 @@ test "a failed write to the TLS peer releases both connections" {
 }
 
 test "a loop whose poller fails gives its connections and their places back" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         assert r.hub.active.load(.SeqCst) == 1
         r.l.abandon(r.hub)
@@ -429,7 +429,7 @@ fn Rig.woken(mut r: Rig) -> u64 needs { std.sys.Poll } {
 }
 
 test "a loop with a good ticket makes the token itself" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.hub.config.upstream = "up.example:3128"
         r.go_back(.Token)
@@ -452,7 +452,7 @@ test "a loop with a good ticket makes the token itself" {
 }
 
 test "an agreement that comes after the setup limit does not open the tunnel" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for late in [false, true] {
             let r = new_rig()?
             r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
@@ -476,7 +476,7 @@ test "an agreement that comes after the setup limit does not open the tunnel" {
 }
 
 fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
-    needs { TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, TestC, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let (far, near) = tcp_pair() catch { std.sys.IoError { .. } => (Wire.new(), Wire.new()) }
     assert far.is_open() && near.is_open()
     r.l.slots[i].session.server = near
@@ -487,7 +487,7 @@ fn Rig.meet_server(mut r: Rig, i: u64) -> Wire
 }
 
 test "a setup with an earlier limit that arrives while the loop sleeps ends at its own limit" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let ask = "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n"
         let r = new_rig()?
         r.l.slots[0].session.retire_server()
@@ -529,7 +529,7 @@ test "a setup with an earlier limit that arrives while the loop sleeps ends at i
 }
 
 test "a cut that comes between the look at the clock and the wait ends the tunnel" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         assert r.l.next_timeout(std.sys.Clock.now()) is .Some(wait) && wait > 0
         r.hub.force.store(true, .SeqCst)
@@ -542,7 +542,7 @@ test "a cut that comes between the look at the clock and the wait ends the tunne
 }
 
 test "a token that comes after the setup limit starts no dial" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.hub.config.tunnel_setup_timeout = Timeout.of(SECOND)
         r.go_back(.Head)
@@ -560,7 +560,7 @@ test "a token that comes after the setup limit starts no dial" {
 }
 
 test "only the first free place wakes the loops" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.hub.config.max_conns = 1
         let _ = r.hub.active.fetch_add(1, .SeqCst)
@@ -573,7 +573,7 @@ test "only the first free place wakes the loops" {
 }
 
 test "a request that comes before the letter about the end is not admitted" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.go_back(.Head)
         r.l.slots[0].session.retire_server()
@@ -588,7 +588,7 @@ test "a request that comes before the letter about the end is not admitted" {
     }
 }
 
-fn Rig.without_tls(mut r: Rig) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, TestC, Kdc, Log } {
+fn Rig.without_tls(mut r: Rig) -> Wire needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, TestC, Kdc, Log } {
     let (far, near) = socket_pair()
     let server = wire_on(near)
     server.serial = 1001
@@ -598,7 +598,7 @@ fn Rig.without_tls(mut r: Rig) -> Wire needs { std.sys.Net, std.sys.Poll, std.sy
 }
 
 fn Rig.go_on(mut r: Rig)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if r.woken() > 0 { r.turn() }
 }
 
@@ -628,7 +628,7 @@ test "the loops share the large pipes and never have more of them" {
 }
 
 test "a large pipe is as large as the system allows" {
-    provide { std.sys.Net.Live, Sockets } {
+    provide { std.os.Libc, std.sys.Net.Live, Sockets } {
         let own = Pipe { out: -1, into: -1 }
         assert Sockets.pipe(mut own, PIPE_FLAGS) == 0
         let usual = Sockets.control(own.into, F_GETPIPE_SZ, 0)
@@ -647,7 +647,7 @@ test "a large pipe is as large as the system allows" {
 }
 
 test "a tunnel may hold more than an answer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.client.tx.push_bytes(pattern(100_000))
@@ -665,7 +665,7 @@ test "a tunnel may hold more than an answer" {
 }
 
 test "one transfer through a pipe fills the bound and never passes it" {
-    provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
         for (bound, waiting) in [(MOST_HELD, 0u64), (MOST_HELD, 1u64), (MOST_HELD, 200_000u64), (MOST_TUNNELLED, 0u64), (MOST_TUNNELLED, 200_000u64)] {
             let (far, near) = socket_pair()
             let grown = IntOption { value: 4 * 1024 * 1024 }
@@ -693,7 +693,7 @@ test "one transfer through a pipe fills the bound and never passes it" {
 }
 
 test "the last words of a lost side fit into the bound" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for free in [0u64, 1000, MOST_HELD] {
             let r = new_rig()?
             let far = r.without_tls()
@@ -713,7 +713,7 @@ test "the last words of a lost side fit into the bound" {
 }
 
 test "only the start of a long message is copied" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
@@ -734,7 +734,7 @@ test "only the start of a long message is copied" {
 }
 
 test "bulk data arrives in order before the end of the stream with or without splice" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for refused in [false, true] {
             let r = new_rig()?
             let far = r.without_tls()
@@ -773,7 +773,7 @@ test "bulk data arrives in order before the end of the stream with or without sp
 }
 
 test "a lost connection discards its pending bytes" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.client.tx.push_bytes(pattern(4_000_000))
@@ -798,7 +798,7 @@ test "a lost connection discards its pending bytes" {
 }
 
 test "a body goes out before the answer to the next request" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
@@ -831,7 +831,7 @@ test "a body goes out before the answer to the next request" {
 }
 
 test "a server that stops in the middle of a body runs into the timeout while the client reads nothing" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.hub.config.response_timeout = Timeout.of(100 * MS)
         let far = r.without_tls()
@@ -856,7 +856,7 @@ test "a server that stops in the middle of a body runs into the timeout while th
 }
 
 test "an answer from a server that has closed arrives whole" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let cases: Vec<(str, u64, bool)> = [("200 OK", 150_000, true), ("413 Content Too Large", 150_000, true), ("200 OK", 150_001, false)]
         for (status, size, whole) in cases {
             let r = new_rig()?
@@ -889,7 +889,7 @@ test "an answer from a server that has closed arrives whole" {
 }
 
 test "an answer over TLS survives a write that failed before it was read" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.go_back(.Head)
         say(mut r.client, "POST http://a.example/ HTTP/1.1\r\nHost: a.example\r\nContent-Length: 100\r\n\r\nabc")
@@ -915,7 +915,7 @@ test "an answer over TLS survives a write that failed before it was read" {
 }
 
 test "a client that is quiet stays watched, and one that sends too early does not spin the loop" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
@@ -950,7 +950,7 @@ test "a client that is quiet stays watched, and one that sends too early does no
 }
 
 test "a server that refuses an upload sees its end once its answer pauses" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for secure in [false, true] {
             for (limit, pause) in [(0u64, 5 * SECOND), (300 * SECOND, 5 * SECOND), (2 * SECOND, SECOND)] {
                 let r = new_rig()?
@@ -982,7 +982,7 @@ test "a server that refuses an upload sees its end once its answer pauses" {
 }
 
 test "an answer that only the end of the connection ends gets no early end of the upload" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.hub.config.response_timeout = Timeout.of(60 * SECOND)
         let far = r.without_tls()
@@ -1005,7 +1005,7 @@ test "an answer that only the end of the connection ends gets no early end of th
 }
 
 fn Rig.exchange_with(mut r: Rig, mut far: Wire)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for _ in 0..10 {
         let _ = relay(mut r.inner, mut r.outer, READ_SIZE)
         if r.is_live() {
@@ -1016,7 +1016,7 @@ fn Rig.exchange_with(mut r: Rig, mut far: Wire)
     }
 }
 
-fn guest_at(door: Wire) -> Option<Wire> needs { std.sys.Net } {
+fn guest_at(door: Wire) -> Option<Wire> needs { std.os.Libc, std.sys.Net } {
     let f = std.os.from_raw(door.fd)
     let guest = try std.sys.Net.accept_nonblocking(f)
     let _ = std.os.into_raw(move f)
@@ -1026,14 +1026,14 @@ fn guest_at(door: Wire) -> Option<Wire> needs { std.sys.Net } {
     }
 }
 
-fn has_guest(door: Wire) -> bool needs { std.sys.Net, OpenSsl } {
+fn has_guest(door: Wire) -> bool needs { std.os.Libc, std.sys.Net, OpenSsl } {
     let .Some(guest) = guest_at(door) else { return false }
     close_wire(guest)
     true
 }
 
 test "the first bytes to a server carry the last ACK of the handshake" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for at in ["127.0.0.1", "::1"] {
             let any = std.sys.SocketAddr.parse_ip(at, 0)?
             let listener = std.sys.Net.listen(any, std.sys.ListenOptions {}) catch {
@@ -1066,7 +1066,7 @@ test "the first bytes to a server carry the last ACK of the handshake" {
 }
 
 test "only a server that hears from us first waits for its ACK" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
         let port = try std.sys.Net.local_port(listener)
         let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -1122,18 +1122,22 @@ struct Pair {
 }
 
 fn new_pair(tunnels: u64) -> Pair
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log, std.sys.Clock } fails { std.sys.IoError, TlsError } {
     let boxes: Vec<Mailbox> = Vec.new_linear()
     open_lanes(2, mut boxes) catch { std.sys.IoError { kind, path } => {
         free_boxes(move boxes)
         fail std.sys.IoError { kind, path }
     } }
     let hub = Hub.new(test_config(""), std.os.from_raw(-1), move boxes, guard_of("", 3))
-    let (.Ok(first), .Ok(second)) = (hub.boxes[0].home.try_recv(), hub.boxes[1].home.try_recv()) else {
+    let .Ok(first) = hub.boxes[0].home.try_recv() else {
         Hub.free(move hub)
         fail TlsError { text: "no poller" }
     }
-    let p = Pair { hub, one: Lane.new(0, first), two: Lane.new(1, second), ready: [], clients: [], servers: [] }
+    let .Ok(second) = hub.boxes[1].home.try_recv() else {
+        Hub.free(move hub)
+        fail TlsError { text: "no poller" }
+    }
+    let p = Pair { hub, one: Lane.new(0, move first), two: Lane.new(1, move second), ready: [], clients: [], servers: [] }
     for i in 0..tunnels {
         let (client, client_side) = socket_pair()
         let (server, server_side) = socket_pair()
@@ -1151,12 +1155,12 @@ fn new_pair(tunnels: u64) -> Pair
     p
 }
 
-fn Pair.busy(mut p: Pair, tunnels: u64) needs { std.sys.Net, Sockets, OpenSsl } {
+fn Pair.busy(mut p: Pair, tunnels: u64) needs { std.os.Libc, std.sys.Net, Sockets, OpenSsl } {
     for i in 0..tunnels { say(mut p.servers[i], "x") }
 }
 
 test "a loop takes more waiting clients in a turn the more sockets are ready" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let tunnels = 2 * READY_FOR_ONE_MORE
         let cases: Vec<(u64, u64)> = [(0, 1), (READY_FOR_ONE_MORE - 2, 1), (tunnels, 3)]
         for (ready, expected) in cases {
@@ -1182,14 +1186,14 @@ test "a loop takes more waiting clients in a turn the more sockets are ready" {
     }
 }
 
-fn Pair.hand_over(mut p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
+fn Pair.hand_over(mut p: Pair) needs { std.os.Libc, std.sys.Net, std.sys.Poll, Sockets, OpenSsl } {
     assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
     let parcel = p.one.lift(0)
     p.hub.boxes[1].post(.Tunnels { parcels: [parcel] })
 }
 
 fn Pair.go_on(mut p: Pair)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for _ in 0..4 {
         for b in p.hub.boxes { b.waker.wake() }
         assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
@@ -1198,7 +1202,7 @@ fn Pair.go_on(mut p: Pair)
 }
 
 fn Pair.flood(mut p: Pair, rounds: u64, read: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for _ in 0..rounds {
         for i in 0..p.clients.len() {
             let from = (p.clients[i].passed + p.clients[i].waiting()) / 8
@@ -1212,7 +1216,7 @@ fn Pair.flood(mut p: Pair, rounds: u64, read: bool)
     }
 }
 
-fn Pair.end(move p: Pair) needs { std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
+fn Pair.end(move p: Pair) needs { std.os.Libc, std.sys.Net, std.sys.Poll, Sockets, OpenSsl, Log } {
     let Pair { hub, one, two, clients, servers, .. } = move p
     one.abandon(hub)
     two.abandon(hub)
@@ -1240,7 +1244,7 @@ test "half of a flood is chosen, and never all of it" {
 }
 
 test "a busy loop gives half of a flood to one that sleeps" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(4)?
         p.flood(2, true)
         p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
@@ -1301,7 +1305,7 @@ test "a busy loop gives half of a flood to one that sleeps" {
 }
 
 test "tunnels stay where they are unless one loop is full and another sleeps" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for why in ["none", "calm", "busy", "ending", "first busy look"] {
             let p = new_pair(2)?
             p.one.share(p.hub, 100 * LOOK, if why == "first busy look" { 0 } else { 99 * LOOK })
@@ -1321,7 +1325,7 @@ test "tunnels stay where they are unless one loop is full and another sleeps" {
 }
 
 test "a loop that has to end waits for the tunnels that were promised to it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         assert p.hub.sleeper(0, 100 * LOOK) is .Some(1)
         assert p.hub.sleeper(0, 101 * LOOK) is .None
@@ -1339,7 +1343,7 @@ test "a loop that has to end waits for the tunnels that were promised to it" {
 }
 
 test "a tunnel that changes its loop while one side is only watched for errors still notices an abort" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         p.clients[0].finish = true
         say(mut p.clients[0], "question")
@@ -1359,7 +1363,7 @@ test "a tunnel that changes its loop while one side is only watched for errors s
 }
 
 test "a limit that passes while a tunnel changes its loop still ends it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         p.flood(9, false)
         assert p.one.slots[0].session.server.waiting() > 0
@@ -1373,7 +1377,7 @@ test "a limit that passes while a tunnel changes its loop still ends it" {
 }
 
 test "a tunnel that the poller of its new loop refuses ends" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         let fd = p.one.slots[0].session.server.fd
         p.hand_over()
@@ -1386,7 +1390,7 @@ test "a tunnel that the poller of its new loop refuses ends" {
 }
 
 test "a new tunnel does not answer for the bytes of the last one in its slot" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(2)?
         p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
         p.flood(9, true)
@@ -1398,7 +1402,7 @@ test "a new tunnel does not answer for the bytes of the last one in its slot" {
 }
 
 test "bytes in a pipe go out at the idle limit if there is room that the loop has not heard of" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         let quiet: u64 = 0
@@ -1425,7 +1429,7 @@ test "bytes in a pipe go out at the idle limit if there is room that the loop ha
 }
 
 test "the end of TLS 1.2 found at the idle limit lets no more of the upload out" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.client.tx.resize(32 * 1024 * 1024, 'x')
         let quiet: u64 = 0
@@ -1449,7 +1453,7 @@ test "the end of TLS 1.2 found at the idle limit lets no more of the upload out"
 }
 
 test "OpenSSL keeps no data back that no event would announce" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.peer.tx.resize(8 * READ_SIZE, 'x')
         let full: u64 = 0
@@ -1483,12 +1487,12 @@ const SO_RCVBUF: i32 = 8
 fn is_held(fd: i32) -> bool needs { Sockets } { option_of(fd, SOL_SOCKET, SO_BUF_LOCK) == SOCK_RCVBUF_LOCK.to_u64() }
 
 fn Rig.soon(mut r: Rig)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 { r.turn() }
 }
 
 test "both sockets of a long answer get their limits and lose them with the answer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let fd = Sockets.socket(AF_INET, SOCKET_KIND, 0)?
         for most in [65_536u32, 0] {
             limit_unsent(fd, most)
@@ -1553,7 +1557,7 @@ test "both sockets of a long answer get their limits and lose them with the answ
 }
 
 test "a client gets the part of a refusal that finds room before the limit" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for (size, closing) in [(3_000_000u64, false), (400_000, false), (400_000, true)] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
@@ -1591,7 +1595,7 @@ test "a client gets the part of a refusal that finds room before the limit" {
 }
 
 test "what a round took up before the setup limit counts for nothing after it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for what in ["token", "names", "answer"] {
             std.sys.Clock.Test.reset()
             let r = new_rig()?
@@ -1635,7 +1639,7 @@ test "what a round took up before the setup limit counts for nothing after it" {
 }
 
 test "a letter counts only for the question that a session still asks" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         assert !r.l.is_waiting(0, 0, .Token) && !r.l.is_waiting(0, 0, .Dial)
         r.go_back(.Token)
@@ -1647,7 +1651,7 @@ test "a letter counts only for the question that a session still asks" {
 }
 
 test "a tunnel that is at its end does not change its loop" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(2)?
         p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
         p.flood(9, true)
@@ -1658,7 +1662,7 @@ test "a tunnel that is at its end does not change its loop" {
     }
 }
 
-fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log } {
+fn Pair.newcomer(mut p: Pair) needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, TestC, Kdc, Log } {
     let (near, side) = socket_pair()
     let _ = p.hub.active.fetch_add(1, .SeqCst)
     p.one.admit(p.hub, side, loopback(0), 0, Place { queued: false })
@@ -1666,7 +1670,7 @@ fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
 }
 
 test "a slot takes no new client before the round is over" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for moves in [false, true] {
             let p = new_pair(1)?
             if moves { p.hand_over() } else { p.one.close(p.hub, 0, false) }
@@ -1681,7 +1685,7 @@ test "a slot takes no new client before the round is over" {
 }
 
 test "the limit of a tunnel is held against the time when it arrives" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         p.hand_over()
         std.sys.Clock.Test.advance(std.time.Duration { ns: 300 * MS.to_i64() })
@@ -1700,7 +1704,7 @@ fn quiet_door() -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
 }
 
 test "a place that was taken for nobody is free again" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let door = quiet_door()?
         let r = new_rig()?
         r.hub.listener = door
@@ -1715,7 +1719,7 @@ test "a place that was taken for nobody is free again" {
 }
 
 test "a loop leaves a client to the loop that accepts already" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
         let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
         let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -1736,7 +1740,7 @@ test "a loop leaves a client to the loop that accepts already" {
 }
 
 test "a connection that ends gives its buffers back empty" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         r.l.spares = Spares {}
         r.l.slots[0].session.client.rx.push_str("an unread request that is longer than a short string")
@@ -1770,7 +1774,7 @@ test "a read gets a buffer with room for a whole one, and the stock of them stay
 }
 
 test "a full house stops listening until the first place in the queue is free" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let door = quiet_door()?
         let r = new_rig()?
         r.hub.listener = door
@@ -1802,7 +1806,7 @@ test "the last one who leaves a full house always sees that it was full" {
 }
 
 test "an upload never waits in a pipe once the loop has served it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
@@ -1826,7 +1830,7 @@ test "an upload never waits in a pipe once the loop has served it" {
 }
 
 test "the end of one direction is no traffic" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         assert p.one.slots[0].session.deadline(p.hub.config) == .Some(300 * MS)
         p.clients[0].finish = true
@@ -1840,7 +1844,7 @@ test "the end of one direction is no traffic" {
 }
 
 test "the last bytes go behind those that wait in a pipe" {
-    provide { std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Stdio.Null, Sockets, TestC } {
         let (far, near) = socket_pair()
         let f = std.os.from_raw(far)
         assert (std.sys.Net.send_from(f, std.bytes.Bytes.from_vec(std.bytes.of_str("old ")), 0) ?? 0) == 4
@@ -1860,7 +1864,7 @@ test "the last bytes go behind those that wait in a pipe" {
 }
 
 test "a reset by the client does not lose what it sent before" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?
         p.one.slots[0].session.client.rx.push_str("goodbye")
         p.one.slots[0].session.client.broken = true
@@ -1870,7 +1874,7 @@ test "a reset by the client does not lose what it sent before" {
     }
 }
 
-fn tcp_pair() -> (Wire, Wire) needs { std.sys.Net, OpenSsl } fails { std.sys.IoError } {
+fn tcp_pair() -> (Wire, Wire) needs { std.os.Libc, std.sys.Net, OpenSsl } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
     let port = try std.sys.Net.local_port(listener)
     let door = wire_on(std.os.into_raw(move listener))
@@ -1883,7 +1887,7 @@ fn tcp_pair() -> (Wire, Wire) needs { std.sys.Net, OpenSsl } fails { std.sys.IoE
 }
 
 fn Rig.asks_over(mut r: Rig, move server: Wire)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, Kdc, Log } {
     server.serial = 1001
     r.l.slots[0].session.retired.push(std.mem.replace(mut r.l.slots[0].session.server, server))
     r.l.serve(r.hub, 0, 0)
@@ -1894,7 +1898,7 @@ fn Rig.asks_over(mut r: Rig, move server: Wire)
 }
 
 test "the response clock waits for a request that the kernel still sends" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (server, far) = tcp_pair()?
         let r = new_rig()?
         r.hub.config.response_timeout = Timeout.of(SECOND)
@@ -1908,7 +1912,7 @@ test "the response clock waits for a request that the kernel still sends" {
 }
 
 test "only a request that is still on its way moves the response clock" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let now = 100 * SECOND
         for why in ["sending", "answered", "part of a head", "setup is over", "client is stuck", "sent just now", "nothing moves"] {
             let (server, far) = tcp_pair()?
@@ -1943,7 +1947,7 @@ test "only a request that is still on its way moves the response clock" {
 
 test "the limit on an answer goes if its client sends the next request or takes nothing for ten seconds" {
     for way in ["sends", "takes nothing", "others wait", "the proxy stops"] {
-        provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
             let (client, guest) = tcp_pair()?
             let r = new_rig()?
             let _ = r.hub.active.fetch_add(1, .SeqCst)
@@ -2000,7 +2004,7 @@ const F_GETFL: i32 = 3
 const O_NONBLOCK: i32 = 0o4000
 
 test "an accepted client brings its address and the options of the listener" {
-    provide { std.sys.Net.Live, Sockets, OpenSsl } {
+    provide { std.os.Libc, std.sys.Net.Live, Sockets, OpenSsl } {
         for (door_at, client_at) in [("127.0.0.1", "127.0.0.1"), ("::1", "::1"), ("::", "127.0.0.1")] {
             for period in [0u64, 7 * SECOND] {
                 let any = std.sys.SocketAddr.parse_ip(door_at, 0)?
@@ -2039,7 +2043,7 @@ test "an accepted client brings its address and the options of the listener" {
 }
 
 test "a client that came before the options of the listener gets them too" {
-    provide { std.sys.Net.Live, Sockets, OpenSsl } {
+    provide { std.os.Libc, std.sys.Net.Live, Sockets, OpenSsl } {
         let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
         let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
         let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -2068,7 +2072,7 @@ test "a client that came before the options of the listener gets them too" {
 }
 
 test "half a head and a waiting server connection hold no large buffer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = Spares {}
         let b = std.bytes.Bytes.new()
         p.lend_to_read(mut b)
@@ -2115,7 +2119,7 @@ fn client_after_the_holder(hub: Hub, mut l: Lane, now: u64) -> Accepted needs { 
 }
 
 test "a loop that finds the lock taken again and again waits for it" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false), std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false), std.tasks.PoolTasks } {
         let listener = std.sys.Net.listen(loopback(0), std.sys.ListenOptions {})?
         let _ = try std.sys.Net.set_nonblocking(listener, true)
         let door = std.os.into_raw(move listener)
@@ -2130,7 +2134,7 @@ test "a loop that finds the lock taken again and again waits for it" {
 }
 
 test "a dial that nobody answers is refused" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (closed, nobody) = open_door()?
         close_raw(closed)
         let r = new_rig()?
@@ -2148,7 +2152,7 @@ test "a dial that nobody answers is refused" {
 }
 
 test "repeated exchanges keep each new path and body and resume on a split answer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
@@ -2181,7 +2185,7 @@ test "repeated exchanges keep each new path and body and resume on a split answe
 }
 
 test "the compact loop checks the server again before each request" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
         let far = r.without_tls()
         r.go_back(.Head)
@@ -2207,7 +2211,7 @@ test "the compact loop checks the server again before each request" {
 }
 
 test "a stalled tunnel keeps its own tail when the next tunnel borrows the buffer" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(2)?
         assert Sockets.set_int(p.one.slots[0].session.server.fd, SOL_SOCKET, SO_SNDBUF, IntOption { value: 4096 }, 4) == 0
         let body = pattern(32_768)
@@ -2236,7 +2240,7 @@ test "a stalled tunnel keeps its own tail when the next tunnel borrows the buffe
 }
 
 test "two compact clients keep their own patterns and replies apart" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(2)?
         let names = ["alpha", "bravo"]
         for i in 0..2 {

@@ -118,7 +118,7 @@ fn Run.step(mut r: Run, w: Work, serial: u64, now: u64, mut input: std.bytes.Byt
 }
 
 fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEvent, now: u64) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return false }
     if !ev.readable || ev.writable || ev.hangup || ev.error || hub.stopping.load(.SeqCst) {
         l.resume(i)
@@ -160,7 +160,7 @@ fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEven
     true
 }
 
-fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) needs { std.sys.Net } {
+fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) needs { std.os.Libc, std.sys.Net } {
     w.passed -= out.len() - sent
     if broken {
         w.give_up()
