@@ -2198,7 +2198,7 @@ test "the compact loop checks the server again before each request" {
         far.finish = true
         assert flush(mut far)
         say(mut r.client, GET_ONE)
-        let step = r.l.runs.pairs[0].step(r.l.slots[0].session.work[0], serial, 1, mut r.l.runs.input, mut r.l.runs.output, mut r.l.runs.date)
+        let step = r.l.runs.pairs[0].step(serial, 1, mut r.l.runs.input, mut r.l.runs.output, mut r.l.runs.date)
         assert step is .Input(n) && n == GET_ONE.len()
         assert !r.l.runs.pairs[0].waiting
         close_wire(far)

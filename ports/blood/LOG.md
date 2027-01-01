@@ -2439,3 +2439,30 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, both patterns together
+
+A run keeps the fixed spans of its own two heads together. Each piece
+holds the offset and lengths of the input, its common prefix with the
+output and the rest of the output. Compare the entire fixed input
+before using its prefix. Take the rest from the saved bytes. Apply
+the ordinary path or field check to the gap that follows. Write the
+current Date at its offset from the end. Send nothing on a mismatch.
+The ordinary session then gets the same input as before.
+
+No connection reads another's data. The ordinary patterns stay in the
+session. The extra space requested per run is at most 40 KiB of bytes,
+ten pieces and their bookkeeping. Large rewritten heads can stay in
+the ordinary session.
+
+The comparison with the ordinary parser has 5,000 trials. When both
+patterns exist it also checks the length and output against the new
+representation. Another test cuts the input at each byte. Using the
+wrong rule for a gap failed that test. The test with two clients still
+checks the bytes on both sides.
+
+Build as for whole. The profile uses the same six loads with full LTO.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```
