@@ -201,6 +201,7 @@ fn Runs.check_idle(mut runs: Runs, ready: Vec<std.sys.PollEvent>, first: u64) ne
     let n: u64 = 0
     for k in first..last {
         let ev = ready[k]
+        if ev.token.raw == LISTENER || ev.token.raw == WAKE { break }
         let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
         if i >= runs.pairs.len() || runs.pairs[i].client < 0 || runs.pairs[i].waiting ||
             ev.token.raw >> SLOT_BITS != runs.pairs[i].from || !ev.readable || ev.writable || ev.error || ev.hangup { continue }

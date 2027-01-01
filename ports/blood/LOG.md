@@ -2727,3 +2727,9 @@ Each worker must read its own prefix and keep the watch for
 the rest. Without the first read the local worker had zero
 of the three bytes. Both workers now take three bytes and
 read the remaining five at the next event.
+
+Stop a group of idle checks at a listener or worker wake.
+Either event can bring a batch of first reads. Clients after
+that work use their own check or join the next group. With
+the old rule the test found a quiet mark beyond the listener.
+It now checks both kinds of event.
