@@ -91,7 +91,7 @@ fn Pump.run(mut p: Pump, hub: Hub)
     }
 }
 
-fn Pump.release(mut p: Pump, pair: u64) needs { std.sys.Net } {
+fn Pump.release(mut p: Pump, pair: u64) needs { std.os.Libc, std.sys.Net } {
     for k in pair..pair + 2 {
         if p.legs[k].fd >= 0 { close_raw(p.legs[k].fd) }
         if p.legs[k].pipe is .Some(ends) {
@@ -161,7 +161,7 @@ fn Pump.watch(mut p: Pump, i: u64) -> bool needs { std.sys.Poll } {
 }
 
 fn Pump.event(mut p: Pump, hub: Hub, i: u64, ev: std.sys.PollEvent) -> bool
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
     let j = i ^ 1
     if ev.writable && p.legs[j].blocked() && !p.flush(j) { return false }
     if (ev.readable || ev.hangup) && !p.legs[i].eof && !p.legs[i].blocked() {
@@ -173,7 +173,7 @@ fn Pump.event(mut p: Pump, hub: Hub, i: u64, ev: std.sys.PollEvent) -> bool
     p.watch(i) && p.watch(j)
 }
 
-fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.sys.Poll, Sockets, std.sys.Net } {
+fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.os.Libc, std.sys.Poll, Sockets, std.sys.Net } {
     let j = i ^ 1
     if p.legs[j].fd < 0 { return false }
     if p.legs[j].eof {
@@ -187,7 +187,7 @@ fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.sys.Poll, Sockets, std.s
     true
 }
 
-fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
     let left = p.legs[i].left
     if p.mode != .Copy && p.legs[i].bulk && left > 0 {
         if p.pipes.lend() is .Some(pipe) { return p.transfer(i, pipe) }
@@ -286,7 +286,7 @@ fn Pump.flush(mut p: Pump, i: u64) -> bool needs { Sockets } {
     true
 }
 
-fn Pump.transfer(mut p: Pump, i: u64, pipe: Pipe) -> bool needs { std.sys.Poll, Sockets, std.sys.Net } {
+fn Pump.transfer(mut p: Pump, i: u64, pipe: Pipe) -> bool needs { std.os.Libc, std.sys.Poll, Sockets, std.sys.Net } {
     let pace = p.mode == .Paced && i & 1 != 0 && p.legs[i].left != NEVER
     let most = std.num.min(p.legs[i].left, if pace { FIRST_ROOM } else { MOST_TUNNELLED })
     let n = match try Sockets.splice(p.legs[i].fd, 0, pipe.into, 0, most, SPLICE_FLAGS) {
@@ -337,7 +337,7 @@ fn Pump.retrieve(mut p: Pump, i: u64) needs { Sockets, std.sys.Poll } {
 
 const TCP_CLOSE: u8 = 7
 
-fn Pump.dial(mut p: Pump) -> i32 needs { std.sys.Net, Sockets } {
+fn Pump.dial(mut p: Pump) -> i32 needs { std.os.Libc, std.sys.Net, Sockets } {
     if p.available < 0 { return floor_dial(p.remote) }
     let fd = std.mem.replace(mut p.available, -1)
     let (addr, len) = std.os.sockaddr_encode(p.remote)
