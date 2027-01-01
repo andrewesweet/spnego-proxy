@@ -1,0 +1,76 @@
+namespace proxy
+
+const AWAKE_WINDOW: u64 = 60_000
+const POLL_LIMIT: u64 = 4096
+const OPEN_AT: u64 = 80
+
+/// A hit is an event after an empty poll. At three hits in eight windows
+/// the score stands still. While asleep, sample every seventh gap so that
+/// both halves of a request and reply pair get a turn.
+@derive(Copy)
+struct Awake {
+    score: u64 = OPEN_AT
+    skipped: u64 = 0
+    rest: u64 = 0
+    late: u64 = 0
+}
+
+fn Awake.opens(mut a: Awake, now: u64) -> bool {
+    if now < a.rest { return false }
+    if a.score >= OPEN_AT { return true }
+    a.skipped += 1
+    if a.skipped < 7 { return false }
+    a.skipped = 0
+    true
+}
+
+fn Awake.observed(mut a: Awake, hit: bool) {
+    if hit { a.score = std.num.min(2 * OPEN_AT, a.score + 5) }
+    else { a.score -= std.num.min(a.score, 3) }
+}
+
+/// A long gap between polls can mean another task needs the core.
+fn Awake.interrupted(mut a: Awake, last: u64, now: u64) -> bool {
+    if now - last <= AWAKE_WINDOW / 2 { return false }
+    a.rest = now + LOOK
+    true
+}
+
+fn Lane.wait_ready(mut l: Lane, mut ready: Vec<std.sys.PollEvent>)
+    needs { std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let timeout = l.next_timeout(start)
+    let room = std.num.min(timeout ?? NEVER, AWAKE_WINDOW)
+    if !ready.is_empty() && !l.stopping && room > 0 && l.awake.opens(start) {
+        let last = start
+        for k in 0..POLL_LIMIT {
+            let count = std.sys.Poll.wait(mut l.poller, mut ready, .Some(0))?
+            if k == 0 && count > 0 { return }
+            let now = std.sys.Clock.now()
+            if l.awake.interrupted(last, now) {
+                if count > 0 { return }
+                break
+            }
+            l.load.polling += now - last
+            if count > 0 {
+                l.awake.observed(true)
+                return
+            }
+            if now - start >= room {
+                if room == AWAKE_WINDOW { l.awake.observed(false) }
+                break
+            }
+            last = now
+        }
+        timeout = l.next_timeout(std.sys.Clock.now())
+    }
+    let _ = std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
+}
+
+/// Overlapping requests can keep the worker busy even when every reply
+/// comes too late to catch. Keep observing replies while the worker sleeps.
+fn Awake.reply(mut a: Awake, since: u64, now: u64) {
+    if now - since <= 5 * AWAKE_WINDOW { a.late = 0; return }
+    a.late = std.num.min(16, a.late + 1)
+    if a.late == 16 { a.rest = now + LOOK }
+}
