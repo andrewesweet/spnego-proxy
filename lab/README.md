@@ -191,8 +191,8 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
 - **p99.9 needs many requests.** A run judges its own only with 10,000 requests or more, so that ten lie above it. With 5 s that
   is a rate of 2,000/s. S2light never does. For every load the report also puts the requests of all runs together, says how many lie
   above the p99.9, and gives the ratio with an interval from a bootstrap over whole blocks, without a winner.
-- **One pause decides the p99 of a run.** A pause of 60 ms in 5 s makes more than 1 % of the answers slow. At 3,000 and 4,800 tunnels/s about
-  half of the runs on the laptop have one, with every proxy. So two equal programs differed by a factor of up to twelve, and the p99
+- **One pause decides the p99 of a run.** A pause of 60 ms in 5 s makes more than 1 % of the answers slow. On the laptop a third of the
+  runs at 3,000 tunnels/s have one and most runs at 4,800, with every proxy and never without one. So two equal programs differed by a factor of up to twelve, and the p99
   of whole runs would need 1,000 to 2,000 blocks to show a difference of 20 %.
 - **Compare the tail with `steady_p99_ms`.** The lab takes the percentiles of each 250 ms of a run and then their median, so a pause does not
   move them. The report gives the ratio of each pair with an interval, without a winner. S2light has only 150 tunnels in each piece,
