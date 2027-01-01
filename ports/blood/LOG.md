@@ -2377,3 +2377,57 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## 1 January 2027: Blood 0.0.30
+
+Read: the release notes, `UPGRADE.md` and `api-diff.txt` of 0.0.29 and 0.0.30, the migration rules, and the skill and
+guide of 0.0.30 against those of 0.0.28. `blood rewrite` changed the line `toolchain:` and nothing else. Five of its
+notes fired, and the table names them.
+
+### What touches this port
+
+| Change | What it asks | What was done |
+| --- | --- | --- |
+| The lowest pin is 0.0.30 | A new `toolchain:` and a new lock | Both. An older tree needs `BLOOD_TOOLCHAIN=0.0.28` from now on |
+| `std.os.from_raw` needs `std.os.Libc` (note) | The service in `needs` | Named in every function on the way, 190 lines in 13 files. No code runs differently |
+| `std.sys.Poller` is move-only (note) | `move` | One test helper took two pollers out of a tuple pattern, and that copied them |
+| `Uring.pop_cqe` closes an accepted socket that nobody claimed (note) | `take_accepted_fd` | Only the `ring` prototype accepts that way. The compiler says nothing. It answered 0 of 20 connections, and 20 after the repair |
+| `std.ffi.CStr` is bound to its scope (note) | Uses inside the `provide` of the arena | Ours are |
+| `Tty.prompt_no_echo` gives other layers a virtual descriptor (note) | The layers of the system | The program has them |
+| To rebind a lent local while a borrow of it lives is refused | A new name | No such place, so no such fault before |
+| Other formats of store and cache | A new store, a new profile | Both |
+
+Nothing else in the two releases helps the proxy. `Ffi.links` would say the same as our `common:`, which is still
+accepted. `std.Log.Sim` is for `std.Log`, and our log is our own.
+
+### Two compilers, one source
+
+Both programs have the code of this move, and each has a fresh profile from its own compiler. Counted with
+`callgrind`, for the program alone: 64 connections, 2,000 requests a second in S1 and 150 tunnels a second in S2. The
+middle of three runs. The misses are simulated, for 32 KiB with 8 ways.
+
+| | Closing proxy, 0.0.28 | 0.0.30 | `whole`, 0.0.28 | 0.0.30 |
+| --- | ---: | ---: | ---: | ---: |
+| Instructions, S1max | 6,771 | 6,276 | 1,249 | 1,119 |
+| Instructions, S1 | 9,049 | 8,576 | 2,893 | 2,539 |
+| Instructions, S2 | 90,535 | 88,181 | 71,522 | 69,126 |
+| Instruction misses, S1max | 2 | 3 | 0 | 0 |
+| Instruction misses, S1 | 42 | 57 | 0 | 0 |
+| Instruction misses, S2 | 2,077 | 2,209 | 1,968 | 1,947 |
+| Release program, bytes | 1,140,344 | 1,110,368 | 1,186,440 | 1,186,656 |
+| Release build, empty store | 7.8 to 8.7 s | 7.8 to 8.5 s | 16.5 to 17.9 s | 18.0 to 19.1 s |
+| Program for development, bytes | 3,105,960 | 2,878,960 | | |
+| Build for development, empty store | 4.9 to 6.6 s | 5.2 to 5.4 s | | |
+
+- 0.0.30 runs 3 to 12 % fewer instructions.
+- The closing proxy misses more often in S1 and S2. Each column has one profile only. The raced 0.0.28 program of the
+  closing round, with an older profile, had 33 misses in S1 and 2,151 in S2. So 57 and 2,209 are above both, in S2 by 3 %. `whole` does not miss more.
+- Another build ran beside the first round of build times. The later rounds agree with it.
+- One function of 0.0.30 has no valid profile, `Poller.waker`. It runs at the start only.
+
+These are counts. The race decides.
+
+### The lab
+
+0.0.30 is the default. The entries for `blood@0.0.28` and `blood@0.0.25` stay, and `lab check` passes with the first. The lock of a tree belongs to one version,
+because it names the release of `verify`. So the other compiler builds a tree only with its own lock.
