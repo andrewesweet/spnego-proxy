@@ -23,3 +23,21 @@ test "tunnel controls carry early data and count the two directions separately" 
         assert log.contains("\"bytes_up\":10") && log.contains("\"bytes_down\":11")
     }
 }
+
+test "the two tunnel samples differ only in the cost of making the line" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Log.Live(false) } {
+        let a = Account { peer: "one", target: "two", up: 4, down: 7 }
+        let line = log_line(std.sys.Clock.wall(), .Info, "tunnel closed", a.fields("via"))
+        for mode in [6u8, 7u8] {
+            let s = Sample { mode }
+            for _ in 0..1023 { s.add(a, "via") }
+            assert s.count == 1023 && s.up == 4092 && s.down == 7161 && s.names == 6138
+            assert s.formatted == (if mode == 7 { 1023 * line.len() } else { 0 })
+            s.add(a, "via")
+            assert s.count == 0 && s.mode == mode && s.formatted == 0
+        }
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("\"bytes_up\":4096") && log.contains("\"bytes_down\":7168")
+        assert log.contains("\"formatted\":0") && log.contains("\"formatted\":${1024 * line.len()}")
+    }
+}

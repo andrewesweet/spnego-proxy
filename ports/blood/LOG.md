@@ -2508,3 +2508,38 @@ wrote 150 complete records apiece with 9,600 bytes in each direction
 across the records. The test with data alongside both heads checks
 separate counts and the contents of the log. Check, lint and 333
 tests passed.
+
+## 1 January 2027, split the cost of the completion record
+
+Ink adds two controls to setup for a private loopback network.
+Use a disposable KDC and trusted peers. The normal proxy does
+not select these controls. The original levels keep their meaning.
+
+| Order | BLOOD_FLOOR_SETUP | Work |
+| --- | ---: | --- |
+| First | 1 | Keepalive |
+| Second | 6 | As at 1, plus peer, target and both byte counts |
+| Third | 7 | As at 6, plus attributes, time and the full formatted line |
+| Last | 2 | As at 1, plus peer, target, counts and a full line to standard error per tunnel |
+
+Levels 6 and 7 report totals once per 1,024 completed tunnels
+on each worker. The totals include the lengths of both names
+and the number of formatted bytes before newlines. A partial
+group gives no report. Level 2 has no such totals. The last
+difference therefore includes removing that small cost.
+
+Build one executable. Run each wrapper with the same lab options.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.setup.main -o "$out/ink"
+for level in 1 6 7 2
+do
+    printf '#!/bin/sh\nexport BLOOD_TOOLCHAIN=0.0.28 BLOOD_FLOOR_SETUP=%s\nexec "$(dirname "$0")/ink" "$@"\n' "$level" > "$out/ink$level"
+    chmod +x "$out/ink$level"
+done
+```
+
+The two orders completed 306,631 tunnels on one core. All 147
+groups had 65,536 bytes each way. Both runs at level 2 reported
+every tunnel. The order of the rates changed between runs.
+Check, lint and all 334 ordinary tests passed.

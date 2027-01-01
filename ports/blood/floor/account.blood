@@ -14,12 +14,46 @@ fn Account.count(mut a: Account, i: u64, n: u64) {
 }
 
 fn Account.report(a: Account, server: str) needs { Log } {
-    Log.event(.Info, "tunnel closed", [
+    Log.event(.Info, "tunnel closed", a.fields(server))
+}
+
+fn Account.fields(a: Account, server: str) -> Vec<Attr> {
+    [
         attr("client_addr", a.peer), attr("target", a.target), attr("reason", "completed")
         Attr { key: "bytes_up", value: .Number(a.up) }
         Attr { key: "bytes_down", value: .Number(a.down) }
         attr("upstream_addr", server)
+    ]
+}
+
+/// Both controls report one total per worker after each 1,024 completed tunnels.
+@derive(Copy)
+struct Sample {
+    mode: u8 = 0
+    count: u64 = 0
+    up: u64 = 0
+    down: u64 = 0
+    names: u64 = 0
+    formatted: u64 = 0
+}
+
+fn Sample.add(mut s: Sample, a: Account, server: str) needs { std.sys.Clock, Log } {
+    if s.mode < 6 { a.report(server); return }
+    s.count += 1
+    s.up += a.up
+    s.down += a.down
+    s.names += a.peer.len() + a.target.len()
+    if s.mode == 7 {
+        s.formatted += log_line(std.sys.Clock.wall(), .Info, "tunnel closed", a.fields(server)).len()
+    }
+    if s.count < 1024 { return }
+    Log.event(.Info, "tunnel sample", [
+        Attr { key: "bytes_up", value: .Number(s.up) }
+        Attr { key: "bytes_down", value: .Number(s.down) }
+        Attr { key: "names", value: .Number(s.names) }
+        Attr { key: "formatted", value: .Number(s.formatted) }
     ])
+    s = Sample { mode: s.mode }
 }
 
 fn Account.record(mut a: Account, cfg: Config, raw: [u8], end: u64, i: u64, token: str, parse: bool, mut out: std.bytes.Bytes) -> bool
