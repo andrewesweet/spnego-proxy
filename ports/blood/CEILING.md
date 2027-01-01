@@ -1,11 +1,11 @@
 # How fast can Blood serve a request?
 
-[Latest comparisons](#1-january-2027-second-set-of-experiments) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Latest comparisons](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
 The revised [brief](../../docs/plans/port-comparison/blood-ceiling.md) puts throughput, latency and variation first.
-The laptop race is still to come. The figures here are from the shared VPS. They show that a copy costs
+The first measurements below are from the shared VPS. They show that a copy costs
 dearly on long streams. They cannot settle a close race between event loops.
 
 ### What ran
@@ -462,3 +462,272 @@ with no stale functions. The two binaries of each were identical. With each trai
 on one and two workers, the generator completed 1,000 requests, 75 new tunnels and a 16 MiB
 transfer each way across four tunnels. No arrival was missed. These short runs check the
 builds only.
+
+## How much the first relays gained on the laptop
+
+Four blocks, no invalid rows. Blood is the closing build `d9168012`, Goose is
+`0ea03336`. The relays are from `5919ec35`. The last six columns are medians
+of ratios to Blood within each block. Read a difference below about 3 % as
+unresolved. The tail varied more between blocks than between programs.
+
+| Measure | Blood | Goose | copy | splice | edge | peek | ring |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1max, thousands/s | 164.4 | 1.07 | 1.12 | 1.10 | 1.13 | 1.10 | 1.16 |
+| S1max, changing field | 164.4 | 1.05 | 1.11 | 1.11 | 1.11 | 1.08 | 1.15 |
+| S1max, 512 connections | 89.7 | 1.18 | 1.28 | 1.30 | 1.32 | 1.27 | 1.30 |
+| S7 goodput at twice saturation, thousands/s | 91.2 | 1.18 | 1.28 | 1.29 | 1.28 | 1.26 | 1.23 |
+| S1 median, ms | 0.184 | 0.99 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
+| S2 median, ms | 0.416 | 0.96 | 0.99 | 0.99 | 1.00 | 1.00 | 1.00 |
+| S2 median, two cores, ms | 0.409 | 0.94 | 0.93 | 0.93 | 0.92 | 0.92 | 0.96 |
+| S4 GiB/s | 13.2 | 1.03 | 0.22 | 0.98 | 0.99 | 1.00 | 0.15 |
+| S4 time, two cores, s | 3.51 | 1.01 | 5.57 | 1.18 | 1.40 | 1.40 | 9.16 |
+| S1 CPU, µs | 38.4 | 0.94 | 0.98 | 0.97 | 0.97 | 0.98 | 0.98 |
+| S1 CPU, LAN delay, µs | 18.3 | 0.86 | 0.94 | 0.93 | 0.92 | 0.94 | 0.95 |
+| S2 CPU, µs | 158 | 0.92 | 0.83 | 0.85 | 0.86 | 0.87 | 0.83 |
+| S2 CPU, LAN delay, µs | 110 | 0.89 | 0.78 | 0.78 | 0.79 | 0.79 | 0.77 |
+| S4 CPU, ms/GiB | 74.6 | 0.97 | 4.59 | 1.02 | 1.01 | 1.00 | 6.67 |
+| S5 idle tunnel, PSS in bytes | 835 | 0.62 | 0.46 | 0.46 | 0.46 | 0.46 | 5.46 |
+
+At 512 connections the best relay served 32 % more requests. Under overload
+the gain was 29 %. Goose gained 18 % on both. At 16 connections the ring
+gained 16 %, against 13 % for edge. It fell behind under overload and spent
+over five times the memory of Blood on idle tunnels. Keep the compact loop
+first. A ring for small requests alone comes after it.
+
+The median time for a light request hardly moved. Goose used less CPU here
+than every relay, especially with LAN delay. It also set the lowest median
+for a new tunnel on one core. The fastest relay saved 8 % of the median for
+a tunnel on two cores. Splice reached Blood's bulk rate on one core within
+the noise but took 18 % longer on two. Keep the proxy's placement of tunnels.
+There is no reliable laptop limit yet for the tails, tunnel rate or spread.
+
+### How often each worker sleeps
+
+With 64 connections, one worker and 3,000 S1 requests/s on the VPS, Goose and
+splice each slept about twice per request. Neither saved a recurring read.
+One wake usually serves the client and the other the server.
+
+| Per completed request | Goose | splice |
+| --- | ---: | ---: |
+| Voluntary switches, median | 1.961 | 1.957 |
+| Range of three runs | 1.897–1.986 | 1.948–1.991 |
+| Waits on epoll | 1.984 | 1.978 |
+| Receive calls | 2.015 | 2.014 |
+| Receive errors | 0.0037 | 0 |
+
+For switches sum voluntary context switches over the threads in procfs,
+before and after four seconds without tracing. This estimates wakes, including
+any of the other threads. The traces were separate six-second runs. Use
+`strace -f -c --seccomp-bpf` on waits alone, then on receives and poll.
+Both include start, one warm-up per connection and close. Count all 67
+receive errors in Goose as empty reads for an upper bound on would-block
+calls. Splice had 36,256 receives for 18,000 requests, consistent with two
+per request and two at each end of each connection. All arrivals succeeded.
+Tracing changes the timing. At 2,000/s under Callgrind, subtraction of
+equal starts and closes gives two receives each and 1.67 and 1.68 waits.
+
+This points to work per wake. Check it on Bravo. Goose calls epoll_wait.
+Splice goes through the task pool and the cancellation checks of Poll.wait,
+then epoll_pwait2. The first relay also lacked a profile. Its code reached
+45 pages in the fixed-rate count below, against ten for Goose.
+
+#### Separate the extra work of a wait
+
+Repeat at 400/s so runs under Callgrind have time to sleep after each
+message. Subtract one second from six and divide by 2,000. Count calls
+to epoll_wait for Goose and the syscall wrapper for Blood. The latter
+includes any other uses of that wrapper. The separate traces at 3,000/s
+above count just epoll waits.
+
+| Program | Waits at 400/s | Instructions at 400/s | Waits at saturation | Instructions at saturation |
+| --- | ---: | ---: | ---: | ---: |
+| Goose | 2.000 | 4,959 | 0.032 | 4,978 |
+| splice | 2.002 | 6,738 | 0.032 | 3,797 |
+| trained | 1.931 | 4,759 | 0.051 | 3,206 |
+| whole | 2.005 | 4,277 | 0.032 | 2,098 |
+
+At 400/s the difference between splice and Goose is about 1,780
+instructions with the same number of waits. In splice, functions in the
+task and runtime libraries and the system wait account for about 2,840
+instructions at 400/s and 110 at saturation. The search for fields, the
+end of the head and the changes to the envelope cost about 2,010 in both
+runs. These are estimates from symbol offsets. A build with symbols had
+the same text length and sequence of instruction names.
+
+The first splice relay had neither a profile nor full link-time optimisation.
+Give it both and it uses about 2,000 fewer instructions at 400/s. At 2,000/s
+the two builds have 1.684 and 1.690 waits per request, but the trained one
+reaches just 13 pages against 45. The remaining question is what this saves
+in cycles in the program and kernel together.
+
+Use `compete/blood-ceiling-trained` at `2e041876` for this comparison.
+Its relay source is identical to `5919ec35`. Only the collector asked
+LLVM to flush the counts before the relay's immediate exit. Train on
+S1 for two seconds at 3,000/s and two at saturation. For measurement
+use the original code with the resulting profile.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.splice.main --lto full --pgo use=floor/splice.profdata -o "$out/trained"
+```
+
+### What changes the code that runs
+
+All counts below are for the program alone, including its libraries. Repeat
+S1 with 64 clients at saturation and at 2,000/s. For S2 use 64 workers at
+150/s. After a warm-up, subtract a one-second run from four seconds and
+divide by the extra completions. Callgrind models a 32 KiB instruction
+cache with eight ways and 64 byte lines. A page is a 4 KiB page of the
+executable with at least half an instruction per completion on average.
+The simulation leaves out code fetched by the kernel. Small differences
+around zero come from subtraction. These are **not** the hardware L2 misses
+in the [cycle counts](../../docs/plans/port-comparison/cycle-counts.md).
+
+Each group gives instructions, simulated instruction misses and pages.
+The different numbers of waits in a simulated run affect the fixed rates.
+
+| Design | S1max | S1 | S2 |
+| --- | ---: | ---: | ---: |
+| Closing Blood | 7,800 / <5 / 37 | 10,888 / 128 / 32 | 86,777 / 2,107 / 63 |
+| Goose | 4,978 / <5 / 10 | 5,182 / <5 / 10 | 52,528 / 1,256 / 50 |
+| splice | 3,797 / <5 / 45 | 6,253 / 18 / 45 | 50,442 / 868 / 83 |
+| trained | 3,206 / <5 / 14 | 4,580 / <5 / 13 | 40,681 / 865 / 30 |
+| direct | 4,720 / <5 / 28 | 7,558 / 60 / 24 | 87,104 / 2,097 / 75 |
+| hot | 2,258 / <5 / 19 | 5,202 / <5 / 17 | 86,878 / 2,193 / 65 |
+| active | 2,270 / <5 / 17 | 5,742 / <5 / 14 | 87,990 / 2,201 / 69 |
+| tunnel | 7,788 / <5 / 35 | 9,237 / 35 / 38 | 79,770 / 2,059 / 64 |
+| direct, whole program | 3,658 / <5 / 18 | 6,003 / <5 / 19 | 74,771 / 1,870 / 53 |
+| hot, whole program | 2,082 / <5 / 13 | 4,162 / <5 / 13 | 74,163 / 1,966 / 49 |
+| active, whole program | 2,130 / <5 / 10 | 4,527 / <5 / 15 | 74,323 / 1,966 / 46 |
+| tunnel, whole program | 5,476 / <5 / 21 | 8,081 / 14 / 21 | 69,777 / 1,869 / 42 |
+| joined | 2,251 / <5 / 15 | 4,415 / <5 / 19 | 80,114 / 2,072 / 69 |
+| whole | 2,098 / <5 / 13 | 4,030 / <5 / 10 | 68,207 / 1,886 / 51 |
+| vector, whole program | 2,296 / <5 / 15 | 4,455 / <5 / 16 | 69,255 / 1,917 / 50 |
+| packed, whole program | 2,400 / <5 / 15 | 4,544 / <5 / 12 | 69,941 / 1,959 / 51 |
+
+Joined combines hot and tunnel. Whole compiles joined with full link-time
+optimisation. Train afresh with the same flag. Reusing an ordinary profile
+lost hundreds of functions. Whole has 111 frequently used instruction
+lines at saturation, against 144 in joined, 183 in Goose and 362 in
+closing Blood. With a changing mix of events in S2, whole still has 1,329
+such lines against 766 in Goose.
+
+At saturation the executable made about 156 direct internal calls per
+request in closing Blood, 11 in joined and four in whole. Calls through
+pointers went from nine to six. For S2 the internal calls fell from 1,041
+in joined to 313 in whole. Count the call instructions by address, leaving
+out the procedure linkage table from the internal count.
+
+For S2, whole spent about 22,340 instructions in libk5crypto, with 241
+instruction misses. Goose spent 19,690 there, with 237 misses. Neither
+used OpenSSL on this plain path. The larger gap is in the executable
+itself, with 39,449 instructions against 18,401 and 1,499 misses against
+829. Goose spent more in libc, 14,335 against 6,332. In whole the first
+places to look are the worker turn, service and session driver. Together
+they account for about 521 simulated misses. Attribute each line to the
+function at its middle in a link map checked against the binary.
+
+### Other layouts tried on joined
+
+| Experiment | S1max instructions | S1 pages | S2 misses | Decision and risk |
+| --- | ---: | ---: | ---: | --- |
+| Split cold machine blocks | 2,260 | 13 | 2,118 | Fewer pages, little change in misses. Low |
+| Split and use HFSort | 2,242 | 14 | 2,106 | Smaller reach in S2, still 42 pages. Low |
+| Order 397 functions by use per byte | 2,250 | 9 | 2,087 | Reaches fewer pages but costs a branch-specific order file. Medium |
+| Reduce inlining | 2,245 | 15 | 2,052 | More instruction lines at saturation. Low |
+| Align functions to 16 bytes and use ExtTSP | 2,252 | 16 | 2,069 | Six fewer hot lines, little else. Low |
+| Optimise for size, fresh profile | 3,356 | 14 | 2,119 | More instructions for little space saved on the hot path. Low |
+| Whole program with less inlining | 2,092 | 11 | 1,956 | Six fewer instructions, more S2 misses. Low |
+| Whole program with ordinary inlining | 2,098 | 10 | 1,886 | Take this to hardware. Low |
+
+The extra compiler switches went through a temporary clang driver. Start
+with `-fsplit-machine-functions` for the first five rows. Use lld's
+`--call-graph-profile-sort=hfsort` for the second. For the third, order
+by instructions per byte in S1max, then S1, then S2. Use
+`--symbol-ordering-file`. For less inlining set the LLVM thresholds
+`inline-threshold`, `hot-callsite-threshold` and
+`locally-hot-callsite-threshold` to 55, 170 and 110. Use
+`-align-all-functions=4` and `-enable-ext-tsp-block-placement` for the
+fifth. Whole already splits cold blocks. Adding the first switch again
+produced identical bytes.
+
+A link with `-z max-page-size=2097152` gave the text segment 2 MiB
+alignment, but the segment was just over 1 MiB and started part way
+through a page. It contained no complete large page. Leave this out.
+
+### How to build the next four
+
+Use the branch `compete/blood-ceiling-` followed by the name of the
+design. Start in this directory of that checkout. Set `out` to an
+absolute directory.
+
+```sh
+export BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20
+blood build proxy.main --pgo use=proxy.profdata -o "$out/joined"
+# In each of whole, vector and packed, set name to the design.
+blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+```
+
+| Design | Commit | Question | Risk |
+| --- | --- | --- | --- |
+| joined | `f72480fc` | Can hot and tunnel keep their gains in one program? | Medium, two routes back to the general session |
+| whole | `02594962` | Does the smaller path help at 512 connections and in S2? | Low over joined |
+| vector | `73600eb6` | Does doing the same operation on a group help under load? | High, more time before the first send |
+| packed | `9df52aa7` | Can adjacent storage make the grouped design cheaper? | Medium over vector, more offsets to track |
+
+Vector replaces the loop for repeated exchanges. Take a group of up to
+sixteen different ready connections. Never wait for more. Read all, fit
+the heads, issue the writes, then settle the results. Process the group
+before an ordinary event or a second event for one of its connections.
+The checks stay with the owner. Check each idle server immediately before
+sending. The tests include a server ending between fitting and sending,
+and one split answer among 33 clients.
+
+Packed puts the next read straight after the last in a worker buffer and
+appends outputs in another. Rows store offsets. Each slow destination
+takes its own unsent tail. Under saturated S1 the model lost 39 data
+lines per request from the shared 256 KiB cache with separate buffers.
+Packing brought this down to one but added about 104 instructions.
+
+The patterns in all four designs belong to a single connection. The two
+clients in the isolation test change their paths and bodies. One changes
+a field and returns to the ordinary session while the other stays in its
+compact run. Choosing the wrong pattern and substituting the wrong body
+each failed the test in separate trials. The test alone is on hot at
+`83db5200`. It changes no production code.
+
+Two more relays in `98ead852` isolate the cost of checking idle servers.
+Build `proxy.floor.single.main` and `proxy.floor.vector.main` without
+a profile. Both collect up to sixteen requests. Single checks each
+socket before sending. Vector checks the group once. In separate
+two-second traces at saturation, single called poll 60,472 times for
+60,459 requests, vector 6,270 times for 80,202. These are counts under
+tracing. The time between a group check and a send can include other
+sends. Keep the group check in the private relay only.
+
+### Checks on these builds
+
+The combined source passed 331 Blood tests, the grouped designs 332
+each. All passed check and lint and the nine separate KDC tests. In a
+private copy of packed the two-client test also failed when the output
+ranges overlapped and passed again with the original offsets. The two
+relay entries passed check, lint and the suite of 328 tests. Adding them
+left the ordinary proxy binary byte for byte the same.
+
+Joined, whole and packed passed all 245 wire requirements with one worker.
+Whole passed them with two workers too.
+Vector passed with the ordinary profile before the whole-program build.
+The 21 native requirements are separate. These are scouting builds.
+
+All four profiles cover the same six loads as the previous set. The
+instrumented runs collect counts only. The wrapper gives the proxy
+SIGTERM while it is serving traffic. Each ordinary release build matched
+its profile without stale functions and built twice with identical bytes.
+On both one and two workers each of the four binaries completed 1,000
+requests, 75 new tunnels and a 16 MiB transfer each way on four tunnels
+with no missed arrivals or errors.
+
+For Bravo add `BLOOD_CPU=x86-64-v2` to the build environment on the VPS.
+The compiler reports four stale functions in whole, packed and trained, five in
+joined. The closing build had five. The profiles are those for the race
+machine. All four v2 builds and the first splice and edge relays each
+passed a short run of 3,000 requests and 300 new tunnels.
