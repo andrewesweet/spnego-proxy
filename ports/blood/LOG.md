@@ -2583,3 +2583,10 @@ to open a pipe again for the next large transfer. In the bulk
 transfer test one spare remained after the last client left
 before the change. Now there are none. While the other half
 of the tunnel is still open the spare is still available.
+
+A server closing without any answer gives one 502 with
+`connection_terminated`. Closing Blood instead gave the token
+for a malformed response on an orderly end to an ordinary
+request. The new test failed on that token. Keep the existing
+classification for a partial HTTP answer and for CONNECT.
+Do not send a request again when the answer is lost.
