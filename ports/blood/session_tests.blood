@@ -2113,3 +2113,22 @@ test "only a committed plain download under its limit keeps a pipe" {
         assert !s.keeps_pipe()
     }
 }
+
+test "a server that sends no answer gives one connection error" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for route in ["", "*"] {
+            let cfg = test_config(route)
+            for part in ["", "HTTP/1.1 200"] {
+                let s = sent(GET_ONE, cfg, route.is_empty())
+                s.server.rx.push_str(part)
+                s.server.eof = true
+                assert s.drive(cfg, false, 1) is .Nothing
+                let token = if part.is_empty() { "connection_terminated" } else { "http_protocol_error" }
+                let answer = drain(mut s.client)
+                assert answer.starts_with("HTTP/1.1 502 ") && answer.contains("error=$token\r\n")
+                assert answer.split("HTTP/1.1 502 ").len() == 2
+                assert s.phase is .Head && !s.server.is_open()
+            }
+        }
+    }
+}

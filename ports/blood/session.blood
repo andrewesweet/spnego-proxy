@@ -1181,7 +1181,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
             }
             let cause = s.server.tls_failure
             if s.server.broken || (s.server.eof && s.server.write_failed) { return s.bad_response(cause, "connection lost", cfg, now) }
-            if s.server.eof { return s.bad_response(if s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
+            if s.server.eof { return s.bad_response(if n == 0 || s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
             return .Wait
         },
     }
