@@ -168,6 +168,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		renderCeiling(&b, sc, opts, rows)
 		if isLoadLevel(sc) {
 			renderLatency(&b, sc, opts, rows)
+			renderPauses(&b, sc, opts, rows)
 		}
 		if sc == "S7" {
 			renderS7Steps(&b, opts, rows)

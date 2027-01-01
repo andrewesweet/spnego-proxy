@@ -83,6 +83,7 @@ type Config struct {
 	preSchedule  func()
 	postSchedule func()
 	stalls       *stallTracker
+	windows      *windows
 
 	dial     func(context.Context, string, time.Duration) (net.Conn, error)
 	waitSlot func(time.Time)
@@ -192,6 +193,7 @@ type Result struct {
 	StallsOver100ms     int64          `json:"stalls_over_100ms"`
 	Latency             LatencySummary `json:"latency"`
 	Buckets             Buckets        `json:"latency_buckets,omitempty"`
+	Windows             []Window       `json:"latency_windows,omitempty"`
 	ThroughputRPS       float64        `json:"throughput_rps"`
 	BytesPerSecond      float64        `json:"bytes_per_second"`
 	BytesSent           int64          `json:"bytes_sent"`
@@ -211,6 +213,7 @@ type Result struct {
 	CPUsAllowed         int            `json:"cpus_allowed"`
 	CPUList             string         `json:"cpu_list"`
 	StartUnixNano       int64          `json:"start_unix_nano"`
+	LoadUnixNano        int64          `json:"load_unix_nano,omitempty"` // when the first request was due
 	EndUnixNano         int64          `json:"end_unix_nano"`
 	SlowReaders         int            `json:"slow_readers,omitempty"`
 	SlowRequests        int64          `json:"slow_requests,omitempty"`

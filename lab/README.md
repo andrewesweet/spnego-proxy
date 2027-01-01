@@ -191,6 +191,15 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
 - **p99.9 needs many requests.** A run judges its own only with 10,000 requests or more, so that ten lie above it. With 5 s that
   is a rate of 2,000/s. S2light never does. For every load the report also puts the requests of all runs together, says how many lie
   above the p99.9, and gives the ratio with an interval from a bootstrap over whole blocks, without a winner.
+- **One pause decides the p99 of a run.** A pause of 60 ms in 5 s makes more than 1 % of the answers slow. At 3,000 and 4,800 tunnels/s about
+  half of the runs on the laptop have one, with every proxy. So two equal programs differed by a factor of up to twelve, and the p99
+  of whole runs would need 1,000 to 2,000 blocks to show a difference of 20 %.
+- **Compare the tail with `steady_p99_ms`.** The lab takes the percentiles of each 250 ms of a run and then their median, so a pause does not
+  move them. The report gives the ratio of each pair with an interval, without a winner. S2light has only 150 tunnels in each piece,
+  so its steady p99 is the second slowest of them.
+- **The pauses have a table of their own.** It counts the pieces with an answer slower than 20 ms, and in how many of them a clock stood still
+  too. For that a thread on each CPU of the proxy and of the lab sleeps for 2 ms again and again and notes when it wakes 5 ms or more
+  too late. If no clock stood still, look at the proxy. Each row has the pieces in `latency_windows` and the clocks in `clock_gaps`.
 - **`-direct` adds the same exchange without a proxy,** as an entry called `direct` that runs in every block. The generator then sends the
   token itself. The report subtracts its percentiles from those of each program and calls the rest the part of the proxy.
   That is a difference of two percentiles, and not the percentile of a difference. For S1max and S2max it shows
@@ -209,7 +218,8 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   download and 8 upload. Both sides check each byte, as in S3.
 - **S4down, S4up, S4both** do the same with 16 tunnels. In S4both each tunnel carries data both ways at once. Every MiB starts with
   a tag that names its flow and its place, and a last tag gives the length. The receiver checks the tags, and the kernel drops the bytes
-  between them without a copy. So a lost, repeated or moved byte is found, and a changed one between two tags is not. S4 still checks each byte.
+  between them without a copy. So a lost, repeated or moved byte is found, and a changed one between two tags is not. The plain S4 has
+  no tags and checks each byte.
   The clock stops when the last tag has arrived, so data in buffers does not count as moved.
 - All six judge `gib_per_s`, both directions together, on one core and on two. S3both and S4both also show each direction.
 - **S1bulk** is S1light with 4 tunnels beside it that download as fast as they can. It judges the latency of the small requests and

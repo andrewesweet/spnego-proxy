@@ -47,6 +47,7 @@ func (r *runner) fillMeasurement(row *Row, m *measurement) {
 		invalidate(row, "no measurement")
 		return
 	}
+	row.ClockGaps, row.ClockWatched = m.gaps, m.clocked
 	proxyCPU := (m.after.CPU - m.before.CPU).Seconds()
 	if proxyCPU < 0 {
 		proxyCPU = 0
@@ -192,7 +193,7 @@ func (r *runner) runRequests(ctx context.Context, name string, c Contestant, bud
 	if name == "S1bulk" {
 		cfg.Mode, cfg.Tunnels, cfg.Beside = load.ModeS1bulk, bulkBeside, r.up.addr
 	}
-	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20, clock: isLoadLevel(name) && name != "S1bulk"})
 	if m == nil || m.gen == nil {
 		if err != nil {
 			invalidate(&row, "measure: "+err.Error())
@@ -296,7 +297,7 @@ func (r *runner) runTunnels(ctx context.Context, name string, c Contestant, budg
 			return row
 		}
 	}
-	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
+	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20, clock: isLoadLevel(name) && name != "S1bulk"})
 	if watch != nil {
 		resets, row.KernelResets, watchErr = watch.finish()
 	}

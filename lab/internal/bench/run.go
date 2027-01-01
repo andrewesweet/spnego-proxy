@@ -53,12 +53,12 @@ var diagnosticMetrics = map[string][]string{
 	"S1":      {"lab_cpu_per_1k"},
 	"S2":      {"lab_cpu_ms_per_tunnel"},
 	"S2max":   {"cpu_ms_per_tunnel"},
-	"S1light": {"p90_ms", "max_ms"},
-	"S1mid":   {"p90_ms", "max_ms"},
-	"S1high":  {"p90_ms", "max_ms"},
-	"S2light": {"p90_ms", "max_ms"},
-	"S2mid":   {"p90_ms", "max_ms"},
-	"S2high":  {"p90_ms", "max_ms"},
+	"S1light": {"steady_p50_ms", "steady_p90_ms", "steady_p99_ms", "p90_ms", "max_ms"},
+	"S1mid":   {"steady_p50_ms", "steady_p90_ms", "steady_p99_ms", "p90_ms", "max_ms"},
+	"S1high":  {"steady_p50_ms", "steady_p90_ms", "steady_p99_ms", "p90_ms", "max_ms"},
+	"S2light": {"steady_p50_ms", "steady_p90_ms", "steady_p99_ms", "p90_ms", "max_ms"},
+	"S2mid":   {"steady_p50_ms", "steady_p90_ms", "steady_p99_ms", "p90_ms", "max_ms"},
+	"S2high":  {"steady_p50_ms", "steady_p90_ms", "steady_p99_ms", "p90_ms", "max_ms"},
 	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
 	"S1bulk":  {"p90_ms", "max_ms", "lab_p50_ms", "lab_p99_ms", "lab_p999_ms", "bulk_gib_per_s"},
 	"S3down":  {"cpu_sec_per_gib"},
@@ -77,10 +77,18 @@ var diagnosticMetrics = map[string][]string{
 
 const transferSeconds = "transfer_s"
 
+var steadyMetrics = []string{"steady_p50_ms", "steady_p90_ms", "steady_p99_ms"}
+
 var pairedDiagnostics = map[string][]string{
-	"S1bulk": {"bulk_gib_per_s"},
-	"S4":     {transferSeconds},
-	"S5":     {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
+	"S1bulk":  {"bulk_gib_per_s"},
+	"S1light": steadyMetrics,
+	"S1mid":   steadyMetrics,
+	"S1high":  steadyMetrics,
+	"S2light": steadyMetrics,
+	"S2mid":   steadyMetrics,
+	"S2high":  steadyMetrics,
+	"S4":      {transferSeconds},
+	"S5":      {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
 }
 
 var (

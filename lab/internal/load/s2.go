@@ -137,6 +137,7 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		}
 		st.Success++
 		st.Hist.Add(lat)
+		cfg.windows.add(task.at, lat)
 		cfg.stalls.observe(time.Now())
 		if lat > 100*time.Millisecond {
 			st.Stalls++
