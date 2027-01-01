@@ -2760,7 +2760,9 @@ The last close on a worker can leave the wait score high
 when only the listener and mail remain. Block straight away
 if the worker has no clients. Keep the next timer, the
 listener and the wake handle. Keep both scores for the
-next client. No other wait changes.
+next client. Misses after the last close no longer lower
+the score. A worker with clients can therefore spend longer
+looking for work after a quiet spell.
 
 The test gives the worker a previous event but no clients.
 On the candidate the poll count rose by seven. It now rises
