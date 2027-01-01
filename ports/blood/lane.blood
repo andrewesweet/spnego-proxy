@@ -722,6 +722,11 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
     let now = std.sys.Clock.now()
     for ev in ready {
+        if !l.stopping && !hub.stopping.load(.SeqCst) && l.runs.collect(ev) {
+            if l.runs.used == WIDTH { l.submit(hub, now) }
+            continue
+        }
+        if l.runs.used != 0 { l.submit(hub, now) }
         match ev.token.raw {
             LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
                 if !l.accept(hub, now) { break }
@@ -730,6 +735,7 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
             _ => l.on_event(hub, ev, now),
         }
     }
+    if l.runs.used != 0 { l.submit(hub, now) }
     l.fire_timers(hub, now)
     if hub.lanes > 1 && now >= l.load.since + LOOK { l.share(hub, now, thread_time()) }
     l.free.append_move(std.mem.take(mut l.closed))
@@ -1043,7 +1049,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
-    if l.try_run(hub, i, serial, ev, now) { return }
+    l.resume(i)
     if i >= l.slots.len() || !l.slots[i].is_live() { return }
     if l.slots[i].session.phase is .Tunnel && ev.readable && !ev.error && !ev.writable && !ev.hangup &&
         l.stream(hub, i, serial, now) { return }

@@ -2193,13 +2193,16 @@ test "the compact loop checks the server again before each request" {
             say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
             r.go_on()
         }
-        let serial = r.l.slots[0].session.client.serial
         assert r.l.runs.pairs[0].client >= 0
+        say(mut r.client, GET_ONE)
+        let f = Frame {}
+        f.take(0, r.l.runs.pairs[0])
+        f.shape(r.l.slots[0].session.work[0], 0, mut r.l.runs.date)
+        assert f.step is .Ready
         far.finish = true
         assert flush(mut far)
-        say(mut r.client, GET_ONE)
-        let step = r.l.runs.pairs[0].step(r.l.slots[0].session.work[0], serial, 1, mut r.l.runs.input, mut r.l.runs.output, mut r.l.runs.date)
-        assert step is .Input(n) && n == GET_ONE.len()
+        f.issue(mut r.l.runs.pairs[0], 1)
+        assert f.step is .Input && f.n == GET_ONE.len()
         assert !r.l.runs.pairs[0].waiting
         close_wire(far)
         r.end()
@@ -2275,6 +2278,48 @@ test "two compact clients keep their own patterns and replies apart" {
             }
         }
         assert p.one.runs.pairs[0].count == 1 && p.one.runs.pairs[1].count == 3
+        p.end()
+    }
+}
+
+test "one split answer leaves the other rows in order across two full groups" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let n = 2 * WIDTH + 1
+        let p = new_pair(n)?
+        for i in 0..n {
+            p.one.slots[i].session.direct = false
+            p.one.slots[i].session.work = [Work.new("127.0.0.1")]
+            p.one.slots[i].session.phase = .Head
+            p.one.serve(p.hub, i, 0)
+        }
+        let split = WIDTH - 1
+        for turn in 0..3 {
+            for i in 0..n { say(mut p.clients[i], GET_ONE) }
+            p.go_on()
+            for i in 0..n {
+                assert read_wire(mut p.servers[i])
+                p.servers[i].rx.clear()
+                let body = if i == split && turn == 2 { "" } else { "x" }
+                say(mut p.servers[i], "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX-Row: $i\r\n\r\n$body")
+            }
+            p.go_on()
+            if turn == 2 {
+                assert p.one.runs.rows.len() == WIDTH && p.one.runs.used == 0
+                assert p.one.runs.pairs[split].client < 0
+                for i in 0..n {
+                    if i != split { assert p.one.runs.pairs[i].count > 0 && !p.one.runs.pairs[i].staged }
+                }
+                say(mut p.servers[split], "y")
+                p.go_on()
+            }
+            for i in 0..n {
+                while read_wire(mut p.clients[i]) {}
+                let reply = p.clients[i].rx.to_str() ?? ""
+                let body = if i == split && turn == 2 { "y" } else { "x" }
+                assert reply.contains("X-Row: $i\r\n") && reply.ends_with("\r\n\r\n$body")
+                p.clients[i].rx.clear()
+            }
+        }
         p.end()
     }
 }
