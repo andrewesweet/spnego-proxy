@@ -450,23 +450,35 @@ func buildGET(dst []byte, path, host string, bodySize int, seed uint64, token st
 	dst = append(dst, host...)
 	dst = append(dst, "\r\n"...)
 	dst = append(dst, clientHeaders...)
-	if token != "" {
-		dst = append(dst, "Proxy-Authorization: Negotiate "...)
-		dst = append(dst, token...)
-		dst = append(dst, "\r\n"...)
-	}
-	dst = append(dst, "\r\n"...)
-	return dst
+	dst = appendToken(dst, token)
+	return append(dst, "\r\n"...)
 }
 
-func buildConnectRequest(dst []byte, connectHost string) []byte {
+func appendToken(dst []byte, token string) []byte {
+	if token == "" {
+		return dst
+	}
+	dst = append(dst, "Proxy-Authorization: Negotiate "...)
+	dst = append(dst, token...)
+	return append(dst, "\r\n"...)
+}
+
+func (c *Config) connectToken() string {
+	if c.DirectToken {
+		return fakeToken()
+	}
+	return ""
+}
+
+func buildConnectRequest(dst []byte, connectHost, token string) []byte {
 	dst = dst[:0]
 	dst = append(dst, "CONNECT "...)
 	dst = append(dst, connectHost...)
 	dst = append(dst, " HTTP/1.1\r\nHost: "...)
 	dst = append(dst, connectHost...)
-	dst = append(dst, "\r\n\r\n"...)
-	return dst
+	dst = append(dst, "\r\n"...)
+	dst = appendToken(dst, token)
+	return append(dst, "\r\n"...)
 }
 
 func readFullResponse(cr *connReader, h hash.Hash, sumBuf []byte, mustHash bool) (string, []byte, error) {

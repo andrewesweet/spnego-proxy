@@ -1,6 +1,8 @@
 package load
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"math/bits"
 	"time"
@@ -113,6 +115,41 @@ func (h *Histogram) Quantile(q float64) time.Duration {
 		}
 	}
 	return time.Duration(h.Max)
+}
+
+// Buckets lists the used buckets of a histogram with their counts, then the largest value in nanoseconds.
+type Buckets [][2]uint64
+
+func (h *Histogram) Buckets() Buckets {
+	if h.Count == 0 {
+		return nil
+	}
+	var b Buckets
+	for i, n := range h.counts {
+		if n > 0 {
+			b = append(b, [2]uint64{uint64(i), n})
+		}
+	}
+	return append(b, [2]uint64{histBuckets, h.Max})
+}
+
+func (h *Histogram) AddBuckets(b Buckets) error {
+	if len(b) == 0 {
+		return nil
+	}
+	last := len(b) - 1
+	if b[last][0] != histBuckets {
+		return errors.New("latency buckets without their largest value")
+	}
+	for _, e := range b[:last] {
+		if e[0] >= histBuckets {
+			return fmt.Errorf("latency bucket %d does not exist", e[0])
+		}
+		h.counts[e[0]] += e[1]
+		h.Count += e[1]
+	}
+	h.Max = max(h.Max, b[last][1])
+	return nil
 }
 
 type LatencySummary struct {

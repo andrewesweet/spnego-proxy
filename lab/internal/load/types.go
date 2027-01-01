@@ -184,6 +184,7 @@ type Result struct {
 	Unfinished          int64          `json:"unfinished"`
 	StallsOver100ms     int64          `json:"stalls_over_100ms"`
 	Latency             LatencySummary `json:"latency"`
+	Buckets             Buckets        `json:"latency_buckets,omitempty"`
 	ThroughputRPS       float64        `json:"throughput_rps"`
 	BytesPerSecond      float64        `json:"bytes_per_second"`
 	BytesSent           int64          `json:"bytes_sent"`
@@ -261,8 +262,8 @@ func (c *Config) normalize() error {
 				c.Workers = 32
 			}
 		}
-		if c.Rate <= 0 || c.Duration <= 0 {
-			return errors.New("load: S2 needs Rate and Duration")
+		if c.Rate < 0 || c.Duration <= 0 {
+			return errors.New("load: S2 needs Duration, and Rate or 0 to saturate")
 		}
 		if c.BodySize <= 0 {
 			c.BodySize = 64

@@ -237,7 +237,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	} else {
 		res.StallsOver100ms = workerStalls
 	}
-	res.Latency = hist.Summary()
+	res.Latency, res.Buckets = hist.Summary(), hist.Buckets()
 	if res.DurationSeconds > 0 {
 		res.ThroughputRPS = float64(res.Success) / res.DurationSeconds
 	}

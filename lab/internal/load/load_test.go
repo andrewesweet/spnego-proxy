@@ -21,12 +21,14 @@ import (
 	"time"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/bulk"
+	"github.com/andrewesweet/spnego-proxy/lab/internal/upstream"
 )
 
 type s1Opts struct {
 	delay        time.Duration
 	mode         string
 	requireToken bool
+	stall        func()
 }
 
 type s1Server struct {
@@ -148,6 +150,9 @@ func (s *s1Server) handle(conn net.Conn) {
 			return
 		}
 		time.Sleep(s.opts.delay)
+		if s.opts.stall != nil {
+			s.opts.stall()
+		}
 		if s.opts.mode == "status500" {
 			_, _ = bw.WriteString("HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
 			s.requests.Add(1)
@@ -614,6 +619,52 @@ func TestConstantDelayP99(t *testing.T) {
 			t.Errorf("p99 %.3f ms outside 8 to 10 ms", p)
 		}
 	})
+}
+
+func TestStandstillCountsForEveryRequestThatWasDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		from := time.Now().Add(time.Second)
+		until := from.Add(200 * time.Millisecond)
+		srv := &s1Server{opts: s1Opts{stall: func() {
+			if !time.Now().Before(from) {
+				time.Sleep(time.Until(until))
+			}
+		}}}
+		cfg := baseConfig(ModeS1, "test:80")
+		cfg.Rate, cfg.Duration, cfg.Conns, cfg.BodySize = 1000, 2*time.Second, 16, 1024
+		cfg.waitSlot, cfg.dial = virtualWaitSlot, pipeDial(t, srv.handle)
+		res, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Success != 2000 || res.Missed != 0 {
+			t.Fatalf("success %d, missed %d", res.Success, res.Missed)
+		}
+		// 200 of the 2,000 requests were due in the 200 ms, one in each.
+		if l := res.Latency; l.P50Ms > 1 || math.Abs(l.P99Ms-180) > 3 || math.Abs(l.MaxMs-200) > 2 {
+			t.Errorf("latencies %+v, want a p99 of 180 ms and a largest of 200 ms", l)
+		}
+	})
+}
+
+func TestS2WithoutAProxy(t *testing.T) {
+	srv, err := upstream.Start("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cfg := baseConfig(ModeS2, srv.Addr)
+	cfg.Duration, cfg.Workers, cfg.BodySize, cfg.DirectToken = 200*time.Millisecond, 8, 64, true
+	res, err := Run(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Success < 100 || res.Success != res.Scheduled || res.ThroughputRPS < 500 || res.Latency.P50Ms <= 0 || res.Latency.MaxMs > 200 {
+		t.Errorf("saturated: %d of %d tunnels, %.0f/s, latencies %+v", res.Success, res.Scheduled, res.ThroughputRPS, res.Latency)
+	}
+	if st := srv.Stats(); st.Connects != res.Success || len(st.Violations) != 0 {
+		t.Errorf("the upstream saw %d tunnels and the violations %v", st.Connects, st.Violations)
+	}
 }
 
 func TestS5PacesUnansweredDials(t *testing.T) {

@@ -8,6 +8,32 @@ import (
 	"time"
 )
 
+func TestBucketsKeepAHistogram(t *testing.T) {
+	var a, b, both, sum Histogram
+	for i := range 5000 {
+		d := time.Duration(i*i) * time.Microsecond
+		both.Add(d)
+		if i%3 == 0 {
+			a.Add(d)
+		} else {
+			b.Add(d)
+		}
+	}
+	for _, h := range []*Histogram{&a, &b} {
+		if err := sum.AddBuckets(h.Buckets()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, q := range []float64{0.01, 0.5, 0.99, 0.999, 1} {
+		if sum.Count != both.Count || sum.Quantile(q) != both.Quantile(q) {
+			t.Errorf("the %g quantile of %d values is %v, want %v of %d", q, sum.Count, sum.Quantile(q), both.Quantile(q), both.Count)
+		}
+	}
+	if sum.AddBuckets(Buckets{{3, 1}}) == nil {
+		t.Error("took buckets that were cut off")
+	}
+}
+
 func TestHistogramUnderOnePercentError(t *testing.T) {
 	rng := rand.New(rand.NewSource(12345))
 	var h Histogram

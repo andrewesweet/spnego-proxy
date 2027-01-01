@@ -55,7 +55,7 @@ func runS4(ctx context.Context, cfg *Config, res *Result) error {
 			cr := newConnReader(conn, 64*1024)
 			setDeadline(conn, cfg.Timeout)
 			wbuf := make([]byte, 0, 128)
-			req := buildConnectRequest(wbuf, cfg.ConnectHost)
+			req := buildConnectRequest(wbuf, cfg.ConnectHost, cfg.connectToken())
 			if err := writeAll(conn, req); err != nil {
 				recordErr(errorKind(err, "write"))
 				return

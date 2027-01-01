@@ -132,6 +132,8 @@ stopped by the compiler, violated in a model, caught in running code, false alar
 | S1max | the same, each connection sending as fast as it is answered | req/s |
 | S1wrk | S1max driven by a four-thread wrk | req/s |
 | S2 | new CONNECT + 64 B echo, open loop | setup-to-first-byte p50, p99; CPU per tunnel (whole stack, token included) |
+| S2max | S2, each of 64 clients opening the next tunnel when the last one is closed | tunnels/s |
+| S1light, S1mid, S1high, S2light, S2mid, S2high | S1 and S2 at three fixed rates | p50, p99, p99.9 and p99 minus p50, from the time a request was due |
 | S3 | 1 MiB bodies, 16 connections, each way | CPU s per GiB, one figure per direction |
 | S4 | bulk tunnels, 16, bidirectional | CPU s per GiB relayed, both directions counted; GiB/s; on two cores the time for the fixed bytes instead |
 | S5 | 0, 100, 500 idle tunnels, then 1,000 with -max-conns 0 | MiB in use when idle after open+1s and active after a 16 KiB echo+1s (PSS, cgroup); memory per tunnel, threads and echo latency reported only |

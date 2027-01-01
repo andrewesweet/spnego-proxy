@@ -129,7 +129,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		fmt.Fprintf(&b, "### %s medians (valid rows)\n\n", sc)
 		fmt.Fprintf(&b, "| Contestant | Valid rows | %s |\n", strings.Join(reportMetrics(sc, opts.Budget), " | "))
 		fmt.Fprintf(&b, "|---|---:|%s\n", strings.Repeat("---:|", len(reportMetrics(sc, opts.Budget))))
-		for _, c := range opts.Contestants {
+		for _, c := range opts.runners(sc) {
 			n := 0
 			vals := map[string][]float64{}
 			for _, row := range rows {
@@ -161,6 +161,10 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		}
 		b.WriteString("\n")
 
+		renderCeiling(&b, sc, opts, rows)
+		if isLoadLevel(sc) {
+			renderLatency(&b, sc, opts, rows)
+		}
 		if sc == "S7" {
 			renderS7Steps(&b, opts, rows)
 		}
@@ -344,13 +348,9 @@ func helperLimited(pair [2]string, rows []Row) bool {
 func limitNotes(opts Options, rows []Row) []string {
 	pairs := opts.Pairs
 	if len(pairs) == 0 {
-		names := contestantNames(opts.Contestants)
+		names := contestantNames(opts.proxies())
 		slices.Sort(names)
-		for i, a := range names {
-			for _, b := range names[i+1:] {
-				pairs = append(pairs, [2]string{a, b})
-			}
-		}
+		pairs = allPairs(names)
 	}
 	var notes []string
 	for _, pair := range pairs {

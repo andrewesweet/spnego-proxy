@@ -38,7 +38,7 @@ func writePlan(opts Options) error {
 	}
 	plan := sessionPlan{Blocks: opts.Blocks, Scenarios: opts.Scenarios, Contestants: contestantNames(opts.Contestants), Pairs: opts.Pairs,
 		RTT: opts.RTT, Quick: opts.Quick, Seed: opts.OrderSeed, Workload: fmt.Sprintf("%x", sha256.Sum256(shape)), Binaries: map[string]string{}, Helpers: map[string]string{}}
-	for _, c := range opts.Contestants {
+	for _, c := range opts.proxies() {
 		hash := fileHash(c.Bin)
 		if hash == "unreadable" {
 			return fmt.Errorf("cannot fingerprint %s", c.Name)
@@ -89,7 +89,7 @@ func readPlan(dir string, rows []Row, blocks int) (sessionPlan, bool, error) {
 			return plan, false, fmt.Errorf("%s: plan.json: %w", dir, err)
 		}
 		for _, name := range plan.Contestants {
-			if plan.Binaries[name] == "" {
+			if plan.Binaries[name] == "" && name != DirectName {
 				return plan, false, fmt.Errorf("%s: missing binary hash for %s", dir, name)
 			}
 		}
@@ -340,7 +340,14 @@ func (in *comparisonInput) add(prefix string, p *pool, compared func(scenario st
 			o.HigherBetter[key] = higherBetterMetric(metric)
 		}
 	}
+	// Without -pairs every program is compared with every other, and the lab itself is no rival of theirs.
+	compares := func(name string) bool {
+		return name != DirectName || slices.ContainsFunc(p.opts.Pairs, func(pair [2]string) bool { return pair[0] == name || pair[1] == name })
+	}
 	for _, c := range p.opts.Contestants {
+		if !compares(c.Name) {
+			continue
+		}
 		in.samples = append(in.samples, stats.Sample{Block: "0", Contestant: c.Name})
 	}
 	type slot struct {
@@ -353,7 +360,7 @@ func (in *comparisonInput) add(prefix string, p *pool, compared func(scenario st
 		over[sc] = p.tooManyExcused(sc)
 	}
 	for _, row := range p.rows {
-		if row.Discarded {
+		if row.Discarded || !compares(row.Contestant) {
 			continue
 		}
 		k := slot{row.Scenario, row.Contestant, row.Block}

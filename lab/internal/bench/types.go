@@ -44,6 +44,7 @@ type Options struct {
 	Workload         Workload
 	OrderSeed        int64
 	Pairs            [][2]string
+	Loads            map[string][]float64
 	Progress         func(string)
 }
 
@@ -195,6 +196,7 @@ type Row struct {
 	GeneratorCPU        float64            `json:"generator_cpu_seconds"`
 	ProxyCPU            float64            `json:"proxy_cpu_seconds"`
 	UpstreamCPU         float64            `json:"upstream_cpu_seconds"`
+	Buckets             load.Buckets       `json:"latency_buckets,omitempty"`
 	LabCPU              float64            `json:"lab_cpu_seconds"`
 	SystemCPU           float64            `json:"system_cpu_seconds"`
 	UnassignedCPU       float64            `json:"unassigned_cpu_seconds"`

@@ -125,6 +125,12 @@ func (r *runner) checkToken(row *Row, tokens []string) {
 	}
 }
 
+func (r *runner) checkTokenOf(c Contestant, row *Row, tokens []string) {
+	if !c.direct() {
+		r.checkToken(row, tokens)
+	}
+}
+
 func dropIfHelperLimited(row *Row, metric string) {
 	if row.GenCPUShare >= helperLimit || row.UpstreamShare >= helperLimit {
 		delete(row.Metrics, metric)
@@ -158,6 +164,10 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 	if rate == 0 {
 		name = "S1max"
 	}
+	return r.runRequests(ctx, name, c, budget, mask, rate, duration, block, order)
+}
+
+func (r *runner) runRequests(ctx context.Context, name string, c Contestant, budget int, mask string, rate float64, duration time.Duration, block, order int) Row {
 	row := r.initRow(name, block, order, c, budget, mask)
 	cfg := load.Config{
 		Mode:           load.ModeS1,
@@ -175,6 +185,9 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 		GCPercent:      -1,
 	}
 	r.opts.Workload.apply(&cfg)
+	if isLoadLevel(name) {
+		cfg.QueueCap = queueFor(rate, cfg.Conns)
+	}
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {
@@ -223,15 +236,22 @@ func (r *runner) runS1(ctx context.Context, c Contestant, budget int, mask strin
 		row.Metrics["throughput_rps"] = float64(gen.Success) / gen.DurationSeconds
 	}
 	checkFields(&row, cfg, m, gen.Success)
-	if rate == 0 {
+	if rate == 0 && !c.direct() {
 		dropIfHelperLimited(&row, "throughput_rps")
 	}
-	r.checkToken(&row, m.upAfter.Tokens)
+	if isLoadLevel(name) {
+		row.fillLatency(gen)
+	}
+	r.checkTokenOf(c, &row, m.upAfter.Tokens)
 	return row
 }
 
 func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask string, rate float64, duration time.Duration, block, order int) Row {
-	row := r.initRow("S2", block, order, c, budget, mask)
+	return r.runTunnels(ctx, "S2", c, budget, mask, rate, duration, block, order)
+}
+
+func (r *runner) runTunnels(ctx context.Context, name string, c Contestant, budget int, mask string, rate float64, duration time.Duration, block, order int) Row {
+	row := r.initRow(name, block, order, c, budget, mask)
 	cfg := load.Config{
 		Mode:        load.ModeS2,
 		ConnectHost: "echo:443",
@@ -248,6 +268,10 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 		GCPercent:   -1,
 	}
 	r.opts.Workload.apply(&cfg)
+	if isLoadLevel(name) {
+		cfg.Workers = loadLevelTunnels
+		cfg.QueueCap = queueFor(rate, cfg.Workers)
+	}
 	var resets []int64
 	var watch *resetWatch
 	watchErr := errors.New("only a run with -rtt records packets")
@@ -303,10 +327,20 @@ func (r *runner) runS2(ctx context.Context, c Contestant, budget int, mask strin
 		row.Metrics["cpu_ms_per_tunnel"] = row.ProxyCPU / float64(gen.Success) * 1000
 		row.Metrics["lab_cpu_ms_per_tunnel"] = row.LabCPU / float64(gen.Success) * 1000
 	}
-	row.Metrics["p50_ms"] = gen.Latency.P50Ms
-	row.Metrics["p99_ms"] = gen.Latency.P99Ms
-	row.Metrics["throughput_rps"] = gen.ThroughputRPS
-	r.checkToken(&row, m.upAfter.Tokens)
+	if rate > 0 {
+		row.Metrics["p50_ms"] = gen.Latency.P50Ms
+		row.Metrics["p99_ms"] = gen.Latency.P99Ms
+		row.Metrics["throughput_rps"] = gen.ThroughputRPS
+	} else {
+		row.Metrics["tunnels_per_s"] = gen.ThroughputRPS
+		if !c.direct() {
+			dropIfHelperLimited(&row, "tunnels_per_s")
+		}
+	}
+	if isLoadLevel(name) {
+		row.fillLatency(gen)
+	}
+	r.checkTokenOf(c, &row, m.upAfter.Tokens)
 	return row
 }
 
