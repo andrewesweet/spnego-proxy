@@ -15,10 +15,12 @@ struct Run {
     queued: u64 = NEVER
     waiting: bool = false
     body: u16 = 0
-    model: Model = Model {}
+    shape: u16 = 0
+    bytes: [u8; 544] = [0; 544]
 }
 
 struct Runs {
+    book: Book = Book {}
     pairs: Vec<Run> = []
     input: std.bytes.Bytes = std.bytes.Bytes.zeroed(HEAD_READ)
     output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
@@ -31,7 +33,7 @@ fn Wire.available(w: Wire) -> bool {
 
 /// Only the two patterns learned on this connection can establish a run.
 /// Their bytes stay with the owner. Each answer brings its own body.
-fn Session.run(s: Session, queued: u64) -> Option<Run> {
+fn Session.run(s: Session, queued: u64, mut book: Book, pseudonym: str) -> Option<Run> {
     if !(s.phase is .Head) || s.stopping || !s.is_settled() || !s.client.available() || !s.server.available() ||
         s.has_parked() || s.work[0].unsent != 0 || s.work[0].pattern is .None { return .None }
     let .Some(kept) = s.work[0].request else { return .None }
@@ -46,15 +48,19 @@ fn Session.run(s: Session, queued: u64) -> Option<Run> {
     }
     if rep.view().pattern.went.len() > HEAD_READ { return .None }
     if rep.view().pattern.came.len() + body > HEAD_READ || req.view().went.len() > HEAD_READ { return .None }
-    let .Some(model) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end) else { return .None }
+    if book.via.is_empty() { book.via = "Via: 1.1 $pseudonym\r\n" }
+    let .Some(model) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end, book.via) else { return .None }
+    let Model { shape, bytes } = move model
+    let .Some(index) = book.join(shape) else { return .None }
     .Some(Run {
         client: s.client.fd, server: s.server.fd, from: s.client.serial, back: s.server.serial, mark: s.mark
-        body: body.to_u16(), queued, model
+        body: body.to_u16(), queued, shape: index.to_u16(), bytes
     })
 }
 
 fn Lane.resume(mut l: Lane, i: u64) {
     if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return }
+    l.runs.book.entries[l.runs.pairs[i].shape.to_u64()].users -= 1
     l.slots[i].queued = l.runs.pairs[i].queued
     l.slots[i].session.restore(l.runs.pairs[i])
     l.runs.pairs[i].client = -1
@@ -84,7 +90,7 @@ enum Step {
 const POLLPRI: i16 = 2
 const POLLRDHUP: i16 = 0x2000
 
-fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, mut date: DateText)
+fn Run.step(mut r: Run, book: Book, serial: u64, now: u64, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, mut date: DateText)
     -> Step needs { std.sys.Clock, Sockets } {
     if serial != (if r.waiting { r.back } else { r.from }) { return .Ordinary }
     let got = try Sockets.read(if r.waiting { r.server } else { r.client }, mut input.slice_mut(0, HEAD_READ))
@@ -94,17 +100,18 @@ fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut o
         .Err(e) => return if e.code == EAGAIN { .Ordinary } else { .Failed },
     }
     out.clear()
+    let index = r.shape.to_u64()
     if r.waiting {
-        let head = r.model.fit(true, input.view_range(0, n), mut out)
+        let head = book.entries[index].shape.fit(r.bytes, book.via, true, input.view_range(0, n), mut out)
         if head == 0 || n != head + r.body.to_u64() { return .Input(n) }
-        let offset = r.model.date.to_u64()
+        let offset = book.entries[index].shape.date.to_u64()
         if offset > 0 {
             date.turn_to(std.sys.Clock.wall())
             out.copy_from_str(out.len() - offset, date.text, 0, date.text.len())
         }
         out.push_bytes(input.view_range(head, n))
     } else {
-        if r.model.fit(false, input.view_range(0, n), mut out) != n { return .Input(n) }
+        if book.entries[index].shape.fit(r.bytes, book.via, false, input.view_range(0, n), mut out) != n { return .Input(n) }
         let one = Polled { fd: r.server, wants: POLLIN | POLLPRI | POLLRDHUP }
         if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { return .Input(n) }
     }
@@ -129,7 +136,7 @@ fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEven
         return false
     }
     let reply = l.runs.pairs[i].waiting
-    let step = l.runs.pairs[i].step(serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
+    let step = l.runs.pairs[i].step(l.runs.book, serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
     if step is .Sent { l.arm(hub, i); return true }
     l.resume(i)
     match step {

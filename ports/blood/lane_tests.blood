@@ -2224,7 +2224,7 @@ test "the compact loop checks the server again before each request" {
         far.finish = true
         assert flush(mut far)
         say(mut r.client, GET_ONE)
-        let step = r.l.runs.pairs[0].step(serial, 1, mut r.l.runs.input, mut r.l.runs.output, mut r.l.runs.date)
+        let step = r.l.runs.pairs[0].step(r.l.runs.book, serial, 1, mut r.l.runs.input, mut r.l.runs.output, mut r.l.runs.date)
         assert step is .Input(n) && n == GET_ONE.len()
         assert !r.l.runs.pairs[0].waiting
         close_wire(far)
@@ -2280,6 +2280,10 @@ test "two compact clients keep their own patterns and replies apart" {
             p.go_on()
             for i in 0..2 {
                 let name = names[i]
+                if turn == 2 {
+                    assert p.one.runs.pairs[0].shape == p.one.runs.pairs[1].shape
+                    assert p.one.runs.book.entries[p.one.runs.pairs[0].shape.to_u64()].users == 2
+                }
                 if turn >= 2 { assert p.one.runs.pairs[i].waiting == !(turn == 3 && i == 0) }
                 assert read_wire(mut p.servers[i])
                 let request = p.servers[i].rx.to_str() ?? ""

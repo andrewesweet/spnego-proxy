@@ -2482,3 +2482,20 @@ active row before the session when taking a timer from the heap.
 The new tests cover both sides of the size limit and a wake that
 comes due while waiting for a request, moves earlier on the request
 and goes back to the session before the answer.
+
+### Share pattern layouts
+
+`shapes` starts with dense. A worker keeps at most 64 layouts. Compare
+all lengths, offsets, gap kinds and the position of Date. Give identical
+layouts one entry. Count the rows that refer to each one. Replace an
+entry only after the last row has gone. If all entries are busy and
+none fits, let the session carry on. The table contains no field text.
+
+The worker makes its own HTTP/1.1 Via line once from configuration.
+When exactly those bytes occur in the fixed output, record the
+position and emit that literal there. Keep all other text, both
+serials, the body length and the order of the exchange private to
+the row. Compare all fixed input bytes as before. The test with two
+clients now checks that their layouts coincide while their requests,
+headers and replies stay separate. Other tests fill the table, drop
+one owner at a time and check the exact placement of Via.

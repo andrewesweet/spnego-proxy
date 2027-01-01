@@ -1,66 +1,100 @@
 namespace proxy
 
-/// Longer patterns stay in the ordinary session. Each direction has
-/// at most four gaps and ends with a fixed piece.
 const INLINE_BYTES: u64 = 544
+const SHAPES: u64 = 64
+const NO_VIA: u16 = 65535
 
-@repr(C) @derive(Copy)
+@derive(Copy, Eq)
 struct Piece {
     fixed: u16 = 0
     common: u16 = 0
     extra: u16 = 0
+    via: u16 = NO_VIA
     path: bool = false
 }
 
-@repr(C)
-struct Model {
+/// A shape describes where to compare, copy and insert. It contains
+/// no header values. The worker's Via line comes from configuration.
+@derive(Eq)
+struct Shape {
     date: u16 = 0
     split: u8 = 0
     count: u8 = 0
     reply_at: u16 = 0
     used: u16 = 0
     pieces: [Piece; 10] = [Piece {}; 10]
+}
+
+struct Entry { shape: Shape, users: u64 }
+
+struct Book {
+    via: str = ""
+    entries: Vec<Entry> = []
+}
+
+fn Book.join(mut b: Book, move shape: Shape) -> Option<u64> {
+    let free = b.entries.len()
+    for i in 0..b.entries.len() {
+        if b.entries[i].shape == shape {
+            b.entries[i].users += 1
+            return .Some(i)
+        }
+        if b.entries[i].users == 0 { free = i }
+    }
+    if free == SHAPES { return .None }
+    let entry = Entry { shape, users: 1 }
+    if free == b.entries.len() { b.entries.push(entry) } else { b.entries[free] = entry }
+    .Some(free)
+}
+
+struct Model {
+    shape: Shape = Shape {}
     bytes: [u8; 544] = [0; 544]
 }
 
-fn Model.of(req: HeadPattern, rep: HeadPattern, date: u64) -> Option<Model> {
+fn Model.of(req: HeadPattern, rep: HeadPattern, date: u64, via: str) -> Option<Model> {
     if date > HEAD_READ { return .None }
-    let m = Model { date: date.to_u16() }
-    if !m.add(req) { return .None }
-    m.split = m.count
-    m.reply_at = m.used
-    if !m.add(rep) { return .None }
+    let m = Model { shape: Shape { date: date.to_u16() } }
+    if !m.add(req, via) { return .None }
+    m.shape.split = m.shape.count
+    m.shape.reply_at = m.shape.used
+    if !m.add(rep, via) { return .None }
     .Some(m)
 }
 
-fn Model.add(mut m: Model, p: HeadPattern) -> bool {
+fn Model.add(mut m: Model, p: HeadPattern, via: str) -> bool {
     let (from, sent): (u64, u64) = (0, 0)
     for g in p.gaps {
-        if !m.keep(p.came.view_range(from, g.from), p.went.view_range(sent, g.sent), g.path) { return false }
+        if !m.keep(p.came.view_range(from, g.from), p.went.view_range(sent, g.sent), g.path, via) { return false }
         from = g.to
         sent = g.sent + g.to - g.from
     }
-    m.keep(p.came.view_range(from, p.came.len()), p.went.view_range(sent, p.went.len()), false)
+    m.keep(p.came.view_range(from, p.came.len()), p.went.view_range(sent, p.went.len()), false, via)
 }
 
-fn Model.keep(mut m: Model, came: [u8], went: [u8], path: bool) -> bool {
+fn Model.keep(mut m: Model, came: [u8], went: [u8], path: bool, via: str) -> bool {
     let common = std.bytes.common_prefix_len(came, went)
-    let extra = went.len - common
-    let start = m.used.to_u64()
+    let cut = if via.is_empty() { went.len } else { std.bytes.find(went, common, went.len, via) }
+    let skip = if cut < went.len { via.len() } else { 0 }
+    let extra = went.len - common - skip
+    let start = m.shape.used.to_u64()
     let after = start + came.len
-    if after + extra > INLINE_BYTES || m.count >= 10 { return false }
-    m.pieces[m.count.to_u64()] = Piece {
+    if after + extra > INLINE_BYTES || m.shape.count >= 10 { return false }
+    m.shape.pieces[m.shape.count.to_u64()] = Piece {
         fixed: came.len.to_u16(), common: common.to_u16(), extra: extra.to_u16(), path
+        via: if skip > 0 { (cut - common).to_u16() } else { NO_VIA }
     }
     let _ = std.slice.copy_from(mut m.bytes[start..after], came)
-    let _ = std.slice.copy_from(mut m.bytes[after..after + extra], went[common..went.len])
-    m.used = (after + extra).to_u16()
-    m.count += 1
+    let middle = after + cut - common
+    let _ = std.slice.copy_from(mut m.bytes[after..middle], went[common..cut])
+    let _ = std.slice.copy_from(mut m.bytes[middle..after + extra], went[cut + skip..went.len])
+    m.shape.used = (after + extra).to_u16()
+    m.shape.count += 1
     true
 }
 
 /// The caller discards the scratch output on a miss.
-fn Model.fit(m: Model, reply: bool, input: [u8], mut out: std.bytes.Bytes) -> u64 {
+fn Shape.fit(m: Shape, bytes: [u8], via: str, reply: bool, input: [u8], mut out: std.bytes.Bytes) -> u64 {
     let first = if reply { m.split.to_u64() } else { 0 }
     let limit = if reply { m.count.to_u64() } else { m.split.to_u64() }
     let start = if reply { m.reply_at.to_u64() } else { 0 }
@@ -70,10 +104,15 @@ fn Model.fit(m: Model, reply: bool, input: [u8], mut out: std.bytes.Bytes) -> u6
         let end = at + p.fixed.to_u64()
         if end > LAST_HEAD || end > input.len { return 0 }
         let after = start + p.fixed.to_u64()
-        if !std.bytes.eq(input[at..end], m.bytes[start..after]) { return 0 }
+        if !std.bytes.eq(input[at..end], bytes[start..after]) { return 0 }
         if p.common > 0 { out.push_bytes(input[at..at + p.common.to_u64()]) }
         start = after + p.extra.to_u64()
-        if p.extra > 0 { out.push_bytes(m.bytes[after..start]) }
+        if p.via != NO_VIA {
+            let middle = after + p.via.to_u64()
+            out.push_bytes(bytes[after..middle])
+            out.push_str(via)
+            out.push_bytes(bytes[middle..start])
+        } else if p.extra > 0 { out.push_bytes(bytes[after..start]) }
         at = end
         if i + 1 < limit {
             let next = value_end(input, at, p.path)

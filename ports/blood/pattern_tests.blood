@@ -340,13 +340,13 @@ fn same_fit(p: HeadPattern, m: Model, reply: bool, input: [u8]) -> bool {
     let a = std.bytes.Bytes.new()
     let b = std.bytes.Bytes.new()
     let n = p.fit(input, mut a)
-    n == m.fit(reply, input, mut b) && (n == 0 || a.view_of().eq(b.view_of()))
+    n == m.shape.fit(m.bytes, "", reply, input, mut b) && (n == 0 || a.view_of().eq(b.view_of()))
 }
 
 fn same_model(w: Work, request: [u8], answer: [u8]) -> bool {
     let .Some(req) = w.pattern else { return true }
     let .Some(rep) = w.seen else { return true }
-    let .Some(m) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end) else { return true }
+    let .Some(m) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end, "") else { return true }
     same_fit(req.view(), m, false, request) && same_fit(rep.view().pattern, m, true, answer)
 }
 
@@ -356,7 +356,7 @@ test "packed spans accept and rewrite the same heads at every split" {
         came: std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n"))
         went: std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nVia: b\r\n\r\n")), gaps: []
     }
-    let .Some(m) = Model.of(p, answer, 0) else { assert false; return }
+    let .Some(m) = Model.of(p, answer, 0, "") else { assert false; return }
     for path in ["/one", "/a/long?path", "/", "bad path", "/".repeat(LAST_HEAD)] {
         let wire = "GET $path HTTP/1.1\r\nX: different\r\n\r\nbody"
         for end in 0..wire.len() + 1 {
@@ -368,12 +368,44 @@ test "packed spans accept and rewrite the same heads at every split" {
 }
 
 test "the dense array leaves an oversized pattern to its session" {
-    assert std.mem.size_of<Run>() == 704
+    assert std.mem.size_of<Run>() == 640
     for extra in 0..2 {
         let n = INLINE_BYTES / 2 + extra
         let p = HeadPattern { came: std.bytes.Bytes.zeroed(n), went: std.bytes.Bytes.zeroed(n), gaps: [] }
-        let m = Model.of(p, p, 0)
-        if extra == 0 { assert m is .Some(row) && row.used.to_u64() == INLINE_BYTES }
+        let m = Model.of(p, p, 0, "")
+        if extra == 0 { assert m is .Some(row) && row.shape.used.to_u64() == INLINE_BYTES }
         else { assert m is .None }
+    }
+}
+
+test "the last owner frees a shape for another layout" {
+    let book = Book {}
+    for i in 0..SHAPES {
+        assert book.join(Shape { date: i.to_u16() }) == .Some(i)
+    }
+    assert book.join(Shape {}) == .Some(0)
+    book.entries[0].users -= 1
+    assert book.join(Shape { split: 1 }) is .None
+    book.entries[0].users -= 1
+    assert book.join(Shape { split: 1 }) == .Some(0)
+    assert book.entries[0].users == 1 && book.entries[0].shape.split == 1
+}
+
+test "only the exact configured Via bytes come from the worker" {
+    let via = "Via: 1.1 local\r\n"
+    let request = small_pattern()
+    for prefix in ["", "Via: 1.0 other\r\n", "Via: 1.1 local, 1.1 other\r\n"] {
+        let reply = "HTTP/1.1 200 OK\r\n"
+        let incoming = "$reply$prefix\r\n"
+        let outgoing = "$reply$prefix${via}Content-Length: 0\r\n\r\n"
+        let answer = HeadPattern {
+            came: std.bytes.Bytes.from_vec(std.bytes.of_str(incoming))
+            went: std.bytes.Bytes.from_vec(std.bytes.of_str(outgoing)), gaps: []
+        }
+        let .Some(m) = Model.of(request, answer, 0, via) else { assert false; return }
+        assert m.shape.pieces[m.shape.split.to_u64()].via != NO_VIA
+        let out = std.bytes.Bytes.new()
+        assert m.shape.fit(m.bytes, via, true, incoming, mut out) == incoming.len()
+        assert std.bytes.eq(out.view_of(), outgoing)
     }
 }

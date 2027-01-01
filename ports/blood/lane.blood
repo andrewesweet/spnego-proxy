@@ -1166,7 +1166,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
     if l.watch(i) {
-        if l.slots[i].session.run(l.slots[i].queued) is .Some(row) {
+        if l.slots[i].session.run(l.slots[i].queued, mut l.runs.book, hub.config.pseudonym) is .Some(row) {
             if l.runs.pairs.len() <= i {
                 l.runs.pairs.reserve(i + 1 - l.runs.pairs.len())
                 while l.runs.pairs.len() <= i { l.runs.pairs.push(Run {}) }
