@@ -44,6 +44,7 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 	probe := make([]byte, cfg.BodySize)
 	echo := make([]byte, cfg.BodySize)
 	cr := newConnReader(nil, 64*1024)
+	source := sourceOf(id, cfg.Sources)
 	readyDone()
 
 	for task := range ch {
@@ -55,7 +56,7 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		if task.at.IsZero() {
 			task.at = began
 		}
-		conn, err := dialWithoutACK(ctx, cfg.Target, cfg.Timeout)
+		conn, err := dialWithoutACK(ctx, cfg.Target, source, cfg.Timeout)
 		if err != nil {
 			st.failTunnel(errorKind(err, "connect"), cfg.Timeout)
 			completed.Add(1)

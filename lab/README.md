@@ -179,8 +179,9 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   It drops the figure if generator or upstream use 70 % of their CPUs or more while the proxy still has time to spare.
   In its own network namespace the lab gives S2max, S2light, S2mid and S2high 64,000 ports instead of 28,000. Linux waits a second before it
   uses the port of a closed connection again, and it looks through one half of the ports first. So with 28,000 each new connection
-  becomes expensive from 14,000 tunnels/s on, and with 64,000 from 32,000. Beyond that S2max measures the search for ports too, and with
-  `LAB_NET=host` it does so sooner.
+  becomes expensive from 14,000 tunnels/s on, and with 64,000 from 32,000. The generator sends from four addresses, each with its own
+  64,000 ports, so `direct` is not held up by that. A proxy has one address, and beyond 32,000 tunnels/s S2max measures its search for ports
+  too. With `LAB_NET=host` all of them have one address and 28,000 ports.
 - **S1light, S1mid, S1high** and **S2light, S2mid, S2high** offer S1 and S2 at three fixed rates, the same for every program.
   `-loads-s1` and `-loads-s2` name them. About 10, 50 and 80 % of what the slowest program reaches in S1max and S2max are a good start.
   They judge p50, p99, p99.9 and p99 minus p50, and report p90 and the largest.

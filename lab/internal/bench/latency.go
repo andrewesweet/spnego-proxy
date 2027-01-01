@@ -243,6 +243,9 @@ func renderCeiling(b *strings.Builder, sc string, opts Options, rows []Row) {
 	}
 	fmt.Fprintf(b, "### %s, who was the limit\n\nMedian share of the CPUs that each side may use. A proxy that is busy for %.0f%% or more is the limit itself. ", sc, 100*proxyIsLimit)
 	b.WriteString("One that is less busy waited for the lab or for something else, and its rate is not its ceiling.\n\n")
+	if sc == "S2max" {
+		b.WriteString("A proxy has one address and opens a connection to the upstream for each tunnel. From about 32,000 tunnels/s on it has to search for a free port, or from 14,000 with `LAB_NET=host`. A rate near that is a limit of the ports.\n\n")
+	}
 	b.WriteString("| Program | Rate as a share of `direct` | Proxy | Generator | Upstream | Limit |\n|---|---:|---:|---:|---:|---|\n")
 	for _, c := range opts.runners(sc) {
 		s := programs[c.Name]
