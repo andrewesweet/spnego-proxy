@@ -530,6 +530,13 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	winStart := time.Now()
 	before := sampleOtherCPU()
 	r.genCPUList, r.upCPUList = "", ""
+	restore, err := widenPorts(sc)
+	if err != nil {
+		row = r.initRow(sc, block, pos, c, opts.Budget, mask)
+		invalidate(&row, err.Error())
+		return row
+	}
+	defer restore()
 	switch sc {
 	case "S1":
 		row = r.runS1(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
