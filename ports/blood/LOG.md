@@ -2439,3 +2439,20 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## 1 January 2027, shorter turns for busy tunnels
+
+Try a smaller splice when several sockets are ready on one worker.
+Start with whole. Divide 1 MiB by the number of events the worker
+just received. Give each ready tunnel direction at least the usual
+64 KiB read allowance. Keep the existing limits on bytes held and
+on space left at the other end. This limits new pipe reads only.
+Pending writes, HTTP bodies, errors and timers keep their place.
+
+A test puts two large flows in opposite directions beside fourteen
+one-byte flows. The original loop took 192 KiB from one flow on
+the first turn. Here both large flows advance by at most 64 KiB
+and all fourteen small transfers finish in that turn. With one
+event the old limit applies. A smaller read may need more calls.
+Compare small requests beside bulk with the rate of the bulk
+traffic and the latency of direct requests at the same time.

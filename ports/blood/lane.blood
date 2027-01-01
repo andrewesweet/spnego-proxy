@@ -654,6 +654,7 @@ struct Load {
 }
 
 struct Lane {
+    ready_count: u64 = 1
     runs: Runs = Runs {}
     buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(READ_SIZE)
     id: u64
@@ -720,6 +721,7 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } fails { std.sys.IoError } {
     let timeout = l.next_timeout(std.sys.Clock.now())
     std.sys.Poll.wait(mut l.poller, mut ready, timeout)?
+    l.ready_count = ready.len()
     let now = std.sys.Clock.now()
     for ev in ready {
         match ev.token.raw {
@@ -1072,9 +1074,17 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     l.serve(hub, i, now)
 }
 
+/// Share a large pipe worth of reads among ready sockets. Even in a full
+/// batch each direction may still take as much as an ordinary buffer.
+fn Lane.pipe_limit(l: Lane, i: u64, most: u64) -> u64 {
+    if !(l.slots[i].session.phase is .Tunnel) || l.ready_count <= 1 { return most }
+    let part = std.num.max(READ_SIZE, MOST_TUNNELLED / l.ready_count)
+    std.num.min(part, most)
+}
+
 fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     if l.slots[i].session.client.bulky {
-        let most = l.slots[i].session.plain_up()
+        let most = l.pipe_limit(i, l.slots[i].session.plain_up())
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
             let n = l.pipes.fill(mut l.slots[i].session.client, mut l.slots[i].session.server, ends, most, l.slots[i].session.most_up())
             l.slots[i].session.piped_up(n)
@@ -1088,7 +1098,7 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
 
 fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     if l.slots[i].session.server.bulky {
-        let most = l.slots[i].session.plain_down()
+        let most = l.pipe_limit(i, l.slots[i].session.plain_down())
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
             let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most, l.slots[i].session.most_down())
             l.slots[i].session.piped_down(n)

@@ -1155,6 +1155,25 @@ fn Pair.busy(mut p: Pair, tunnels: u64) needs { std.sys.Net, Sockets, OpenSsl } 
     for i in 0..tunnels { say(mut p.servers[i], "x") }
 }
 
+test "two large transfers leave room for every small one in the same turn" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(16)?
+        p.one.slots[0].session.server.bulky = true
+        p.one.slots[1].session.client.bulky = true
+        p.servers[0].tx.resize(3 * READ_SIZE, 'x')
+        p.clients[1].tx.resize(3 * READ_SIZE, 'y')
+        let _ = flush(mut p.servers[0])
+        let _ = flush(mut p.clients[1])
+        for i in 2..16 { say(mut p.servers[i], "z") }
+        assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
+        let down = p.one.slots[0].session.client.passed + p.one.slots[0].session.client.waiting()
+        let up = p.one.slots[1].session.server.passed + p.one.slots[1].session.server.waiting()
+        assert down > 0 && down <= READ_SIZE && up > 0 && up <= READ_SIZE
+        for i in 2..16 { assert p.one.slots[i].session.client.passed == 1 }
+        p.end()
+    }
+}
+
 test "a loop takes more waiting clients in a turn the more sockets are ready" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let tunnels = 2 * READY_FOR_ONE_MORE
