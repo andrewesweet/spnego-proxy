@@ -1853,6 +1853,36 @@ test "an upload never waits in a pipe once the loop has served it" {
     }
 }
 
+test "a repeated tunnel end gives the peer one turn then lets the worker sleep" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for finish in [false, true] {
+            let p = new_pair(1)?
+            p.clients[0].finish = true
+            assert flush(mut p.clients[0])
+            for _ in 0..2 {
+                assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
+                assert p.one.slots[0].session.client.eof
+                assert p.one.slots[0].session.client.watched == READ
+            }
+            assert !read_wire(mut p.servers[0]) && p.servers[0].eof
+            if finish {
+                p.servers[0].finish = true
+                assert flush(mut p.servers[0])
+            }
+            p.go_on()
+            if finish { assert p.one.live == 0 }
+            else {
+                assert p.one.live == 1 && p.one.slots[0].session.client.watched == ERRORS
+                assert (std.sys.Poll.wait(mut p.one.poller, mut p.ready, .Some(0)) ?? 1) == 0
+                say(mut p.servers[0], "late")
+                p.go_on()
+                assert read_wire(mut p.clients[0]) && std.bytes.eq(p.clients[0].rx.view_of(), "late")
+            }
+            p.end()
+        }
+    }
+}
+
 test "the end of one direction is no traffic" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let p = new_pair(1)?

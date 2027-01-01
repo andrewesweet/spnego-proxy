@@ -1056,6 +1056,8 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
+        if can_read && !ev.error && !ev.writable && l.slots[i].session.phase is .Tunnel &&
+            l.slots[i].session.client.repeat_end() { return }
         if ev.error { l.slots[i].session.client.broken = true }
         if can_read { l.slots[i].session.client.nagged = !l.slots[i].session.reads_client() }
         if can_read && l.slots[i].session.reads_client() {
@@ -1063,6 +1065,8 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         }
     } else if serial == l.slots[i].session.server.serial {
         if l.slots[i].session.is_late() { return }
+        if can_read && !ev.error && !ev.writable && l.slots[i].session.phase is .Tunnel &&
+            l.slots[i].session.server.repeat_end() { return }
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
@@ -1076,6 +1080,16 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if !still_idle(mut l.slots[i].session.work[0].parked[0]) { l.slots[i].session.retire_parked() }
     }
     l.serve(hub, i, now)
+}
+
+/// A level watch reports EOF again. Let the other end finish in this batch
+/// before paying to change the watch. The next report must put it to sleep.
+fn Wire.repeat_end(mut w: Wire) -> bool {
+    if !w.eof || w.tls != 0 || w.broken || w.waiting() != 0 || w.finish { return false }
+    if w.watched == ERRORS { return true }
+    if w.watched != READ || w.nagged { return false }
+    w.nagged = true
+    true
 }
 
 fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
