@@ -2547,3 +2547,21 @@ still in memory before that change. It now checks the output too.
 
 The earlier race found no clear gain from the mask alone. Compare with
 ledger to measure the combined cost of the mask, allocation and copy.
+
+### One more turn after EOF
+
+`hush` starts with quill. A plain socket at EOF often gets another
+read event in the batch that also ends its peer. If there is no
+writing to do, mark the first repeat and leave the level watch
+alone. A second repeat changes the watch to report changes only.
+This costs one extra wake if the other direction stays open. It
+can save a change of watch when both ends finish together.
+
+Only a read of zero ends the direction. An error or a writable
+event still goes through the full loop. No repeat extends the idle
+time. The existing serial check comes first and the marker belongs
+to the wire. A worker that takes over sets a fresh watch.
+
+The new test failed on quill at the first repeat. It checks both
+ends finishing and a late reply after one end finishes. In the
+latter case the poller must fall quiet before the reply.
