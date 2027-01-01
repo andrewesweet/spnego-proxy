@@ -2377,3 +2377,38 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## 1 January 2027, take the waiting clients and share them
+
+Greedy starts with the closing proxy. Keep the same compiler options,
+the same dial and the same log per tunnel. At each listener event
+take up to 64 clients. Stop at an empty listener, an interruption,
+an error, a full house or shutdown. An idle loop can leave a new
+burst to the worker that holds the accept lock. After the first
+client, wait for the lock for each further accept. A test with the
+lock held failed when a clash could end the group early.
+
+A first version took eight clients at a time with a shared listener.
+In 24 bursts of 16 and 24 bursts of 64, one worker took the lot
+once at each size. A limit per visit cannot decide who runs next.
+
+Instead offer every second new client to the next worker. Let the
+original worker keep queued and refused clients. Post one message
+after the last accept. The offer uses the same notice and delivery
+as a tunnel that changes workers. Make the promise under the lock
+that also marks the worker closed. If the recipient has left or has
+a delivery outstanding, serve the clients here. Each worker can
+have at most one group of up to 32 new clients on its way.
+
+The place, socket and original start time travel together. The
+recipient assigns a fresh serial before watching the socket. It
+checks elapsed deadlines on arrival. A worker that stops still
+takes promised deliveries. A worker whose poller fails closes them
+and returns their places. The test stops one worker between the
+promise and delivery, with active and queued clients on the other.
+The checks on a real listener also cover the turn limit, queue
+limit, both workers and a receiver that has already left.
+
+The costs to check are the empty accept at light load, the time
+before the group reaches its worker and the wake-up for each
+delivery. The next comparison can change the first write separately.

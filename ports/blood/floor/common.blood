@@ -71,7 +71,7 @@ fn floor_token(hub: Hub, id: u64) -> Option<str> needs { Kdc, std.sys.Clock } {
     match move mail {
         .Token { result, .. } => return result.ok(),
         .Names { .. } => (),
-        .Tunnels { parcels } => parcels.drain_with { move p => forget(p.unpack()) },
+        .Arrivals { parcels } => parcels.drain_with { move p => forget(p.unpack()) },
     }
     .None
 }
