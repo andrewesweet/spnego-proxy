@@ -458,6 +458,7 @@ struct Dialing {
     attempt_due: u64
     port: u16
     failure: Option<DialFailure>
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 struct DialFailure {
@@ -1081,6 +1082,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if ev.error && l.slots[i].session.phase is .Tunnel { l.slots[i].session.server.broken = true }
         if can_read { l.slots[i].session.server.nagged = !l.slots[i].session.reads_server() }
         if l.slots[i].session.phase is .Dial {
+            if !l.slots[i].session.work[0].dialing[0].head.is_empty() && now >= l.slots[i].session.work[0].dialing[0].attempt_due { return }
             l.connected(hub, i, can_read, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
             l.slots[i].session.server_sent(now)
@@ -1320,7 +1322,7 @@ priv fn Pipes.finish_side(mut p: Pipes, mut w: Wire, discard: bool, expired: boo
 }
 
 fn Lane.dial(mut l: Lane, hub: Hub, i: u64, target: str, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
     let d = Dialing.idle()
     d.due = hub.config.dial_timeout.after(now)
     d.attempt_due = d.due
@@ -1370,7 +1372,7 @@ fn address_deadline(now: u64, dial: u64, setup: u64, left: u64) -> u64 {
 }
 
 fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
     loop {
         let left = l.slots[i].session.work[0].dialing[0].addrs.len() - l.slots[i].session.work[0].dialing[0].next
         if left == 0 || now >= l.slots[i].session.work[0].dialing[0].due { break }
@@ -1390,7 +1392,21 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
                 let serial = l.next_serial()
                 l.slots[i].session.server.fd = fd
                 l.slots[i].session.server.serial = serial
-                if open { l.tcp_open(hub, i, now) }
+                if open {
+                    l.tcp_open(hub, i, now)
+                } else if !l.slots[i].session.direct && !hub.config.secure.is_on() && l.slots[i].session.is_connect() && !Log.enabled(.Debug) {
+                    let n = l.slots[i].session.first_write(hub.config) catch {
+                        std.sys.IoError { kind, .. } => {
+                            l.slots[i].session.work[0].dialing[0].failed(dial_error(kind), "dial tcp ${addr.text()}: ${io_text(kind)}")
+                            close_wire(std.mem.replace(mut l.slots[i].session.server, Wire.new()))
+                            continue
+                        },
+                    }
+                    if n > 0 {
+                        send_at_once(fd)
+                        l.server_open(hub, i, now, n)
+                    }
+                }
                 return
             },
         }
@@ -1400,6 +1416,20 @@ fn Lane.connect_next(mut l: Lane, hub: Hub, i: u64, now: u64)
         .None => (Reply.ConnectionTimeout, "i/o timeout"),
     }
     l.slots[i].session.dial_failed(hub.config, reason, why, now)
+}
+
+/// Keep the head out of the ordinary write queue until the socket opens.
+/// Only a dial that has sent nothing may try another address.
+fn Session.first_write(mut s: Session, cfg: Config) -> u64
+    needs { std.sys.Clock, std.sys.Random, Sockets, Log } fails { std.sys.IoError } {
+    if s.work[0].dialing[0].head.is_empty() {
+        if !s.prepare_request(cfg) { return 0 }
+        s.work[0].dialing[0].head = std.mem.replace(mut s.server.tx, std.bytes.Bytes.new())
+    }
+    if std.sys.Clock.now() >= s.work[0].dialing[0].attempt_due { return 0 }
+    Sockets.send(s.server.fd, s.work[0].dialing[0].head.view_of(), MSG_NOSIGNAL).to_u64() catch {
+        std.os.Errno { code } => if code == EAGAIN || code == EINTR { 0 } else { fail std.sys.io_of(code, "") },
+    }
 }
 
 /// Our first bytes carry the ACK of the handshake. A server's kernel that gets both at once on
@@ -1421,7 +1451,7 @@ fn connect_quietly(to: std.sys.SocketAddr) -> std.os.TcpConnectStart needs { std
 
 /// The poller reports a failed attempt as readable too.
 fn Lane.connected(mut l: Lane, hub: Hub, i: u64, may_have_failed: bool, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
     if l.slots[i].session.server.tls != 0 {
         l.shake(hub, i, now)
         return
@@ -1442,7 +1472,7 @@ fn Lane.connected(mut l: Lane, hub: Hub, i: u64, may_have_failed: bool, now: u64
 
 fn Lane.tcp_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
     if l.slots[i].session.direct || !hub.config.secure.is_on() {
-        l.server_open(hub, i, now)
+        l.server_open(hub, i, now, 0)
         return
     }
     l.slots[i].session.work[0].dialing[0].attempt_due = l.slots[i].session.work[0].dialing[0].due
@@ -1464,11 +1494,11 @@ fn Lane.shake(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, S
             return
         },
     }
-    if done { l.server_open(hub, i, now) }
+    if done { l.server_open(hub, i, now, 0) }
 }
 
 fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, now: u64)
-    needs { std.sys.Net, std.sys.Random, Sockets, OpenSsl, Log } {
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
     let at = l.slots[i].session.work[0].dialing[0].next
     if at > 0 {
         let addr = l.slots[i].session.work[0].dialing[0].addrs[at - 1]
@@ -1478,10 +1508,18 @@ fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, no
     l.connect_next(hub, i, now)
 }
 
-fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
+fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64, sent: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
     set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive)
+    let prepared = !l.slots[i].session.work[0].dialing[0].head.is_empty()
+    if prepared {
+        l.slots[i].session.server.tx = std.mem.replace(mut l.slots[i].session.work[0].dialing[0].head, std.bytes.Bytes.new())
+        l.slots[i].session.server.sent = sent
+        l.slots[i].session.server.passed = sent
+        l.slots[i].session.server.forget_sent()
+    }
     l.slots[i].session.work[0].dialing = []
-    l.slots[i].session.server_ready(hub.config, now)
+    if prepared { l.slots[i].session.enter_exchange(now) }
+    else { l.slots[i].session.server_ready(hub.config, now) }
 }
 
 fn Lane.watch(mut l: Lane, i: u64) -> bool needs { std.sys.Poll, Log } {

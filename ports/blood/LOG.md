@@ -2412,3 +2412,32 @@ limit, both workers and a receiver that has already left.
 The costs to check are the empty accept at light load, the time
 before the group reaches its worker and the wake-up for each
 delivery. The next comparison can change the first write separately.
+
+## 1 January 2027, try CONNECT before the first wait
+
+Dash changes one step of greedy. For CONNECT through a plain TCP
+proxy, make one nonblocking write after starting the connection.
+The first data still carries the handshake ACK. Keep the usual
+path for a direct target, TLS, ordinary HTTP and debug logging.
+The debug line still describes a request on an open connection.
+
+The dial owns the prepared head until the socket opens. The
+ordinary writer cannot see it yet. A blocked or interrupted write
+leaves both the address deadline and the setup limit in force.
+An error before the first byte counts as a dial failure. The next
+address gets the same head. Once the kernel accepts a byte, drop
+the list of addresses. Count that prefix and send only the tail.
+The response clock starts when the last byte goes.
+
+The loopback test for the deferred path now runs with request
+logging on. The new one checks the first watch for reads, the
+socket option and the exact bytes after a refused address. It
+also checks the reply when no address answers. A socket pair
+covers a full send buffer, a short write and an expired dial
+with a writable socket. The tests failed separately when I lost
+the offset, rebuilt the head on fallback or omitted the check
+of the deadline before the send.
+
+A local proxy may save a turn and one change of interest. A
+distant one may cost a failed write on each address. Compare
+both with greedy and keep the same flags and admission policy.

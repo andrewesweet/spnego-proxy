@@ -1096,8 +1096,8 @@ test "the first bytes to a server carry the last ACK of the handshake" {
     }
 }
 
-test "only a server that hears from us first waits for its ACK" {
-    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+test "with request logging only a server that hears from us first waits for its ACK" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(true) } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?, std.sys.ListenOptions {})?
         let port = try std.sys.Net.local_port(listener)
         let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -2261,5 +2261,111 @@ test "a dial that nobody answers is refused" {
         let _ = read_wire(mut r.client)
         assert (r.client.rx.to_str() ?? "").contains("error=connection_refused")
         r.end()
+    }
+}
+
+fn Rig.start_connect(mut r: Rig, request: str) needs { std.sys.Net, std.sys.Clock, OpenSsl, Log } {
+    r.l.slots[0].session.retire_server()
+    r.l.close_retired(0)
+    r.go_back(.Head)
+    r.l.slots[0].session.client.rx.push_str(request)
+    assert r.l.slots[0].session.drive(r.hub.config, false, 0) is .Token
+    assert r.l.slots[0].session.token_ready(.Ok("dG9rZW4="), r.hub.config, 0) is .Dial(_)
+    r.l.slots[0].session.work[0].dialing = [Dialing.idle()]
+}
+
+test "the first CONNECT write may finish, block or leave just the tail" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for how in ["whole", "short", "blocked", "late"] {
+            let r = new_rig()?
+            let extra = "a".repeat(32_000)
+            let request = if how == "short" { "CONNECT a.example:443 HTTP/1.1\r\nHost: a.example:443\r\nX-Test: $extra\r\n\r\n" } else { CONNECT_A }
+            let control = client_says(request)
+            forward(mut control, r.hub.config)
+            let expected = drain(mut control.server)
+            r.start_connect(request)
+            let (near, fd) = socket_pair()
+            let far = wire_on(fd)
+            r.l.slots[0].session.server = wire_on(near)
+            assert Sockets.set_int(near, SOL_SOCKET, SO_SNDBUF, IntOption { value: 2048 }, 4) == 0
+            if how == "blocked" {
+                let fill = "x".repeat(32_000)
+                for _ in 0..16 { if (try Sockets.send(near, fill, MSG_NOSIGNAL)).is_err() { break } }
+            }
+            if how == "late" {
+                r.l.slots[0].session.server.serial = r.l.next_serial()
+                r.l.slots[0].session.work[0].dialing[0].addrs.push(loopback(0))
+                r.l.slots[0].session.work[0].dialing[0].next = 1
+                r.l.slots[0].session.work[0].dialing[0].attempt_due = 0
+            }
+            let n = r.l.slots[0].session.first_write(r.hub.config) ?? NEVER
+            assert n != NEVER
+            if how == "late" {
+                assert n == 0 && !read_wire(mut far)
+                r.l.serve(r.hub, 0, 0)
+                assert r.woken() > 0
+                r.turn()
+                assert r.l.slots[0].session.work[0].dialing.is_empty()
+                assert read_wire(mut r.client)
+                assert (r.client.rx.to_str() ?? "").contains("error=connection_timeout")
+                let _ = read_wire(mut far)
+                assert far.rx.is_empty()
+                close_wire(far)
+                r.end()
+                continue
+            }
+            if how == "blocked" {
+                assert n == 0 && r.l.slots[0].session.phase is .Dial
+                assert r.l.slots[0].session.server.waiting() == 0
+                assert read_wire(mut far)
+                far.rx.clear()
+                r.l.connected(r.hub, 0, false, MS)
+            } else {
+                assert n > 0 && (n < expected.len()) == (how == "short")
+                r.l.server_open(r.hub, 0, MS, n)
+            }
+            assert r.l.slots[0].session.phase is .Exchange && r.l.slots[0].session.work[0].dialing.is_empty()
+            assert r.l.slots[0].session.server.waiting() == expected.len() - n
+            for _ in 0..32 {
+                let _ = flush(mut r.l.slots[0].session.server)
+                if !read_wire(mut far) { break }
+            }
+            assert r.l.slots[0].session.server.passed == expected.len()
+            assert (far.rx.to_str() ?? "") == expected
+            close_wire(far)
+            r.end()
+        }
+    }
+}
+
+test "the first CONNECT write carries the token once after a refused address" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for fallback in [false, true] {
+            let (fd, good) = open_door()?
+            let (closed, nobody) = open_door()?
+            close_raw(closed)
+            let r = new_rig()?
+            r.start_connect(CONNECT_A)
+            r.l.slots[0].session.work[0].dialing[0].addrs.push(nobody)
+            if fallback { r.l.slots[0].session.work[0].dialing[0].addrs.push(good) }
+            r.l.connect_next(r.hub, 0, 0)
+            r.l.serve(r.hub, 0, 0)
+            if fallback {
+                assert r.l.slots[0].session.phase is .Exchange
+                assert r.l.slots[0].session.server.watched == READ
+                assert option_of(r.l.slots[0].session.server.fd, IPPROTO_TCP, TCP_NODELAY) == 1
+                let guest = guest_at(wire_on(fd)) ?? Wire.new()
+                assert guest.is_open() && read_wire(mut guest)
+                let control = client_says(CONNECT_A)
+                forward(mut control, r.hub.config)
+                assert (guest.rx.to_str() ?? "") == drain(mut control.server)
+                close_wire(guest)
+            } else {
+                assert read_wire(mut r.client)
+                assert (r.client.rx.to_str() ?? "").contains("error=connection_refused")
+            }
+            close_raw(fd)
+            r.end()
+        }
     }
 }

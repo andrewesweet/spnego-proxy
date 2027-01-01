@@ -682,6 +682,7 @@ fn Session.begin_closing(mut s: Session, now: u64) {
 }
 
 pub fn Session.refuse(mut s: Session, reply: Reply, now: u64) {
+    if s.phase is .Dial { s.work[0].dialing = [] }
     let reuse = s.keep && s.work[0].upload.done && !s.interim && !s.stopping && !s.answered && !(reply is .BadRequest)
     let retry = if s.work[0].retry_at > now { (s.work[0].retry_at - now + SECOND - 1) / SECOND } else { 1 }
     reply.answer(Answer { to_head: s.to_head, close: !reuse, direct: s.direct, retry }, mut s.client.tx)
@@ -1039,8 +1040,12 @@ fn Session.commit(mut s: Session, now: u64) {
 }
 
 fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, std.sys.Random } {
+    if s.prepare_request(cfg) { s.enter_exchange(now) }
+}
+
+fn Session.prepare_request(mut s: Session, cfg: Config) -> bool needs { Log, std.sys.Random } {
     let held = std.mem.take(mut s.work[0].request)
-    let .Some(kept) = held else { return }
+    let .Some(kept) = held else { return false }
     let r = kept.take()
     let forwarding = Forwarding {
         forwarded_id: if cfg.forwarded && !s.direct { "_${random_hex(4)}" } else { "" }
@@ -1068,6 +1073,10 @@ fn Session.begin_exchange(mut s: Session, cfg: Config, now: u64) needs { Log, st
     }
     kept.set(r)
     s.work[0].request = .Some(kept)
+    true
+}
+
+fn Session.enter_exchange(mut s: Session, now: u64) {
     s.work[0].response = .None
     s.answered = false
     s.invited = false
