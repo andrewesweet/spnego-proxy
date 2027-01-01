@@ -1098,6 +1098,10 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if l.slots[i].session.phase is .Dial {
             l.connected(hub, i, can_read, now)
         } else if (can_read || l.slots[i].session.server.read_waits == WRITE) && l.slots[i].session.reads_server() && l.read_server(i) {
+            if l.slots[i].session.awaits_head() && l.slots[i].session.is_connect() &&
+                l.slots[i].session.work[0].scanned == 0 && !l.slots[i].session.server.rx.is_empty() && l.slots[i].session.server.waiting() == 0 {
+                l.awake.reply(l.slots[i].session.mark, now)
+            }
             l.slots[i].session.server_sent(now)
             l.slots[i].session.progress(now)
         }

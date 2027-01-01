@@ -66,3 +66,29 @@ test "many other arrivals cannot keep waiting on for consistently late replies" 
     for _ in 0..15 { a.reply(0, 2 * LOOK) }
     assert a.opens(2 * LOOK)
 }
+
+test "the first bytes of a slow CONNECT reply let the loop sleep" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for delay in [AWAKE_WINDOW, MS] {
+            let r = new_rig()?
+            r.go_back(.Head)
+            say(mut r.client, CONNECT_A)
+            r.go_on()
+            let far = r.without_tls()
+            r.l.slots[0].session.server_ready(r.hub.config, 0)
+            r.l.serve(r.hub, 0, 0)
+            assert read_wire(mut far)
+            r.l.awake.late = 15
+            say(mut far, "HTTP/1.1 200")
+            std.sys.Clock.Test.advance(std.time.Duration { ns: delay.to_i64() })
+            r.turn()
+            assert r.l.awake.opens(delay) == (delay == AWAKE_WINDOW)
+            let late = r.l.awake.late
+            say(mut far, " OK\r\n\r\n")
+            r.turn()
+            assert r.l.awake.late == late && r.l.slots[0].session.phase is .Tunnel
+            close_wire(far)
+            r.end()
+        }
+    }
+}
