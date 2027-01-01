@@ -654,6 +654,7 @@ struct Load {
 }
 
 struct Lane {
+    buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(READ_SIZE)
     id: u64
     poller: std.sys.Poller
     slots: Vec<Slot>
@@ -1041,6 +1042,8 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
     if i >= l.slots.len() || !l.slots[i].is_live() { return }
+    if l.slots[i].session.phase is .Tunnel && ev.readable && !ev.error && !ev.writable && !ev.hangup &&
+        l.stream(hub, i, serial, now) { return }
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
     if serial == l.slots[i].session.client.serial {
@@ -1107,6 +1110,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let asked = !(need is .Nothing)
         l.meet(hub, i, move need, now)
         if !l.slots[i].is_live() { return }
+        if asked && l.slots[i].session.phase is .Dial { l.try_open(hub, i, now) }
         l.close_retired(i)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()

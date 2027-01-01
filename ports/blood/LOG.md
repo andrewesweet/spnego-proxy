@@ -2377,3 +2377,20 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## Ceiling experiment, 1 January 2027, a separate path for plain tunnels
+
+When the request starts a plain upstream CONNECT in the worker, ask whether the handshake
+has already finished. Only an unambiguous writable event within the setup limit can enter
+the normal connected path here. An unfinished dial or any doubt takes the usual route.
+The server must still agree before the client sees success.
+
+Once a plain tunnel is open, a worker can lend the same buffer to either direction across
+all its tunnels. It reads into that buffer and sends straight away. It keeps the byte and
+load counts in the original slot, moves the idle clock on progress and leaves the watches
+in place. A partial write leaves just the unsent tail with the destination. A full read
+moves the next turn to the pipe engine. The ordinary loop still handles ends, errors,
+back-pressure, TLS and final accounting.
+
+This is a scouting build. Compare new tunnels per second, the tail at several rates and
+bulk transfer on one and two cores. The listener still uses the normal acknowledgement policy.

@@ -1,0 +1,74 @@
+namespace proxy
+
+/// A plain CONNECT may have finished the handshake before the request
+/// writer runs. Any other event still needs the ordinary connect checks.
+fn Lane.try_open(mut l: Lane, hub: Hub, i: u64, now: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Log } {
+    let fd = l.slots[i].session.server.fd
+    if fd < 0 || l.slots[i].session.server.watched != 0 || l.slots[i].session.direct ||
+        hub.config.secure.is_on() || !l.slots[i].session.is_connect() { return }
+    let one = Polled { fd, wants: POLLOUT }
+    if (Sockets.poll(mut one, 1, 0) ?? 0) == 1 && one.seen == POLLOUT && !l.slots[i].session.is_late() {
+        l.connected(hub, i, false, now)
+    }
+}
+
+/// A worker shares one buffer across all its plain tunnels. As soon as a
+/// write blocks the recipient takes ownership of the unsent tail. A full
+/// read sends the next turn to the pipe engine.
+fn Lane.stream(mut l: Lane, hub: Hub, i: u64, serial: u64, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if !l.slots[i].session.client.free_stream() || !l.slots[i].session.server.free_stream() { return false }
+    let up = serial == l.slots[i].session.client.serial
+    if !up && serial != l.slots[i].session.server.serial { return false }
+    let sent = if up {
+        stream_bytes(mut l.slots[i].session.client, mut l.slots[i].session.server, mut l.buffer, now)
+    } else {
+        stream_bytes(mut l.slots[i].session.server, mut l.slots[i].session.client, mut l.buffer, now)
+    }
+    if l.load.counting && sent > 0 {
+        l.load.flows.push(Flow { slot: i, serial: l.slots[i].session.client.serial, bytes: sent })
+    }
+    if sent > 0 || l.slots[i].session.client.waiting() > 0 || l.slots[i].session.server.waiting() > 0 {
+        l.slots[i].session.progress(now)
+    }
+    if sent > 0 && l.slots[i].session.client.waiting() == 0 && l.slots[i].session.server.waiting() == 0 {
+        l.arm(hub, i)
+    } else { l.serve(hub, i, now) }
+    true
+}
+
+fn Wire.free_stream(w: Wire) -> bool {
+    w.tls == 0 && w.watched == READ && !w.bulky && !w.broken && !w.eof && !w.finish && !w.fin &&
+        w.waiting() == 0 && w.rx.is_empty() && w.stuck_since == NEVER
+}
+
+fn stream_bytes(mut from: Wire, mut to: Wire, mut buffer: std.bytes.Bytes, now: u64) -> u64
+    needs { std.sys.Net, Sockets } {
+    let n = match try Sockets.read(from.fd, mut buffer.slice_mut(0, READ_SIZE)) {
+        .Ok(0) => { from.eof = true; return 0 },
+        .Ok(n) => n.to_u64(),
+        .Err(e) => {
+            if e.code != EAGAIN && e.code != EINTR { from.broken = true }
+            return 0
+        },
+    }
+    from.bulky = n == READ_SIZE
+    let sent = match try Sockets.send(to.fd, buffer.view_range(0, n), 0) {
+        .Ok(taken) => taken.to_u64(),
+        .Err(e) => {
+            if e.code != EAGAIN && e.code != EINTR {
+                to.give_up()
+                to.last_words(0)
+                return 0
+            }
+            0
+        },
+    }
+    to.passed += sent
+    if sent < n {
+        to.tx.push_bytes(buffer.view_range(sent, n))
+        to.note_write(sent > 0, now)
+    }
+    sent
+}
