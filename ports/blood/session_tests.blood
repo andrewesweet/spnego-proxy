@@ -2092,3 +2092,24 @@ test "the last end of a tunnel is left to close, unless bytes, TLS or a lost pee
         }
     }
 }
+
+test "only a committed plain download under its limit keeps a pipe" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = long_answer(cfg)
+        s.piped_down(1024)
+        assert s.keeps_pipe() && !s.reads_server()
+        s.client.nagged = true
+        assert !s.keeps_pipe()
+        s.client.nagged = false
+        s.work[0].final_start = s.client.passed
+        assert !s.keeps_pipe()
+        s.client.passed += 1
+        assert s.keeps_pipe()
+        s.work[0].unbound = true
+        assert !s.keeps_pipe()
+        s.work[0].unbound = false
+        s.piped_down(s.plain_down())
+        assert !s.keeps_pipe()
+    }
+}
