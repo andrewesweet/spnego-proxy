@@ -94,7 +94,7 @@ const EOPNOTSUPP: i32 = 95
 pub enum Mail {
     Token { slot: u64, serial: u64, result: Result<str, TokenError>, generation: u64, joined: bool, retry_at: u64 }
     Names { slot: u64, serial: u64, result: Result<Vec<str>, str> }
-    Tunnels { parcels: Vec<Parcel> }
+    Arrivals { parcels: Vec<Parcel> }
 }
 
 pub struct Mailbox {
@@ -119,7 +119,7 @@ fn Mailbox.post(m: Mailbox, move mail: Mail) {
 }
 
 fn discard_mail(move mail: Mail) {
-    if move mail is .Tunnels { parcels } { parcels.drain_with { move p => forget(p.unpack()) } }
+    if move mail is .Arrivals { parcels } { parcels.drain_with { move p => forget(p.unpack()) } }
 }
 
 @derive(Copy)
@@ -484,7 +484,7 @@ struct Slot {
     queued: u64
 }
 
-/// A tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
+/// A new client or a tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
 linear struct Parcel { place: Option<Place>, session: Session }
 
 fn Parcel.pack(move s: Slot, mut poller: std.sys.Poller, mut pipes: Pipes) -> Parcel needs { std.sys.Net, std.sys.Poll, Sockets } {
@@ -684,10 +684,7 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     }
 }
 
-/// A new exchange waits for one round over all ready sockets at each step, and the listener is one
-/// of them. A loop with little to do still takes one client at a time, so that the other loops get
-/// their part of a burst.
-const READY_FOR_ONE_MORE: u64 = 64
+const ACCEPT_LIMIT: u64 = 64
 
 pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -718,7 +715,7 @@ fn Lane.end(move l: Lane) needs { std.sys.Net, std.sys.Poll } {
     slots.drain_with { move s => forget(s) }
 }
 
-fn Lane.is_needed(l: Lane, hub: Hub) -> bool { !l.stopping || l.live > 0 || hub.expects_tunnels(l.id) }
+fn Lane.is_needed(l: Lane, hub: Hub) -> bool { !l.stopping || l.live > 0 || hub.expects_arrivals(l.id) }
 
 fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } fails { std.sys.IoError } {
@@ -730,9 +727,7 @@ fn Lane.dispatch(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>, now: 
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for ev in ready {
         match ev.token.raw {
-            LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
-                if !l.accept(hub, now) { break }
-            },
+            LISTENER => l.accept(hub, now),
             WAKE => l.wake(hub, now),
             _ => l.on_event(hub, ev, now),
         }
@@ -776,8 +771,8 @@ fn Lane.abandon(mut l: Lane, hub: Hub) needs { std.sys.Net, std.sys.Poll, Socket
         if l.slots[i].is_live() { l.close(hub, i, !hub.force.load(.SeqCst)) }
     }
     if !l.stopping { l.leave_listener(hub) }
-    while hub.expects_tunnels(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
-        if move mail is .Tunnels { parcels } {
+    while hub.expects_arrivals(l.id) && (try hub.boxes[l.id].letters.recv()) is .Ok(mail) {
+        if move mail is .Arrivals { parcels } {
             for i in l.settle(hub, parcels) {
                 l.close(hub, i, !hub.force.load(.SeqCst))
             }
@@ -806,7 +801,7 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.sys.Net, st
     for i in chosen {
         if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { parcels.push(l.lift(i)) }
     }
-    hub.boxes[id].post(.Tunnels { parcels })
+    hub.boxes[id].post(.Arrivals { parcels })
 }
 
 fn Hub.sleeper(h: Hub, from: u64, now: u64) -> Option<u64> {
@@ -823,7 +818,7 @@ fn Hub.sleeper(h: Hub, from: u64, now: u64) -> Option<u64> {
     }
 }
 
-fn Hub.expects_tunnels(h: Hub, id: u64) -> bool { h.notices.with { mut notices => notices[id].coming > 0 } }
+fn Hub.expects_arrivals(h: Hub, id: u64) -> bool { h.notices.with { mut notices => notices[id].coming > 0 } }
 
 fn half_of(move flows: Vec<Flow>) -> Vec<u64> {
     flows.sort_by_key { f => f.slot }
@@ -923,7 +918,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
                 }
                 l.serve(hub, slot, now)
             },
-            .Tunnels { parcels } => {
+            .Arrivals { parcels } => {
                 let arrived = std.sys.Clock.now()
                 for i in l.settle(hub, parcels) {
                     if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.serve(hub, i, arrived) }
@@ -939,8 +934,31 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
 
 const SO_SOON: u64 = MILLISECOND / 10
 
-/// Whether another client may wait.
-fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
+/// Register the delivery before the receiver can leave. Only one group of new clients
+/// may be on its way to a worker that has yet to read its mail.
+fn Hub.offer_group(h: Hub, to: u64) -> bool {
+    h.notices.with { mut notices =>
+        if notices[to].open && notices[to].coming == 0 {
+            notices[to].coming += 1
+            true
+        } else { false }
+    }
+}
+
+fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    let group: Vec<Parcel> = []
+    let next = if l.id + 1 == hub.lanes { 0 } else { l.id + 1 }
+    for n in 0..ACCEPT_LIMIT {
+        let to = if n & 1 == 1 { next } else { l.id }
+        if !l.take_one(hub, now, to, n > 0, mut group) { break }
+    }
+    if move group.into_empty() is .Err(parcels) {
+        hub.boxes[next].post(.Arrivals { parcels })
+    }
+}
+
+fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, mut group: Vec<Parcel>) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return false }
     let max = hub.config.max_conns
@@ -951,9 +969,14 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
         return false
     }
     let .Some(place) = hub.take_place() else { return false }
-    let outcome = l.next_client(hub, now)
+    let outcome = l.next_client(hub, now, started)
     if outcome is .Client { fd, peer } {
-        l.admit(hub, fd, peer, now, place)
+        let session = l.new_client(hub, fd, peer, now, place)
+        if to != l.id && session.phase is .Head && (!group.is_empty() || hub.offer_group(to)) {
+            group.push(Parcel { place: .Some(place), session })
+        } else {
+            l.admit_here(hub, session, now, place)
+        }
         return true
     }
     hub.give_back(place)
@@ -968,10 +991,10 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64) -> bool
     false
 }
 
-/// Whoever holds the lock takes this client, and the poller reports the next one again. If the lock is
-/// taken a second time so soon, its holder may wait for a processor, and to sleep beats asking again.
-fn Lane.next_client(mut l: Lane, hub: Hub, now: u64) -> Accepted needs { Sockets } {
-    if now < l.patient_until { return hub.backoff.with { mut b => b.accept(hub.listener, hub.config.keepalive, now) } }
+/// A worker may leave a new burst to the current holder. Once it has a
+/// client, a short clash with the other worker need not end the group.
+fn Lane.next_client(mut l: Lane, hub: Hub, now: u64, started: bool) -> Accepted needs { Sockets } {
+    if started || now < l.patient_until { return hub.backoff.with { mut b => b.accept(hub.listener, hub.config.keepalive, now) } }
     let tried = hub.backoff.try_with { mut b => b.accept(hub.listener, hub.config.keepalive, now) }
     if tried is .Some(outcome) { return outcome }
     l.patient_until = now + SO_SOON
@@ -1014,8 +1037,7 @@ fn Lane.promote(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool {
     true
 }
 
-fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64, move place: Place)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+fn Lane.new_client(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64, place: Place) -> Session needs { Log } {
     let ip = peer.ip()
     let session = Session.new(fd, l.next_serial(), peer.text(), ip.text(), now)
     if Log.enabled(.Debug) { Log.event(.Debug, "new client", [attr("client_addr", session.peer)]) }
@@ -1024,6 +1046,11 @@ fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64
         Log.event(.Warn, "client IP not in allowlist", [attr("client_addr", peer.text())])
         session.refuse(.ClientDenied, now)
     }
+    session
+}
+
+fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move place: Place)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
     l.serve(hub, i, now)
