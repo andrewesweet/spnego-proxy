@@ -15,6 +15,9 @@ struct Run {
     queued: u64 = NEVER
     waiting: bool = false
     quiet: bool = false
+    // Allow two late answers before discounting a usually quick server.
+    quick: u8 = 3
+    expected: bool = false
     body: u16 = 0
     model: Model = Model {}
 }
@@ -56,6 +59,7 @@ fn Session.run(s: Session, queued: u64) -> Option<Run> {
 
 fn Lane.resume(mut l: Lane, i: u64) {
     if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return }
+    if l.runs.pairs[i].expected { l.awake.expected -= 1 }
     l.slots[i].queued = l.runs.pairs[i].queued
     l.slots[i].session.restore(l.runs.pairs[i])
     l.runs.pairs[i].client = -1
@@ -135,7 +139,15 @@ fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEven
     let since = l.runs.pairs[i].mark
     let step = l.runs.pairs[i].step(serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
     if step is .Sent {
-        if reply { l.awake.reply(since, now) }
+        if reply {
+            l.awake.reply(since, now)
+            if std.mem.replace(mut l.runs.pairs[i].expected, false) { l.awake.expected -= 1 }
+            if now - since <= AWAKE_WINDOW { l.runs.pairs[i].quick = 3 }
+            else if l.runs.pairs[i].quick > 0 { l.runs.pairs[i].quick -= 1 }
+        } else if l.runs.pairs[i].quick > 0 {
+            l.runs.pairs[i].expected = true
+            l.awake.expected += 1
+        }
         l.arm(hub, i)
         return true
     }

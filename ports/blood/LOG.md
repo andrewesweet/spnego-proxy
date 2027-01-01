@@ -2682,3 +2682,34 @@ seventeenth client outside the group. Marking all the sockets
 quiet made the first assertion about the closed socket fail.
 When the server closes later the client gets one 502 and
 can make a new request. The proxy does not replay the old one.
+
+## 1 January 2027, learn the gaps separately
+
+A worker that catches every reply can spend another full
+window after each reply looking for an idle client. The
+first success used to pay for the second wait.
+
+Give each repeated exchange a prediction for the next
+answer. Start optimistic. After three successive gaps over
+60 µs on that connection, stop predicting a quick answer.
+One short gap restores the prediction. Use the timestamps
+already taken for the request and its answer.
+
+Count a prediction only after the complete request goes
+out. Withdraw it on the reply or when the ordinary session
+takes over. A partial write can change which end the pair
+expects before it leaves. Keep the prediction separate
+from that state. Close and handover go through the same
+return to the ordinary session.
+
+Learn one score while any such answer is due and one when
+none is due. This still lets a different connection make
+the wait worthwhile. Keep the sample every seventh gap,
+the deadline, pause after interruption and 60 µs bound.
+A prediction changes only how the worker waits.
+
+With one score the test for alternating quick answers and
+long gaps kept waiting after the answers. Without the
+count the test for a late server failed on the first
+prediction. A third test covers two answers due together,
+a close and a worker leaving.

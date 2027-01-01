@@ -7,7 +7,7 @@ test "waiting covers both halves of an exchange and learns when the traffic chan
         a.observed(i % 2 == 0)
     }
     for _ in 0..60 { a.observed(false) }
-    assert a.score == 0
+    assert a.score[0] == 0
     let probes: u64 = 0
     for i in 0..112 {
         if a.opens(0) {
@@ -35,12 +35,12 @@ test "one active window ends at the next deadline and cannot renew itself" {
         let ready: Vec<std.sys.PollEvent> = [ev]
         l.accept_at = std.sys.Clock.Test.reading() + 20_000
         assert (try l.wait_ready(mut ready)).is_ok()
-        assert l.load.polling == 20_000 && l.awake.score == OPEN_AT
+        assert l.load.polling == 20_000 && l.awake.score[0] == OPEN_AT
         assert std.sys.test_poll_last_timeout(l.poller) is .Some(0)
         l.accept_at = NEVER
         ready.push(ev)
         assert (try l.wait_ready(mut ready)).is_ok()
-        assert l.load.polling == 80_000 && l.awake.score == OPEN_AT - 3
+        assert l.load.polling == 80_000 && l.awake.score[0] == OPEN_AT - 3
         assert std.sys.test_poll_last_timeout(l.poller) is .None
         l.awake = Awake {}
         let waits = std.sys.test_poll_waits(l.poller)
@@ -90,5 +90,77 @@ test "the first bytes of a slow CONNECT reply let the loop sleep" {
             close_wire(far)
             r.end()
         }
+    }
+}
+
+test "long gaps between requests do not put a quick answer to sleep" {
+    let a = Awake {}
+    for _ in 0..80 {
+        a.expected = 1
+        a.observed(true)
+        a.expected = 0
+        a.observed(false)
+    }
+    assert !a.opens(0)
+    a.expected = 1
+    assert a.opens(0)
+    for _ in 0..60 { a.observed(false) }
+    assert !a.opens(0)
+}
+
+test "each pair learns the reply gap and withdraws its prediction on leaving" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        for i in 0..10 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert read_wire(mut far)
+            far.rx.clear()
+            if i >= 3 { assert r.l.awake.expected == (if i == 7 { 0 } else { 1 }) }
+            if i == 9 { break }
+            let delay = if i >= 4 && i < 7 { MS } else { AWAKE_WINDOW }
+            std.sys.Clock.Test.advance(std.time.Duration { ns: delay.to_i64() })
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            r.go_on()
+            assert r.l.awake.expected == 0
+        }
+        say(mut far, "HTTP/1.1 200 OK\r\n")
+        r.go_on()
+        assert r.l.awake.expected == 0 && r.l.runs.pairs[0].client < 0
+        close_wire(far)
+        r.end()
+    }
+}
+
+test "overlapping quick replies keep one prediction each until the pair leaves" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(2)?
+        for i in 0..2 {
+            p.one.slots[i].session.direct = false
+            p.one.slots[i].session.work = [Work.new("127.0.0.1")]
+            p.one.slots[i].session.phase = .Head
+            p.one.serve(p.hub, i, 0)
+        }
+        for _ in 0..3 {
+            for i in 0..2 { say(mut p.clients[i], GET_ONE) }
+            p.go_on()
+            for i in 0..2 {
+                assert read_wire(mut p.servers[i])
+                p.servers[i].rx.clear()
+                say(mut p.servers[i], "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            }
+            p.go_on()
+        }
+        for i in 0..2 { say(mut p.clients[i], GET_ONE) }
+        p.go_on()
+        assert p.one.awake.expected == 2
+        p.one.close(p.hub, 0, false)
+        p.one.resume(0)
+        assert p.one.awake.expected == 1
+        p.one.abandon(p.hub)
+        assert p.one.awake.expected == 0
+        p.end()
     }
 }
