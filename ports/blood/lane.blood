@@ -41,6 +41,7 @@ pub shareable extern service Sockets {
     fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
     fn poll(mut one: Polled, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn poll_group(mut batch: std.os.PollBatch, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
     fn on_signal(signal: i32, action: u64) -> u64 = "signal";
     fn accept(fd: i32, @ptr mut addr: [u8], mut len: AddrLen, flags: i32) -> i32 fails { std.os.Errno } = "accept4";
     fn clock(id: i32, mut at: TimeSpec) -> i32 = "clock_gettime";
@@ -725,7 +726,9 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
 
 fn Lane.dispatch(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>, now: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    for ev in ready {
+    for k in 0..ready.len() {
+        if k % 16 == 0 && !l.runs.pairs.is_empty() && k + 1 < ready.len() { l.runs.check_idle(ready, k) }
+        let ev = ready[k]
         match ev.token.raw {
             LISTENER => l.accept(hub, now),
             WAKE => l.wake(hub, now),
