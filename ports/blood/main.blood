@@ -89,6 +89,7 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let principal = "${opts.user}@${opts.realm}"
     let spn = service_name(opts)
+    let small = (std.sys.Env.var("BLOOD_SMALL_PAGES") ?? "") == "1"
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         tasks.push_linear(fork {
@@ -99,7 +100,7 @@ fn serve(move hub: Hub, opts: Options, signals: std.sys.SignalWatcher)
             tasks.push_linear(fork { name_task(hub, hub.names) })
         }
         for id in 0..hub.lanes {
-            tasks.push_linear(fork { provide { Kdc.Mit(principal, spn) } { run_lane(hub, id) } })
+            tasks.push_linear(fork { provide { Kdc.Mit(principal, spn) } { run_lane(hub, id, small) } })
         }
         while (std.sys.Signals.wait(signals, .None) ?? .None) is .None {}
         Log.event(.Info, "shutting down, draining connections...", [])

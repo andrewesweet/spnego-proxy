@@ -2333,3 +2333,21 @@ test "the dense array keeps a wake until the session takes it back" {
         r.end()
     }
 }
+
+test "the first and last dense rows stay in the advised range as the vector fills" {
+    provide { Sockets } {
+        for small in [true, false] {
+            let r = Runs {}
+            r.prepare(small)
+            let base = Sockets.locate(mut r.pairs.slice_mut(0, 1), 0, 0)
+            let page = base + HUGE - base % HUGE
+            let stop = r.first + ROWS
+            r.pairs.reserve(stop - r.pairs.len())
+            while r.pairs.len() < stop { r.pairs.push(Run {}) }
+            let start = Sockets.locate(mut r.pairs.slice_mut(r.first, r.first + 1), 0, 0)
+            let last = Sockets.locate(mut r.pairs.slice_mut(stop - 1, stop), 0, 0)
+            assert start == base + r.first * STRIDE && start >= page && start < page + STRIDE
+            assert last == start + (ROWS - 1) * STRIDE && last + STRIDE <= page + HUGE
+        }
+    }
+}

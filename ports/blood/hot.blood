@@ -19,6 +19,7 @@ struct Run {
 }
 
 struct Runs {
+    first: u64 = 0
     pairs: Vec<Run> = []
     input: std.bytes.Bytes = std.bytes.Bytes.zeroed(HEAD_READ)
     output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
@@ -54,10 +55,10 @@ fn Session.run(s: Session, queued: u64) -> Option<Run> {
 }
 
 fn Lane.resume(mut l: Lane, i: u64) {
-    if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return }
-    l.slots[i].queued = l.runs.pairs[i].queued
-    l.slots[i].session.restore(l.runs.pairs[i])
-    l.runs.pairs[i].client = -1
+    if l.runs.first + i >= l.runs.pairs.len() || l.runs.pairs[l.runs.first + i].client < 0 { return }
+    l.slots[i].queued = l.runs.pairs[l.runs.first + i].queued
+    l.slots[i].session.restore(l.runs.pairs[l.runs.first + i])
+    l.runs.pairs[l.runs.first + i].client = -1
 }
 
 fn Session.restore(mut s: Session, r: Run) {
@@ -123,13 +124,13 @@ fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut o
 
 fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEvent, now: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return false }
+    if l.runs.first + i >= l.runs.pairs.len() || l.runs.pairs[l.runs.first + i].client < 0 { return false }
     if !ev.readable || ev.writable || ev.hangup || ev.error || hub.stopping.load(.SeqCst) {
         l.resume(i)
         return false
     }
-    let reply = l.runs.pairs[i].waiting
-    let step = l.runs.pairs[i].step(serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
+    let reply = l.runs.pairs[l.runs.first + i].waiting
+    let step = l.runs.pairs[l.runs.first + i].step(serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
     if step is .Sent { l.arm(hub, i); return true }
     l.resume(i)
     match step {
@@ -170,4 +171,22 @@ fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) ne
         w.give_up()
         w.last_words(0)
     } else { w.tx.push_bytes(out.view_range(sent, out.len())) }
+}
+
+const HUGE: u64 = 2 * 1024 * 1024
+const STRIDE: u64 = std.mem.size_of<Run>()
+const ROWS: u64 = HUGE / STRIDE - 1
+const MADV_HUGEPAGE: i32 = 14
+const MADV_NOHUGEPAGE: i32 = 15
+
+/// The first row may already have faulted in. The next complete huge
+/// page lies inside the reservation. Round up once more to a row
+/// boundary and leave a row of slack at the far end.
+fn Runs.prepare(mut r: Runs, small: bool) needs { Sockets } {
+    r.pairs = Vec.with_capacity(2 * HUGE / STRIDE + 2)
+    r.pairs.push(Run {})
+    let base = Sockets.locate(mut r.pairs.slice_mut(0, 1), 0, 0)
+    let offset = HUGE - base % HUGE
+    r.first = (offset + STRIDE - 1) / STRIDE
+    let _ = Sockets.advise(base + offset, HUGE, if small { MADV_NOHUGEPAGE } else { MADV_HUGEPAGE })
 }

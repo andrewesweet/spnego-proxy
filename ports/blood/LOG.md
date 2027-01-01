@@ -2482,3 +2482,19 @@ active row before the session when taking a timer from the heap.
 The new tests cover both sides of the size limit and a wake that
 comes due while waiting for a request, moves earlier on the request
 and goes back to the session before the answer.
+
+### Ask for one large page per worker
+
+`pages` starts with dense. Reserve a little over 4 MiB in a Blood
+vector. Take its base from the return of a zero-length memset on
+the first row. Ask for the next aligned 2 MiB to use a large page.
+Start at the first whole row inside it. Fill on demand and cap the
+row number so the vector never moves. Larger slot numbers use the
+ordinary session. The allocator still owns all the memory. If the
+kernel declines the advice, the same rows work on small pages.
+
+For the comparison set BLOOD_SMALL_PAGES=1 to request small pages
+on the same range. The default asks for a large page. Check
+AnonHugePages during each load. The size of the reservation is
+the same in both runs. The test fills the vector to the limit and
+checks the addresses of its first and last active rows.

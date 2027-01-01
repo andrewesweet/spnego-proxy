@@ -28,6 +28,8 @@ struct AddrLen { value: u32 }
 struct TimeSpec { seconds: i64, nanos: i64 }
 
 pub shareable extern service Sockets {
+    fn locate(@ptr mut rows: [Run], byte: i32, count: u64) -> u64 = "memset";
+    fn advise(base: u64, length: u64, advice: i32) -> i32 = "madvise";
     fn outq(fd: i32, request: u64, mut count: IntOption) -> i32 = "ioctl";
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
     fn get_bytes(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: AddrLen) -> i32 = "getsockopt";
@@ -686,10 +688,11 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
 /// their part of a burst.
 const READY_FOR_ONE_MORE: u64 = 64
 
-pub fn run_lane(hub: Hub, id: u64)
+pub fn run_lane(hub: Hub, id: u64, small: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let l = Lane.new(id, poller)
+    l.runs.prepare(small)
     l.pipes.large = large_pipes(id, hub.lanes)
     l.watch_listener(hub, true)
     let ready: Vec<std.sys.PollEvent> = []
@@ -1166,12 +1169,12 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
     if l.watch(i) {
-        if l.slots[i].session.run(l.slots[i].queued) is .Some(row) {
-            if l.runs.pairs.len() <= i {
-                l.runs.pairs.reserve(i + 1 - l.runs.pairs.len())
-                while l.runs.pairs.len() <= i { l.runs.pairs.push(Run {}) }
+        if i < ROWS && l.slots[i].session.run(l.slots[i].queued) is .Some(row) {
+            if l.runs.pairs.len() <= l.runs.first + i {
+                l.runs.pairs.reserve(l.runs.first + i + 1 - l.runs.pairs.len())
+                while l.runs.pairs.len() <= l.runs.first + i { l.runs.pairs.push(Run {}) }
             }
-            l.runs.pairs[i] = row
+            l.runs.pairs[l.runs.first + i] = row
         }
         l.arm(hub, i)
     } else { l.close(hub, i, true) }
@@ -1520,9 +1523,9 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
 
 fn Lane.arm(mut l: Lane, hub: Hub, i: u64) {
     let due = l.due_of(hub, i)
-    if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
-        if due >= l.runs.pairs[i].queued { return }
-        l.runs.pairs[i].queued = due
+    if l.runs.first + i < l.runs.pairs.len() && l.runs.pairs[l.runs.first + i].client >= 0 {
+        if due >= l.runs.pairs[l.runs.first + i].queued { return }
+        l.runs.pairs[l.runs.first + i].queued = due
     } else {
         if due >= l.slots[i].queued { return }
         l.slots[i].queued = due
@@ -1531,9 +1534,9 @@ fn Lane.arm(mut l: Lane, hub: Hub, i: u64) {
 }
 
 fn Lane.due_of(l: Lane, hub: Hub, i: u64) -> u64 {
-    if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
-        let timeout = if l.runs.pairs[i].waiting { hub.config.response_timeout } else { hub.config.read_timeout }
-        return timeout.after(l.runs.pairs[i].mark)
+    if l.runs.first + i < l.runs.pairs.len() && l.runs.pairs[l.runs.first + i].client >= 0 {
+        let timeout = if l.runs.pairs[l.runs.first + i].waiting { hub.config.response_timeout } else { hub.config.read_timeout }
+        return timeout.after(l.runs.pairs[l.runs.first + i].mark)
     }
     if l.slots[i].session.phase is .Dial { return std.num.min(l.slots[i].session.work[0].dialing[0].attempt_due, l.slots[i].session.setup) }
     l.slots[i].session.deadline(hub.config) ?? NEVER
@@ -1548,9 +1551,9 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     while l.timers.peek_cloned() is .Some(top) && top.value.at <= now {
         let _ = l.timers.pop()
         let i = top.value.slot
-        if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
-            if l.runs.pairs[i].queued != top.value.at { continue }
-            l.runs.pairs[i].queued = NEVER
+        if l.runs.first + i < l.runs.pairs.len() && l.runs.pairs[l.runs.first + i].client >= 0 {
+            if l.runs.pairs[l.runs.first + i].queued != top.value.at { continue }
+            l.runs.pairs[l.runs.first + i].queued = NEVER
         } else {
             if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
             l.slots[i].queued = NEVER
