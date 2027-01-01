@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -1713,3 +1713,127 @@ profile covers all six loads. S2 contributed two runs on spring
 and share and one on wave. Each rebuild matched the tested file
 byte for byte with no stale functions. These are scouting builds.
 Live checks and judgement remain for the finalists.
+
+## Greedy admission, 1 January 2027
+
+The lab isolated the accept rule by repeating the listener event
+on closing Blood. In eight or nine pairs on the VPS, tunnels/s
+rose to 1.07 times the original rate (95 % interval 1.02 to 1.12).
+CPU per tunnel fell to 0.93 (0.89 to 0.97) and wakes of other
+CPUs to 0.52 (0.41 to 0.67). With the change, the ratio against
+Go was 1.00 (0.97 to 1.03).
+
+Greedy at `3241e32f` starts with the same proxy and build flags
+as the closing round. Take up to 64 clients on a listener event,
+even if it is the only one. Take the normal admission path for
+each. A worker can leave the first accept to another that holds
+the lock. Once it starts, it waits for the lock on each subsequent
+accept. Stop at an empty listener, an interruption, a full house,
+an error or shutdown. Keep the earlier dial and first read so the
+race can separate them from admission.
+
+### Who owns the sockets?
+
+A smaller group on a shared listener left the split to chance.
+Instead keep the first client local and offer every second one
+to the next worker. Only new clients ready to send a head can
+move. Pass their places and original start times with them, before
+the first watch. Reserve one delivery under the same lock that
+marks the worker closed. If the worker has left or has an outstanding
+delivery, keep the clients here. Post the group once per turn.
+A worker that stops still receives what it has been promised.
+
+Queue 16 or 64 clients together on a paused proxy in a private
+network. Resume it and count the clients on each worker's epoll
+descriptor before they send anything. Each row has 24 trials.
+The two fixed watches per worker are the listener and the waker.
+
+| Build | Clients | Smallest share in clients | Even splits | All on one worker |
+| --- | ---: | ---: | ---: | ---: |
+| Closing Blood | 16 | 0 | 5 | 1 |
+| First try, cap of eight | 16 | 0 | 1 | 1 |
+| Greedy | 16 | 8 | 24 | 0 |
+| Closing Blood | 64 | 4 | 1 | 0 |
+| First try, cap of eight | 64 | 0 | 0 | 1 |
+| Greedy | 64 | 32 | 24 | 0 |
+
+An even split is an observation here. It is not guaranteed. A
+worker can get an odd number of clients or find its neighbour busy.
+At low rates a single client stays with the first worker to wake.
+
+### Short tunnels with 64 clients
+
+Repeat the two-second trace above. Count accept4 successes by
+thread and completion records by the worker writing to the log.
+Every tunnel completed and had both byte counts right. On two
+cores greedy made 362 wake-up writes from the workers to one
+another. The token task made a further 208.
+
+| Build | Cores | Tunnels | Waits per tunnel | Events per wait | Accepts by worker | Completions by worker |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Closing Blood | 1 | 5,555 | 1.002 | 9.17 | 5,555 | 5,555 |
+| Greedy | 1 | 6,126 | 0.094 | 85.53 | 6,126 | 6,126 |
+| Closing Blood | 2 | 4,593 | 1.051 | 8.72 | 2,155 and 2,438 | 2,155 and 2,438 |
+| Greedy | 2 | 5,134 | 0.210 | 39.39 | 3,202 and 1,932 | 2,797 and 2,337 |
+
+Without tracing, run closing Blood, greedy, greedy and closing
+Blood at each rate on the VPS. Each run lasted two seconds.
+All 380,641 tunnels had one completion record with 64 bytes each
+way. No errors or missed arrivals. To estimate work per thread,
+take the bytes written less eight per write. That removes eventfd
+writes and leaves one similar-sized record per tunnel. At saturation
+the smaller worker share was 49.5 and 49.9 % on greedy, 48.0 and
+49.1 % on closing Blood. At 600/s the shares were 35.7 and 29.1 %
+on greedy, 3.6 and 44.6 % on closing Blood.
+
+| Cores | Tunnels/s | Closing median ms | Greedy median ms | Closing p99 ms | Greedy p99 ms |
+| ---: | ---: | --- | --- | --- | --- |
+| 1 | 600 | 0.409, 0.419 | 0.400, 0.439 | 2.63, 1.81 | 1.32, 2.51 |
+| 1 | 3,000 | 0.251, 0.259 | 0.243, 0.258 | 3.32, 3.47 | 2.88, 6.47 |
+| 2 | 600 | 0.441, 0.445 | 0.394, 0.443 | 2.45, 3.10 | 1.97, 3.33 |
+| 2 | 3,000 | 0.254, 0.258 | 0.290, 0.252 | 2.60, 3.51 | 4.34, 5.42 |
+
+At saturation on one core closing Blood reached 15.2 and 18.2
+thousand tunnels/s. Greedy reached 17.6 twice. The upstream threads
+switched context 2.06 and 1.83 times per tunnel with closing Blood,
+1.24 and 1.34 with greedy. On two cores closing Blood reached 25.6
+and 24.2 thousand, greedy 19.8 and 23.0. The number of waits fell
+on both core counts. The rate on two cores warrants a closer look.
+The machine was shared and other checks ran during these trials.
+
+Repeat on two cores in six adjacent pairs of three seconds each,
+alternating which build ran first. All 876,753 tunnels completed
+with the correct byte counts. Greedy won three pairs and lost
+three. The median of its rate divided by closing Blood's was
+1.00, ranging from 0.70 to 1.21. Its smaller worker share ranged
+from 43.4 to 49.6 %. This settles neither the speed nor the cost
+of the handover.
+
+| Change | Size of the opportunity | Risk |
+| --- | --- | --- |
+| Accept until the listener empties or the turn limit is reached | 0.91 fewer waits per tunnel on one core | Medium. An extra empty accept at low rates and a longer turn during bursts |
+| Share a group with the next worker | Both workers owned half of each burst in this sample | Medium. Extra messages, contention and a delay until the last accept |
+| Cap each visit to a shared listener at eight, with no transfer | One worker could still take all 64 | Dropped. The limit did not guarantee a share |
+
+For scouting, build in the Blood directory on
+`compete/blood-ceiling-greedy` with the closing flags.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --pgo use=proxy.profdata -o "$out/greedy"
+```
+
+Race S2max and the three fixed rates on one and two cores against
+closing Blood, the repeated listener event, wave and Go. Look for
+a change in tails at 600 and 3,000/s. Watch the two-core rate in
+particular. Check S1bulk and S4 for delays to established clients.
+The first write after connect and the grouping of requests by
+direction remain separate questions.
+
+Greedy passed check, lint, 332 ordinary tests, nine KDC tests,
+19 native checks and 245 wire checks with one worker and again
+with two. FEAT-RULE-67 did not apply. P2 FEAT-AUTH-10 still has
+no native check. The profile covers all six loads, with three
+runs for S2 and one each for the rest. The compiler reported no
+stale functions. A rebuild from the saved profile matched the
+tested binary byte for byte. Live checks and judgement remain
+for the finalists.
