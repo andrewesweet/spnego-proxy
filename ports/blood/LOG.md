@@ -2713,3 +2713,17 @@ long gaps kept waiting after the answers. Without the
 count the test for a late server failed on the first
 prediction. A third test covers two answers due together,
 a close and a worker leaving.
+
+## 1 January 2027, first read on both workers
+
+Keep the admission limit and handover from blend2. Use the
+first read from spring after a worker takes the client.
+The receiver checks its deadline first. A moved tunnel,
+a queued client and a worker already stopping still take
+the ordinary path. No new state travels with a client.
+
+The test sends a prefix to two clients before the accept.
+Each worker must read its own prefix and keep the watch for
+the rest. Without the first read the local worker had zero
+of the three bytes. Both workers now take three bytes and
+read the remaining five at the next event.

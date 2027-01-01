@@ -928,7 +928,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
             .Arrivals { parcels } => {
                 let arrived = std.sys.Clock.now()
                 for i in l.settle(hub, parcels) {
-                    if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.serve(hub, i, arrived) }
+                    if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.start_serving(hub, i, arrived) }
                 }
             },
         }
@@ -1060,6 +1060,19 @@ fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move 
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
+    l.start_serving(hub, i, now)
+}
+
+fn Lane.start_serving(mut l: Lane, hub: Hub, i: u64, now: u64)
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if l.slots[i].session.phase is .Head && !l.stopping && !hub.stopping.load(.SeqCst) {
+        // Keep the read watch during setup unless the client sends more.
+        if !watch_wire(mut l.poller, i, mut l.slots[i].session.client, true, false) {
+            l.close(hub, i, true)
+            return
+        }
+        let _ = l.read_client(i)
+    }
     l.serve(hub, i, now)
 }
 

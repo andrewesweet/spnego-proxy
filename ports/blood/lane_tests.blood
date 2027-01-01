@@ -2591,3 +2591,24 @@ test "the idle check sees a close after the wait and before the first send" {
         p.end()
     }
 }
+
+test "both workers read a waiting prefix at admission and watch for the rest" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let (door, waiting) = waiting_clients(2)?
+        let p = new_pair(0)?
+        p.hub.listener = door
+        p.one.watch_listener(p.hub, true)
+        for i in 0..2 { say(mut waiting[i], "CON") }
+        p.one.accept(p.hub, 0)
+        p.two.wake(p.hub, 0)
+        assert p.one.live == 1 && p.two.live == 1
+        assert p.one.slots[0].session.client.rx.len() == 3 && p.one.slots[0].session.client.watched == READ
+        assert p.two.slots[0].session.client.rx.len() == 3 && p.two.slots[0].session.client.watched == READ
+        for i in 0..2 { say(mut waiting[i], "NECT ") }
+        p.go_on()
+        assert p.one.slots[0].session.client.rx.len() == 8
+        assert p.two.slots[0].session.client.rx.len() == 8
+        waiting.drain_with { move w => close_wire(move w) }
+        p.end()
+    }
+}
