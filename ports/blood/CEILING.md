@@ -1309,7 +1309,7 @@ saved state until the worker has seen the server event. A later turn
 alone does not show that the socket is still open. Blood's check is
 also a snapshot. It says nothing about a close after the check.
 
-A case for the contract, on both routes, is a normal idle timeout.
+A proposed case for both routes is a normal idle timeout.
 Use a persistent client and short complete answers. The next client
 event is already with the worker when the server finishes its write
 side. The kernel reports EOF before the worker handles the request.
@@ -1405,3 +1405,117 @@ output, date, limits and stop flag. Shapes also reads a shared
 layout and Via. The timer heap sees a push only for an earlier
 wake. A miss, a partial send, a signal or a real timeout still
 takes the session back.
+
+Repeat the [working set trace](#how-much-of-each-connection-stays-in-use)
+after four warm requests. Count distinct data addresses, lines and
+4 KiB pages across both windows. The pages include the worker and
+runtime. Divide the increase from 64 to 512 connections by 448.
+
+| Build | Pages at 16 | Pages at 64 | Pages at 512 | Bytes per added pair | Lines per added pair |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whole | | 153 | 809 | 864 | 27.31 |
+| models | | 138 | 901 | 589 | 12.18 |
+| dense | 52 | 63 | 142 | 491 | 9.44 |
+| shapes | 55 | 65 | 137 | 397 | 6.44 |
+| splice | | 49 | 76 | 108 | 3.94 |
+
+Use the same Callgrind method as above. In a separate pass give the
+first data cache 64 entries of 4 KiB each, fully associative. Its misses
+estimate how often another page has to come in. It cannot measure the
+cost of a page walk or the effect of translation by a virtual machine.
+These are program counts. They omit the kernel.
+
+| Build | Connections | Instructions per request | Data misses in 48 KiB | Data misses in 256 KiB | Page misses per request |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| whole | 512 | 2,106 | 33.3 | 30.65 | 7.19 |
+| models | 512 | 2,154 | 19.1 | 14.42 | 5.51 |
+| dense | 512 | 2,062 | 12.5 | 6.29 | 1.75 |
+| shapes | 512 | 2,253 | 10.3 | < 0.1 | 1.66 |
+| splice | 512 | 3,727 | 7.5 | < 0.1 | 0.01 |
+| dense | 16 | 2,212 | < 0.1 | < 0.1 | < 0.1 |
+| shapes | 16 | 2,406 | < 0.1 | < 0.1 | < 0.1 |
+
+Small negative estimates after subtraction count as below 0.1.
+Shapes trades a further three lines per pair for 9 % more
+instructions than dense at 512. The 256 KiB count suggests why
+that might pay on some machines. At 16 there is little left to
+save in the model. At 150 tunnels/s the two builds took 68,968 and
+69,310 instructions per tunnel, close to whole at 69,171.
+
+### What to measure with large pages
+
+Pages at `ce52d77d` uses dense with one extra reservation per
+worker in place of its growing array. Take the next whole 2 MiB
+inside a Blood vector with space for just over 4 MiB. Ask for a
+large page there before filling it. Start at the first whole row
+and leave room at the end so no active row crosses that boundary.
+This accommodates 2,977 pairs. A higher slot number takes the
+ordinary path. The default is MADV_HUGEPAGE. A refusal by the kernel
+leaves ordinary pages. BLOOD_SMALL_PAGES=1 asks for MADV_NOHUGEPAGE
+on the same range. Compare both with dense to separate the cost
+of alignment and padding.
+
+Build each of dense, shapes, pages, quill and hush in its own port
+directory as for whole. Build pages once. Give the lab a second
+name for it with the small-page setting.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/$name"
+```
+
+With an absolute output directory, make the second entry as follows.
+
+```sh
+printf '#!/bin/sh\nBLOOD_SMALL_PAGES=1 exec "%s/pages" "$@"\n' "$out" > "$out/small-pages"
+chmod +x "$out/small-pages"
+```
+
+On Linux check the range with the hg or nh flag in the process's
+smaps during the run. The advice can succeed without a large page.
+On the VPS the active part in small pages took 12 KiB at 16
+connections and 352 to 356 KiB at 512. The large page took 2,048 KiB in
+both cases. These figures exclude padding before the aligned range.
+
+In four blocks on the VPS, give each mode two seconds of S1max
+on one worker and alternate the order. The table gives the ratio
+of requests/s on large pages to requests/s on small pages in the
+same block. Repeat after all other checks have finished.
+
+| Connections | While other checks ran, range | Repeat, all four ratios |
+| ---: | --- | --- |
+| 16 | 0.29 to 0.90 | 1.43, 1.00, 0.86, 0.72 |
+| 512 | 0.64 to 1.53 | 1.08, 1.40, 0.92, 1.03 |
+
+All 32 runs used the requested page size and had no errors or
+missed arrivals. Even the repeat leaves the result open.
+
+### Next scouting comparisons
+
+Use the same block for each comparison. Test changing fields too.
+A count gives the opportunity, not the gain in throughput.
+
+| Build against reference | Question | Opportunity | Risk |
+| --- | --- | --- | --- |
+| dense against models | Does S1max rise at 512 without falling at 16? | 142 pages in use at 512, down from 901 | Medium, a larger row and fallback on long heads |
+| shapes against dense | Do three fewer lines per connection pay for the extra instructions? | 6.44 lines per added pair | Medium, the layout table can fill |
+| pages in both modes against dense | Does translation account for the difference between machines? | One page for the active array | Medium, up to 4 MiB reserved per worker |
+| quill against ledger | Does writing from the worker buffer help S2max? | About 3,500 fewer instructions per tunnel | Low, the signal rule has to hold at startup |
+| hush against quill | Does saving the watch change help S2max and what happens at light load? | About 0.69 fewer changes at 3,000/s under tracing | Medium, a late peer costs another turn |
+
+On Bravo compare dense, shapes and both modes of pages with models.
+Count cycles, data TLB misses and last-level cache misses separately
+in the kernel and program at 16 and 512. Check the actual mapping
+on each machine.
+
+All five builds passed check and lint, nine KDC tests and 245 wire
+checks with one worker and again with two. The ordinary test counts
+were 334 for quill, 335 each for hush and dense, 337 for shapes and
+336 for pages. Each passed 19 native checks. FEAT-RULE-67 did not
+apply and P2 FEAT-AUTH-10 still has no native check. Each saved
+profile covered all six loads. The compiler reported no stale
+functions and each rebuild matched the tested file byte for byte.
+
+With a new trace field value on every request, dense, shapes and
+pages each completed 6,000 requests at 16 connections and 6,000 at
+512. No errors or missed arrivals. The focused release tests passed
+on all three. Live checks and judgement remain for the finalists.
