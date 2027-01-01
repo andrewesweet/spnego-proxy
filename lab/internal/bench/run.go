@@ -23,6 +23,14 @@ var scenarioMetrics = map[string][]string{
 	"S1max":   {"throughput_rps"},
 	"S1wrk":   {"throughput_rps"},
 	"S2":      {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
+	"S2max":   {"tunnels_per_s"},
+	"S1light": {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
+	"S1mid":   {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
+	"S1high":  {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
+	// At a light load a run has too few tunnels for a p99.9 of its own.
+	"S2light": {"p50_ms", "p99_ms", "p99_minus_p50_ms"},
+	"S2mid":   {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
+	"S2high":  {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
 	"S3":      {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
 	"S4":      {"cpu_sec_per_gib", "gib_per_s"},
 	"S5":      {"idle_cgroup_mib", "active_cgroup_mib"},
@@ -37,6 +45,13 @@ var scenarioVersions = map[string]int{"S2": 2, "S3": 2, "S4": 2, "S7": 3}
 var diagnosticMetrics = map[string][]string{
 	"S1":      {"lab_cpu_per_1k"},
 	"S2":      {"lab_cpu_ms_per_tunnel"},
+	"S2max":   {"cpu_ms_per_tunnel"},
+	"S1light": {"p90_ms", "max_ms"},
+	"S1mid":   {"p90_ms", "max_ms"},
+	"S1high":  {"p90_ms", "max_ms"},
+	"S2light": {"p90_ms", "max_ms"},
+	"S2mid":   {"p90_ms", "max_ms"},
+	"S2high":  {"p90_ms", "max_ms"},
 	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
 	"S4":      {transferSeconds, "lab_cpu_sec_per_gib"},
 	"S5":      {"idle_pss_mib", "active_pss_mib", "baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
@@ -88,7 +103,7 @@ func reportMetrics(scenario string, budget int) []string {
 
 func higherBetterMetric(metric string) bool {
 	switch metric {
-	case "throughput_rps", "gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_2x_share", "goodput_0.5x_rps":
+	case "throughput_rps", "tunnels_per_s", "gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_2x_share", "goodput_0.5x_rps":
 		return true
 	default:
 		return false
@@ -168,7 +183,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 	seenNames := map[string]bool{}
 	for _, c := range opts.Contestants {
-		if c.Name == "" || c.Bin == "" {
+		if c.Name == "" || c.Bin == "" && !c.direct() {
 			return nil, fmt.Errorf("bench: contestant missing name or binary")
 		}
 		if seenNames[c.Name] {
@@ -305,7 +320,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		}
 		caps := map[string]float64{}
 		slowest := math.Inf(1)
-		for _, c := range opts.Contestants {
+		for _, c := range opts.proxies() {
 			rate, trials, err := r.findCapacity(ctx, sc, c, opts.Budget)
 			for _, tr := range trials {
 				_ = writeJSONLine(capFile, tr)
@@ -323,6 +338,11 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 	rates := map[string]float64{}
 	capacities := map[string]map[string]float64{}
+	for name, l := range loadLevels {
+		if scenarioSet[name] {
+			rates[name] = opts.Loads[l.of][l.index]
+		}
+	}
 	needS1Cap := false
 	if scenarioSet["S1"] && fixedRate("S1") <= 0 {
 		needS1Cap = true
@@ -372,7 +392,7 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 	if scenarioSet["S7"] {
 		capacities["S7"] = map[string]float64{}
-		for _, c := range opts.Contestants {
+		for _, c := range opts.proxies() {
 			rate, err := r.findSaturation(ctx, c)
 			if err != nil {
 				return nil, err
@@ -383,16 +403,14 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 
 	byName := map[string]Contestant{}
-	names := make([]string, 0, len(opts.Contestants))
 	for _, c := range opts.Contestants {
 		byName[c.Name] = c
-		names = append(names, c.Name)
 	}
 	rng := rand.New(rand.NewSource(opts.OrderSeed))
 	var allRows []Row
 	invalid := 0
 	for _, sc := range opts.Scenarios {
-		for block, plan := range planBlocks(names, opts.Blocks, rng) {
+		for block, plan := range planBlocks(contestantNames(opts.runners(sc)), opts.Blocks, rng) {
 			order, mask := plan.Order, plan.Mask
 			for attempt := 0; ; attempt++ {
 				if err := handOver(ctx, opts.Between, handOverWait); err != nil {
@@ -512,6 +530,13 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	winStart := time.Now()
 	before := sampleOtherCPU()
 	r.genCPUList, r.upCPUList = "", ""
+	restore, err := widenPorts(sc)
+	if err != nil {
+		row = r.initRow(sc, block, pos, c, opts.Budget, mask)
+		invalidate(&row, err.Error())
+		return row
+	}
+	defer restore()
 	switch sc {
 	case "S1":
 		row = r.runS1(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
@@ -522,6 +547,14 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.runS1wrk(ctx, c, opts.Budget, mask, opts.FixedRunDuration, block, pos)
 	case "S2":
 		row = r.runS2(ctx, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
+		row.Rate = rate
+	case "S2max":
+		row = r.runTunnels(ctx, sc, c, opts.Budget, mask, 0, opts.FixedRunDuration, block, pos)
+	case "S1light", "S1mid", "S1high":
+		row = r.runRequests(ctx, sc, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
+		row.Rate = rate
+	case "S2light", "S2mid", "S2high":
+		row = r.runTunnels(ctx, sc, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
 		row.Rate = rate
 	case "S4":
 		all := r.up

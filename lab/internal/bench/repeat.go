@@ -11,7 +11,7 @@ const (
 	maxRunRepeats   = 2
 )
 
-var repeatedScenarios = []string{"S1", "S2", "S6"}
+var repeatedScenarios = []string{"S1", "S2", "S6", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high"}
 
 // otherLoad is all that may decide whether a run is repeated. A result must never get in here.
 type otherLoad struct {
@@ -46,11 +46,12 @@ func repeatHits(run func() Row) []Row {
 }
 
 func renderRepeats(b *strings.Builder, opts Options, rows []Row) {
-	if !slices.ContainsFunc(opts.Scenarios, func(sc string) bool { return slices.Contains(repeatedScenarios, sc) }) {
+	repeated := slices.DeleteFunc(slices.Clone(opts.Scenarios), func(sc string) bool { return !slices.Contains(repeatedScenarios, sc) })
+	if len(repeated) == 0 {
 		return
 	}
 	fmt.Fprintf(b, "- Runs of %s that were hit by %.1f or more CPU seconds of other processes in the guest and run again at once, at most %d times. The load of others alone decides:\n\n",
-		strings.Join(repeatedScenarios, ", "), maxGuestSeconds, maxRunRepeats)
+		strings.Join(repeated, ", "), maxGuestSeconds, maxRunRepeats)
 	fmt.Fprintf(b, "| Program | Runs | Repeats | Still hit after the last repeat, and counted |\n|---|---:|---:|---:|\n")
 	for _, c := range opts.Contestants {
 		var runs, repeats, hit int

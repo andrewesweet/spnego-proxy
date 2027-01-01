@@ -49,6 +49,9 @@ type Proxy struct {
 	stopErr  error
 }
 
+// NoProxy stands for the absence of a proxy: clients go to addr, and nothing uses CPU time or memory.
+func NoProxy(addr string) *Proxy { return &Proxy{Addr: addr} }
+
 type syncBuffer struct {
 	mu sync.Mutex
 	b  bytes.Buffer

@@ -592,12 +592,15 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 	if len(c.Env) > 0 {
 		pctx = env.WithEnv(ctx, c.Env)
 	}
-	proxy, err := env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim, mo.extraArgs...)
-	if err != nil {
-		return nil, err
+	proxy := env.NoProxy(r.up.addr)
+	if !c.direct() {
+		var err error
+		if proxy, err = env.StartProxy(pctx, c.Bin, r.kdc, r.up.addr, lim, mo.extraArgs...); err != nil {
+			return nil, err
+		}
+		defer r.end(proxy)
 	}
-	defer r.end(proxy)
-	if mo.warmup > 0 {
+	if mo.warmup > 0 && !c.direct() {
 		if err := warmupProxy(ctx, proxy.Addr, mo.warmup); err != nil {
 			return nil, fmt.Errorf("warm-up: %w", err)
 		}
@@ -607,7 +610,7 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 		return nil, snapErr
 	}
 	cfg := mo.cfg
-	cfg.Target = proxy.Addr
+	cfg.Target, cfg.DirectToken = proxy.Addr, c.direct()
 	start := time.Now()
 	var midSnap, endSnap counterSnapshot
 	var snapAtErr error

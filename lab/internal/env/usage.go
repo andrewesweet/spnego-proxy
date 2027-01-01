@@ -22,6 +22,9 @@ type Usage struct {
 
 func (p *Proxy) Usage() (Usage, error) {
 	var u Usage
+	if p.cmd == nil {
+		return u, nil
+	}
 	if p.cgroupPath == "" {
 		return u, errors.New("proxy has no cgroup")
 	}

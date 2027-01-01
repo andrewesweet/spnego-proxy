@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -32,6 +33,9 @@ func runBench(args []string) int {
 	quick := fs.Bool("quick", false, "short rehearsal durations")
 	rateS1 := fs.Float64("rate-s1", 0, "S1 requests per second; 0 finds half the slowest capacity")
 	rateS2 := fs.Float64("rate-s2", 0, "S2 tunnels per second; 0 finds half the slowest capacity")
+	loadsS1 := fs.String("loads-s1", "", "light, middle and high rate of S1light, S1mid and S1high in requests per second, e.g. 16000,80000,130000")
+	loadsS2 := fs.String("loads-s2", "", "light, middle and high rate of S2light, S2mid and S2high in tunnels per second, e.g. 600,3000,5000")
+	direct := fs.Bool("direct", false, "add an entry without a proxy, called direct, to S1max, S2max and the scenarios with a fixed rate of S1 or S2")
 	rtt := fs.Duration("rtt", 0, "emulated round trip between every pair of processes, e.g. 500us for a LAN")
 	workload := fs.String("workload", "", "JSON file that reshapes the scenarios (held-out variants)")
 	between := fs.String("between", "", "make this file before each block and wait until somebody has removed it, so that upkeep of the machine runs between measurements")
@@ -85,7 +89,8 @@ func runBench(args []string) int {
 			fmt.Fprintf(os.Stderr, "bench: duplicate scenario %q\n", sc)
 			return 2
 		}
-		if _, ok := map[string]bool{"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S5burst": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
+		if _, ok := map[string]bool{"S1light": true, "S1mid": true, "S1high": true, "S2light": true, "S2mid": true, "S2high": true, "S2max": true,
+			"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S5burst": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
 			fmt.Fprintf(os.Stderr, "bench: unknown scenario %q\n", sc)
 			return 2
 		}
@@ -104,7 +109,19 @@ func runBench(args []string) int {
 		}
 	}
 
+	loads := map[string][]float64{}
+	for name, list := range map[string]string{"S1": *loadsS1, "S2": *loadsS2} {
+		for _, item := range splitList(list) {
+			rate, err := strconv.ParseFloat(item, 64)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bench: -loads-s%s: %q is not a rate\n", name[1:], item)
+				return 2
+			}
+			loads[name] = append(loads[name], rate)
+		}
+	}
 	opts := bench.Options{
+		Loads:      loads,
 		OrderSeed:  *seed,
 		Pairs:      contrasts,
 		Scenarios:  scens,
@@ -190,6 +207,9 @@ func runBench(args []string) int {
 		}
 		entries = append(entries, bench.Contestant{Name: c.Name, Settings: name, Bin: outBin, Env: c.Env})
 	}
+	if *direct {
+		entries = append(entries, bench.Direct())
+	}
 	for _, p := range contrasts {
 		for _, name := range p {
 			if !slices.ContainsFunc(entries, func(c bench.Contestant) bool { return c.Name == name }) {
@@ -231,6 +251,9 @@ func parseBins(list string) ([]bench.Contestant, error) {
 		name, path, ok := strings.Cut(item, "=")
 		if !ok || name == "" || path == "" {
 			return nil, fmt.Errorf("-bins: %q is not name=path", item)
+		}
+		if name == bench.DirectName {
+			return nil, fmt.Errorf("-bins: %q is the name of the entry without a proxy, see -direct", name)
 		}
 		settings := ""
 		if who, rest, ok := strings.Cut(path, ":"); ok && !strings.Contains(who, "/") {

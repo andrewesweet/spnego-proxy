@@ -70,7 +70,7 @@ func runS5(ctx context.Context, cfg *Config, res *Result) error {
 			cr := newConnReader(conn, 64*1024)
 			setDeadline(conn, cfg.Timeout)
 			wbuf := make([]byte, 0, 128)
-			if err := writeAll(conn, buildConnectRequest(wbuf, cfg.ConnectHost)); err != nil {
+			if err := writeAll(conn, buildConnectRequest(wbuf, cfg.ConnectHost, cfg.connectToken())); err != nil {
 				openErrs[idx].add(errorKind(err, "write"))
 				_ = conn.Close()
 				return
@@ -226,7 +226,7 @@ func runS5burst(ctx context.Context, cfg *Config, res *Result) error {
 			cr := newConnReader(conn, 64*1024)
 			setDeadline(conn, cfg.Timeout)
 			wbuf := make([]byte, 0, 128)
-			if err := writeAll(conn, buildConnectRequest(wbuf, cfg.ConnectHost)); err != nil {
+			if err := writeAll(conn, buildConnectRequest(wbuf, cfg.ConnectHost, cfg.connectToken())); err != nil {
 				openErrs[idx].add(errorKind(err, "write"))
 				_ = conn.Close()
 				return

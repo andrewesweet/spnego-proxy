@@ -52,6 +52,9 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		}
 		started.Add(1)
 		began := time.Now()
+		if task.at.IsZero() {
+			task.at = began
+		}
 		conn, err := dialWithoutACK(ctx, cfg.Target, cfg.Timeout)
 		if err != nil {
 			st.failTunnel(errorKind(err, "connect"), cfg.Timeout)
@@ -62,7 +65,7 @@ func s2Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		cr.reset(conn)
 		setDeadline(conn, cfg.Timeout)
 
-		req := buildConnectRequest(wbuf, cfg.ConnectHost)
+		req := buildConnectRequest(wbuf, cfg.ConnectHost, cfg.connectToken())
 		if err := writeAll(conn, req); err != nil {
 			st.failTunnel(errorKind(err, "write"), cfg.Timeout)
 			cs.remove(conn)

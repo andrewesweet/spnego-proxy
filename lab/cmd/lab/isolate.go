@@ -21,6 +21,8 @@ var isolated = map[string]bool{
 
 const (
 	netEnv         = "LAB_NET"
+	outsideEnv     = "LAB_NET_OUTSIDE"
+	ownNet         = "/proc/self/ns/net"
 	capBindService = 10
 	capNetAdm      = 12
 	capNetRaw      = 13
@@ -36,6 +38,10 @@ func isolate(args []string) (code int, done bool) {
 	case "host":
 		return 0, false
 	case "private":
+		if err := ownNamespace(); err != nil {
+			fmt.Fprintln(os.Stderr, "lab:", err)
+			return 1, true
+		}
 		if err := loopbackUp(); err != nil {
 			fmt.Fprintln(os.Stderr, "lab: bring up private loopback:", err)
 			return 1, true
@@ -47,11 +53,17 @@ func isolate(args []string) (code int, done bool) {
 		return 0, false
 	}
 
+	outside, err := os.Readlink(ownNet)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "lab:", err)
+		return 1, true
+	}
+
 	// Pdeathsig follows the parent's OS thread, so keep it.
 	runtime.LockOSThread()
 	cmd := exec.Command("/proc/self/exe", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), netEnv+"=private")
+	cmd.Env = append(os.Environ(), netEnv+"=private", outsideEnv+"="+outside)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET,
 		UidMappings: []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}},
@@ -72,7 +84,7 @@ func isolate(args []string) (code int, done bool) {
 			}
 		}
 	}()
-	err := cmd.Wait()
+	err = cmd.Wait()
 	var exit *exec.ExitError
 	switch {
 	case err == nil:
@@ -83,6 +95,19 @@ func isolate(args []string) (code int, done bool) {
 		fmt.Fprintln(os.Stderr, "lab:", err)
 		return 1, true
 	}
+}
+
+// ownNamespace keeps the lab from changing routes, socket buffers and ports of a host on which somebody set LAB_NET=private by hand.
+func ownNamespace() error {
+	outside := os.Getenv(outsideEnv)
+	inside, err := os.Readlink(ownNet)
+	if err != nil {
+		return err
+	}
+	if outside == "" || inside == outside {
+		return fmt.Errorf("%s=private is set by the lab itself, and this is not its own network namespace; unset it", netEnv)
+	}
+	return nil
 }
 
 func loopbackUp() error {

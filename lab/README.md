@@ -167,6 +167,36 @@ The first set is chosen by default. S3, S6 and S7 are off by default and selecte
 - `at_end` of an S7 step says where its arrivals are at that moment: sent and unanswered, answered but not yet
   read by the generator, not yet sent, or waiting for a connection. The report shows it for the 2x step of each row.
 
+### What users get: tunnels at saturation and latency against load
+
+```sh
+lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -blocks 16 \
+  -scenarios S1max,S2max,S1light,S1mid,S1high,S2light,S2mid,S2high \
+  -loads-s1 16000,80000,130000 -loads-s2 2000,4000,6000
+```
+
+- **S2max** is S2 with 64 clients that each open the next tunnel as soon as the last one is closed. It judges `tunnels_per_s`.
+  Like S1max it drops the figure if generator or upstream use 70 % of their CPUs or more.
+  In its own network namespace the lab gives S2max, S2light, S2mid and S2high 64,000 ports instead of 28,000. Linux waits a second before it
+  uses the port of a closed connection again, and it looks through one half of the ports first. So with 28,000 each new connection
+  becomes expensive from 14,000 tunnels/s on, and with 64,000 from 32,000. Beyond that S2max measures the search for ports too, and with
+  `LAB_NET=host` it does so sooner.
+- **S1light, S1mid, S1high** and **S2light, S2mid, S2high** offer S1 and S2 at three fixed rates, the same for every program.
+  `-loads-s1` and `-loads-s2` name them. About 10, 50 and 80 % of what the slowest program reaches in S1max and S2max are a good start.
+  They judge p50, p99, p99.9 and p99 minus p50, and report p90 and the largest.
+- **Time counts from the moment at which a request was due**, not from the one at which it was sent. If a proxy stands still for
+  200 ms, each request that was due in that time counts with the rest of it. The queue of the generator holds a second of
+  requests, so they count as slow and not as missed. S2 has up to 256 tunnels at once here.
+- **p99.9 needs many requests.** A run judges its own only with 10,000 requests or more, so that ten lie above it. With 5 s that
+  is a rate of 2,000/s. S2light never does. For every load the report also puts the requests of all runs together, says how many lie
+  above the p99.9, and gives the ratio with an interval from a bootstrap over whole blocks, without a winner.
+- **`-direct` adds the same exchange without a proxy,** as an entry called `direct` that runs in every block. The generator then sends the
+  token itself. The report subtracts its percentiles from those of each program and calls the rest the part of the proxy.
+  That is a difference of two percentiles, and not the percentile of a difference. For S1max and S2max it shows
+  how near each program comes to what generator and upstream reach alone. `direct` takes no part in
+  the comparisons, unless `-pairs` names it, and it does not run in the other scenarios.
+- One run takes about 7 s with its start, so 16 blocks take about two minutes for each program and scenario.
+
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the
 final race, so that no contestant can be tuned to them. The report names the variant.

@@ -98,13 +98,13 @@ func Report(dirs []string, config ReportOptions) (string, error) {
 		if !slices.Contains(names, pair[0]) || !slices.Contains(names, pair[1]) {
 			return "", fmt.Errorf("expected %s/%s, got %v (use -pair candidate/baseline)", pair[0], pair[1], names)
 		}
+		p.opts.Pairs = [][2]string{pair}
 		if err := input.add(label, p, claimMetrics); err != nil {
 			return "", err
 		}
 		if label != "" {
 			fmt.Fprintf(&details, "## Profile %s\n\n", strings.TrimSuffix(label, "/"))
 		}
-		p.opts.Pairs = [][2]string{pair}
 		unranked[label+"S4/"+transferSeconds] = helperLimited(pair, p.rows)
 		for _, note := range limitNotes(p.opts, p.rows) {
 			notes = append(notes, label+note)

@@ -11,6 +11,9 @@ func Check(opts Options) error {
 	if err := checkCPUs(max(opts.Budget, 1)); err != nil {
 		return err
 	}
+	if err := checkLoads(opts); err != nil {
+		return err
+	}
 	if !opts.Unlocked {
 		return nil
 	}
