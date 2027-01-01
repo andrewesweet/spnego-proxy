@@ -1,0 +1,243 @@
+namespace proxy
+
+/// Even indices read the client and odd ones read the server. A blocked write
+/// belongs to the source. It suspends just that source until its peer has room.
+struct Leg {
+    fd: i32 = -1
+    watched: u8 = 0
+    left: u64 = 0
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    pipe: Option<Pipe> = .None
+    held: u64 = 0
+    level: bool = false
+    bulk: bool = false
+    eof: bool = false
+}
+
+fn Leg.blocked(s: Leg) -> bool { s.held != 0 || !s.pending.is_empty() }
+
+struct Pump {
+    id: u64
+    remote: std.sys.SocketAddr
+    mode: Transport
+    poller: std.sys.Poller
+    envelope: Envelope
+    legs: Vec<Leg> = []
+    spare: Vec<u64> = []
+    pipes: Pipes
+    probe: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+    input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
+    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072)
+}
+
+fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+    let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
+    let p = Pump {
+        id, remote, mode, poller, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
+        pipes: Pipes { empty: [], open: 0, large: large_pipes(id, hub.lanes) }
+    }
+    p.run(hub) ?? ()
+    std.sys.Poll.close(mut p.poller) ?? ()
+}
+
+fn Pump.run(mut p: Pump, hub: Hub)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut p.poller, hub.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let backoff = Backoff {}
+    loop {
+        std.sys.Poll.wait(mut p.poller, mut ready, .None)?
+        let accept = false
+        for ev in ready {
+            if ev.token.raw == LISTENER { accept = true; continue }
+            if ev.token.raw == WAKE { continue }
+            let i = ev.token.raw - 2
+            if p.legs[i].fd < 0 { continue }
+            if ev.error || !p.event(hub, i, ev) { p.release(i & ~1) }
+        }
+        // Only now may an index from this batch name another pair.
+        if accept && backoff.accept(hub.listener, 0, std.sys.Clock.now()) is .Client { fd, .. } {
+            let i = p.legs.len()
+            if (try p.spare.pop()).ok() is .Some(k) {
+                i = k
+            } else {
+                p.legs.push(Leg {})
+                p.legs.push(Leg {})
+            }
+            p.legs[i].fd = fd
+            if !p.watch(i) { p.release(i) }
+        }
+    }
+}
+
+fn Pump.release(mut p: Pump, pair: u64) needs { std.sys.Net } {
+    for k in pair..pair + 2 {
+        if p.legs[k].fd >= 0 { close_raw(p.legs[k].fd) }
+        if p.legs[k].pipe is .Some(ends) {
+            close_pipe(ends)
+            p.pipes.open -= 1
+        }
+        p.legs[k] = Leg {}
+    }
+    p.spare.push(pair)
+}
+
+const EDGE_READ: u8 = 8
+
+fn Pump.watch(mut p: Pump, i: u64) -> bool needs { std.sys.Poll } {
+    let fd = p.legs[i].fd
+    if fd < 0 { return true }
+    let want: u8 = if p.legs[i].eof || p.legs[i].blocked() { 0 } else { READ }
+    if p.legs[i ^ 1].blocked() { want |= WRITE }
+    if want == READ && !p.legs[i].level && (p.mode == .Edge || p.mode == .Peek) { want = EDGE_READ }
+    let old = p.legs[i].watched
+    if old == want { return true }
+    p.legs[i].watched = want
+    let token = std.sys.Token { raw: i + 2 }
+    if want == 0 { return (try std.sys.Poll.deregister(mut p.poller, fd)).is_ok() }
+    let how = match want {
+        EDGE_READ => std.sys.Interest.of(.Readable).with(.Edge),
+        READ => std.sys.Interest.of(.Readable),
+        WRITE => std.sys.Interest.of(.Writable),
+        _ => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+    if old == 0 {
+        (try std.sys.Poll.register(mut p.poller, fd, token, how)).is_ok()
+    } else {
+        (try std.sys.Poll.modify(mut p.poller, fd, token, how)).is_ok()
+    }
+}
+
+fn Pump.event(mut p: Pump, hub: Hub, i: u64, ev: std.sys.PollEvent) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+    let j = i ^ 1
+    if ev.writable && p.legs[j].blocked() && !p.flush(j) { return false }
+    if (ev.readable || ev.hangup) && !p.legs[i].eof && !p.legs[i].blocked() {
+        if !p.read(hub, i) { return false }
+        if ev.hangup { p.legs[i].level = true }
+        let switch = p.legs[i].level && p.legs[i].watched == EDGE_READ
+        if !switch && !p.legs[i].blocked() && !p.legs[i].eof && !ev.writable && p.legs[j].watched != 0 { return true }
+    }
+    p.watch(i) && p.watch(j)
+}
+
+fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.sys.Net } {
+    let j = i ^ 1
+    if p.legs[j].fd < 0 || p.legs[j].eof { return false }
+    p.legs[i].eof = true
+    let fd = std.os.from_raw(p.legs[j].fd)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+    true
+}
+
+fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    let left = p.legs[i].left
+    if p.mode != .Copy && p.legs[i].bulk && left > 0 {
+        if p.pipes.lend() is .Some(pipe) { return p.transfer(i, pipe) }
+    }
+    p.input.clear()
+    if !p.legs[i].partial.is_empty() { p.input.push_bytes(p.legs[i].partial.view_of()) }
+    let start = p.input.len()
+    let fd = std.os.from_raw(p.legs[i].fd)
+    let most = if left == 0 { HEAD_READ } else { std.num.min(left, READ_SIZE) }
+    let got = try std.sys.Net.recv_upto(fd, mut p.input, most)
+    let _ = std.os.into_raw(move fd)
+    let n = match got {
+        .Ok(0) => return p.finish(i),
+        .Ok(n) => n,
+        .Err(e) => return e.kind is .WouldBlock,
+    }
+    let j = i ^ 1
+    if n == most { p.legs[i].level = true }
+    if left != 0 {
+        if left != NEVER { p.legs[i].left -= n }
+        p.legs[i].bulk = n >= HEAD_READ
+        if p.legs[i].bulk { p.legs[i].level = true }
+        return p.send(i, false)
+    }
+    let .Some(end) = head_end(p.input.view_of(), start) else {
+        if p.input.len() > MAX_HEAD { return false }
+        p.legs[i].partial.push_bytes(p.input.view_range(start, start + n))
+        return true
+    }
+    p.legs[i].partial.clear()
+    let token: str = ""
+    if p.legs[j].fd < 0 {
+        let .Some(fresh) = floor_token(hub, p.id) else { return false }
+        token = fresh
+        p.legs[j].fd = floor_dial(p.remote)
+        if p.legs[j].fd < 0 { return false }
+    }
+    let reply = i & 1 != 0
+    let tunnel = if reply { p.legs[j].left == NEVER } else { p.input.view_of().starts_with("CONNECT ") }
+    p.output.clear()
+    p.legs[i].left = p.envelope.head(p.input.view_of(), end, i, tunnel, token, mut p.output)
+    p.legs[i].bulk = !tunnel && p.legs[i].left >= HEAD_READ
+    if p.legs[i].bulk { p.legs[i].level = true }
+    if p.mode == .Peek && !reply && token.is_empty() {
+        let seen = try Sockets.peek(p.legs[j].fd, mut p.probe.slice_mut(0, 1), PEEK_FLAGS)
+        if !(seen is .Err(e) && e.code == EAGAIN) { return false }
+    }
+    p.send(i, true)
+}
+
+fn Pump.send(mut p: Pump, i: u64, head: bool) -> bool needs { Sockets } {
+    let data = if head { p.output.view_of() } else { p.input.view_of() }
+    let sent = match try Sockets.send(p.legs[i ^ 1].fd, data, 0) {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => if e.code == EAGAIN { 0 } else { return false },
+    }
+    if sent < data.len { p.legs[i].pending.push_bytes(data[sent..data.len]) }
+    true
+}
+
+fn Pump.flush(mut p: Pump, i: u64) -> bool needs { Sockets } {
+    if p.legs[i].held != 0 { return p.drain(i) }
+    let end = p.legs[i].pending.len()
+    let bytes = p.legs[i].pending.view_range(p.legs[i].sent, end)
+    match try Sockets.send(p.legs[i ^ 1].fd, bytes, 0) {
+        .Ok(n) => p.legs[i].sent += n.to_u64(),
+        .Err(e) => return e.code == EAGAIN,
+    }
+    if p.legs[i].sent == end {
+        p.legs[i].pending.clear()
+        p.legs[i].sent = 0
+    }
+    true
+}
+
+fn Pump.transfer(mut p: Pump, i: u64, pipe: Pipe) -> bool needs { Sockets, std.sys.Net } {
+    let most = std.num.min(p.legs[i].left, MOST_TUNNELLED)
+    let n = match try Sockets.splice(p.legs[i].fd, 0, pipe.into, 0, most, SPLICE_FLAGS) {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => {
+            p.pipes.empty.push(pipe)
+            return e.code == EAGAIN
+        },
+    }
+    if n == 0 {
+        p.pipes.empty.push(pipe)
+        return p.finish(i)
+    }
+    if p.legs[i].left != NEVER { p.legs[i].left -= n }
+    p.legs[i].pipe = .Some(pipe)
+    p.legs[i].held = n
+    p.drain(i)
+}
+
+fn Pump.drain(mut p: Pump, i: u64) -> bool needs { Sockets } {
+    let .Some(pipe) = p.legs[i].pipe else { return false }
+    match try Sockets.splice(pipe.out, 0, p.legs[i ^ 1].fd, 0, p.legs[i].held, SPLICE_FLAGS) {
+        .Ok(n) => p.legs[i].held -= n.to_u64(),
+        .Err(e) => return e.code == EAGAIN,
+    }
+    if p.legs[i].held == 0 {
+        p.pipes.empty.push(pipe)
+        p.legs[i].pipe = .None
+    }
+    true
+}

@@ -1,0 +1,190 @@
+namespace proxy
+
+/// Each side owns a multishot receive and at most one send to the other side.
+/// Keep both descriptors until the last completion in each direction.
+struct Flight {
+    fd: i32 = -1
+    reading: bool = false
+    sending: bool = false
+    eof: bool = false
+    ended: bool = false
+    sent: u64 = 0
+    left: u64 = 0
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct Batch {
+    remote: std.sys.SocketAddr
+    id: u64
+    envelope: Envelope
+    sides: Vec<Flight> = []
+    spare: Vec<u64> = []
+}
+
+fn ring_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    let listener = std.os.from_raw(hub.listener)
+    let opened: Option<std.sys.Uring> = match std.sys.Net.native_fd(listener) {
+        .Some(native) => std.sys.Uring.open(native),
+        .None => .None,
+    }
+    let _ = std.os.into_raw(move listener)
+    let .Some(ring) = move opened else { return }
+    let b = Batch { id, remote, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" } }
+    b.run(hub, mut ring)
+    std.sys.Uring.close(move ring)
+}
+
+fn queue_read(mut ring: std.sys.Uring, raw: i32, tag: u64) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let queued = match std.sys.Net.native_fd(fd) {
+        .Some(native) => if tag == LISTENER { ring.push_accept(native, tag) } else { ring.push_recv_mshot(native, tag) },
+        .None => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    queued
+}
+
+fn Batch.run(mut b: Batch, hub: Hub, mut ring: std.sys.Uring)
+    needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    if !queue_read(mut ring, hub.listener, LISTENER) { return }
+    loop {
+        let rc = ring.submit_and_wait(1)
+        if rc < 0 && rc != -EINTR { return }
+        loop {
+            if ring.sq_pending_count() >= 384 && ring.submit_and_wait(0) < 0 { return }
+            let ev = ring.pop_cqe()
+            if !ev.ok { break }
+            if ev.user_data == WAKE { continue }
+            if ev.user_data == LISTENER {
+                if !queue_read(mut ring, hub.listener, LISTENER) { return }
+                if ev.res < 0 { continue }
+                let i = b.sides.len()
+                if (try b.spare.pop()).ok() is .Some(k) {
+                    i = k
+                } else {
+                    b.sides.push(Flight {})
+                    b.sides.push(Flight {})
+                }
+                b.sides[i].fd = ev.res
+                if !b.arm(mut ring, i) { return }
+                continue
+            }
+            let i = ev.user_data - 2
+            if ev.has_send_buf {
+                if !b.sent(mut ring, i, ev.res) { return }
+            } else {
+                if !b.received(hub, mut ring, i, ev) { return }
+            }
+            if b.sides[i].eof && !b.sides[i].sending && !b.sides[i].ended {
+                let j = i ^ 1
+                if b.sides[j].fd < 0 || b.sides[j].ended {
+                    if b.sides[j].fd >= 0 { close_raw(b.sides[j].fd) }
+                    close_raw(b.sides[i].fd)
+                    b.sides[i] = Flight {}
+                    b.sides[j] = Flight {}
+                    b.spare.push(i & ~1)
+                } else {
+                    let fd = std.os.from_raw(b.sides[j].fd)
+                    std.sys.Net.shutdown_write(fd) ?? ()
+                    let _ = std.os.into_raw(move fd)
+                    b.sides[i].ended = true
+                }
+            }
+        }
+    }
+}
+
+fn Batch.arm(mut b: Batch, mut ring: std.sys.Uring, i: u64) -> bool needs { std.sys.Net } {
+    if b.sides[i].reading || b.sides[i].eof || b.sides[i].waiting.len() >= HIGH_WATER { return true }
+    b.sides[i].reading = queue_read(mut ring, b.sides[i].fd, i + 2)
+    b.sides[i].reading
+}
+
+fn Batch.send(mut b: Batch, mut ring: std.sys.Uring, i: u64, move bytes: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(b.sides[i ^ 1].fd)
+    let queued = match std.sys.Net.native_fd(fd) {
+        .Some(native) => ring.push_send(native, move bytes, b.sides[i].sent, i + 2) is .Queued,
+        .None => false,
+    }
+    let _ = std.os.into_raw(move fd)
+    b.sides[i].sending = queued
+    queued
+}
+
+fn Batch.sent(mut b: Batch, mut ring: std.sys.Uring, i: u64, n: i32) -> bool needs { std.sys.Net } {
+    let data = ring.take_send_buf()
+    if n <= 0 {
+        // A peer may leave with a response in flight. Wake both receives and
+        // keep the pair until the kernel gives the last buffer back.
+        for k in (i & ~1)..(i & ~1) + 2 {
+            let fd = std.os.from_raw(b.sides[k].fd)
+            if std.sys.Net.native_fd(fd) is .Some(native) { ring.shutdown_rdwr(native) }
+            let _ = std.os.into_raw(move fd)
+            b.sides[k].waiting.clear()
+        }
+    } else { b.sides[i].sent += n.to_u64() }
+    if n > 0 && b.sides[i].sent < data.len() { return b.send(mut ring, i, move data) }
+    b.sides[i].sent = 0
+    b.sides[i].sending = false
+    if !b.sides[i].waiting.is_empty() {
+        let more = std.mem.replace(mut b.sides[i].waiting, std.bytes.Bytes.new())
+        if !b.send(mut ring, i, move more) { return false }
+    } else {
+        data.clear()
+        b.sides[i].waiting = move data
+    }
+    b.arm(mut ring, i)
+}
+
+const ENOBUFS: i32 = 105
+const CANCELLED_IO: i32 = 125
+
+fn Batch.received(mut b: Batch, hub: Hub, mut ring: std.sys.Uring, i: u64, ev: std.sys.UringCqe) -> bool
+    needs { std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    b.sides[i].reading = ev.flags & std.sys.URING_CQE_F_MORE != 0
+    let bid = (ev.flags >> 16).to_u16()
+    if ev.res <= 0 {
+        if ev.flags & std.sys.URING_CQE_F_BUFFER != 0 { ring.recycle_buf(bid) }
+        if ev.res == -ENOBUFS || ev.res == -CANCELLED_IO { return b.arm(mut ring, i) }
+        b.sides[i].eof = true
+        return !b.sides[i].reading
+    }
+    if ev.flags & std.sys.URING_CQE_F_BUFFER == 0 { return false }
+    let before = b.sides[i].waiting.len()
+    if b.sides[i].left == 0 {
+        let start = b.sides[i].partial.len()
+        ring.copy_buf_into(bid, ev.res.to_u32(), mut b.sides[i].partial)
+        ring.recycle_buf(bid)
+        let .Some(end) = head_end(b.sides[i].partial.view_of(), start) else {
+            return b.sides[i].partial.len() <= MAX_HEAD && b.arm(mut ring, i)
+        }
+        let j = i ^ 1
+        let token: str = ""
+        if b.sides[j].fd < 0 {
+            let .Some(fresh) = floor_token(hub, b.id) else { return false }
+            token = fresh
+            b.sides[j].fd = floor_dial(b.remote)
+            if b.sides[j].fd < 0 { return false }
+            if !b.arm(mut ring, j) { return false }
+        }
+        let tunnel = if i & 1 != 0 { b.sides[j].left == NEVER } else { b.sides[i].partial.view_of().starts_with("CONNECT ") }
+        let raw = std.mem.replace(mut b.sides[i].partial, std.bytes.Bytes.new())
+        b.sides[i].left = b.envelope.head(raw.view_of(), end, i, tunnel, token, mut b.sides[i].waiting)
+        raw.clear()
+        b.sides[i].partial = move raw
+    } else {
+        ring.copy_buf_into(bid, ev.res.to_u32(), mut b.sides[i].waiting)
+        ring.recycle_buf(bid)
+        if b.sides[i].left < ev.res.to_u64() { return false }
+        if b.sides[i].left != NEVER { b.sides[i].left -= ev.res.to_u64() }
+    }
+    if !b.sides[i].sending {
+        let data = std.mem.replace(mut b.sides[i].waiting, std.bytes.Bytes.new())
+        if !b.send(mut ring, i, move data) { return false }
+    } else if before < HIGH_WATER && b.sides[i].waiting.len() >= HIGH_WATER && b.sides[i].reading {
+        if !ring.push_cancel_recv(i + 2, WAKE) { return false }
+    }
+    b.arm(mut ring, i)
+}
