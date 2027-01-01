@@ -774,6 +774,7 @@ test "bulk data arrives in order before the end of the stream with or without sp
             let _ = read_wire(mut r.client)
             assert (r.client.rx.to_str() ?? "") == "bye"
             assert !r.is_live()
+            assert r.l.pipes.open == 0 && r.l.pipes.empty.is_empty()
             close_wire(far)
             r.end()
         }

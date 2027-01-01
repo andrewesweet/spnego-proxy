@@ -735,6 +735,7 @@ fn Lane.dispatch(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>, now: 
     l.fire_timers(hub, now)
     if hub.lanes > 1 && now >= l.load.since + LOOK { l.share(hub, now, thread_time()) }
     l.free.append_move(std.mem.take(mut l.closed))
+    if l.live == 0 && l.pipes.open > 0 { l.pipes.close() }
     if !l.reports.is_empty() { Log.flush(mut l.reports) }
 }
 
