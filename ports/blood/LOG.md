@@ -2476,3 +2476,35 @@ All six settings completed 700 requests each on 64 connections.
 A separate test learns the two directions and compares the third
 rewritten head with the ordinary relay output. The suite passed
 332 tests with no lint findings.
+
+## Ceiling experiment, 1 January 2027, the cost of opening a tunnel
+
+This second control is for successful CONNECT traffic only, with the
+same private network, numeric loopback peers and disposable KDC. It is
+a relay. In particular it has no queue, no general handling of errors
+and no setup deadline. A dial that is still in progress at the check
+ends that pair. The token source is the same at every level.
+
+| Level | Work added to the previous level |
+| --- | --- |
+| 0 | Start at splice in this executable |
+| 1 | Set the usual keepalive options |
+| 2 | Record the peer and target, count bytes and emit the completion log line |
+| 3 | Use the proxy request and reply parsers and writers, check Via, target form, routing and port |
+| 4 | Split and parse the configured numeric address on every dial and check for completion |
+| 5 | Check the client address, reserve an active place and return it at close |
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.setup.main -o "$out/setup"
+for level in 0 1 2 3 4 5
+do
+    printf '#!/bin/sh\nexport BLOOD_FLOOR_SETUP=%s\nexec "$(dirname "$0")/setup" "$@"\n' "$level" > "$out/setup$level"
+    chmod +x "$out/setup$level"
+done
+```
+
+All six settings completed 150 tunnels each. The four with logging
+wrote 150 complete records apiece with 9,600 bytes in each direction
+across the records. The test with data alongside both heads checks
+separate counts and the contents of the log. Check, lint and 333
+tests passed.

@@ -1,0 +1,25 @@
+namespace proxy
+
+test "tunnel controls carry early data and count the two directions separately" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Capture, Log.Live(false) } {
+        let cfg = test_config("")
+        let request = "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\nabc"
+        let reply = "HTTP/1.1 200 Connection Established\r\n\r\nfive!"
+        let first = head_end(request, 0) ?? 0
+        let last = head_end(reply, 0) ?? 0
+        let a = Account { peer: "client" }
+        let out = std.bytes.Bytes.new()
+        assert a.record(cfg, request, first, 0, "sample", true, mut out)
+        assert !a.opened && a.target == "example.org:443"
+        assert out.to_str()?.ends_with("\r\n\r\nabc")
+        out.clear()
+        assert a.record(cfg, reply, last, 1, "", true, mut out)
+        assert a.opened && out.to_str()?.ends_with("\r\n\r\nfive!")
+        a.count(0, 7)
+        a.count(1, 6)
+        assert a.up == 10 && a.down == 11
+        a.report("via")
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.contains("\"bytes_up\":10") && log.contains("\"bytes_down\":11")
+    }
+}

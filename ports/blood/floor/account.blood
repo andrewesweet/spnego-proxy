@@ -1,0 +1,68 @@
+namespace proxy
+
+/// These controls measure complete, successful CONNECT exchanges in the private relay.
+struct Account {
+    peer: str = ""
+    target: str = ""
+    up: u64 = 0
+    down: u64 = 0
+    opened: bool = false
+}
+
+fn Account.count(mut a: Account, i: u64, n: u64) {
+    if i & 1 == 0 { a.up += n } else { a.down += n }
+}
+
+fn Account.report(a: Account, server: str) needs { Log } {
+    Log.event(.Info, "tunnel closed", [
+        attr("client_addr", a.peer), attr("target", a.target), attr("reason", "completed")
+        Attr { key: "bytes_up", value: .Number(a.up) }
+        Attr { key: "bytes_down", value: .Number(a.down) }
+        attr("upstream_addr", server)
+    ])
+}
+
+fn Account.record(mut a: Account, cfg: Config, raw: [u8], end: u64, i: u64, token: str, parse: bool, mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Clock } {
+    a.count(i, raw.len - end)
+    if i & 1 != 0 {
+        if parse {
+            let .Ok(head) = try Head.response(raw[0..end]) else { return false }
+            if head.status < 200 || head.status >= 300 { return false }
+            write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut out)
+        }
+        a.opened = true
+    } else if parse {
+        let .Ok(r) = try read_request(raw[0..end]) else { return false }
+        if !(r.target.form is .Authority) || r.head.passed_through(cfg.pseudonym) { return false }
+        let .Some(hp) = split_host_port(r.target.host) else { return false }
+        if parse_port(hp.port) is .None || !port_allowed(hp.port, cfg.connect_ports) || cfg.noproxy.matched(r.target.host) is .Some(_) {
+            return false
+        }
+        a.target = r.target.host.clone()
+        let _ = write_request(mut r.head, r.target, Onward {
+            pseudonym: cfg.pseudonym.clone(), direct: false, token: token.clone(), framing: r.framing, close: false
+        }, mut out)
+    } else {
+        let prefix = "CONNECT "
+        let stop = std.bytes.find_byte(raw, prefix.len(), end, ' ')
+        a.target = std.bytes.to_str(raw[prefix.len()..stop]) ?? ""
+    }
+    if parse { out.push_bytes(raw[end..raw.len]) }
+    true
+}
+
+fn parsed_dial(server: str) -> i32 needs { std.sys.Net, Sockets } {
+    let .Some(hp) = split_host_port(server) else { return -1 }
+    let .Some(port) = parse_port(hp.port) else { return -1 }
+    let .Ok(ip) = try std.sys.IpAddr.parse(hp.host) else { return -1 }
+    let fd = floor_dial(std.sys.SocketAddr.from_ip(ip, port))
+    if fd >= 0 {
+        let one = Polled { fd, wants: POLLOUT }
+        if (Sockets.poll(mut one, 1, 0) ?? -1) != 1 || one.seen != POLLOUT {
+            close_raw(fd)
+            return -1
+        }
+    }
+    fd
+}

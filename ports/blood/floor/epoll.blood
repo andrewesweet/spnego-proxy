@@ -41,6 +41,8 @@ struct Leg {
 fn Leg.blocked(s: Leg) -> bool { s.held != 0 || !s.pending.is_empty() }
 
 struct Pump {
+    setup: u8 = 0
+    accounts: Vec<Account> = []
     id: u64
     remote: std.sys.SocketAddr
     mode: Transport
@@ -62,11 +64,11 @@ struct Pump {
     timers: std.BinaryHeap<std.Reverse<StepDue>>
 }
 
-fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport, level: u8)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport, level: u8, setup: u8)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc, Log } {
     let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
     let p = Pump {
-        id, remote, mode, poller, level, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
+        id, remote, mode, poller, level, setup, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
         keepalive: if level >= 1 { hub.config.keepalive } else { 0 }
         pipes: Pipes { empty: [], open: 0, large: large_pipes(id, hub.lanes) }
         input: if level >= 2 { std.bytes.Bytes.zeroed(READ_SIZE) } else { std.bytes.Bytes.with_capacity(READ_SIZE) }
@@ -77,7 +79,7 @@ fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport, le
 }
 
 fn Pump.run(mut p: Pump, hub: Hub)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } fails { std.sys.IoError } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc, Log } fails { std.sys.IoError } {
     std.sys.Poll.register(mut p.poller, hub.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let ready: Vec<std.sys.PollEvent> = []
     let backoff = Backoff {}
@@ -103,13 +105,17 @@ fn Pump.run(mut p: Pump, hub: Hub)
                 let i = ev.token.raw - 2
                 if passes == 2 && i & 1 != first ^ pass { continue }
                 if p.legs[i].fd < 0 { continue }
-                if ev.error || !p.event(hub, i, ev) { p.release(i & ~1) }
+                if ev.error || !p.event(hub, i, ev) { p.release(hub, i & ~1) }
             }
         }
         first ^= 1
-        if p.level >= 5 { p.fire(p.now) }
+        if p.level >= 5 { p.fire(hub, p.now) }
         // Only now may an index from this batch name another pair.
-        if accept && backoff.accept(hub.listener, p.keepalive, std.sys.Clock.now()) is .Client { fd, .. } {
+        if accept && backoff.accept(hub.listener, p.keepalive, std.sys.Clock.now()) is .Client { fd, peer } {
+            if p.setup >= 5 && (!hub.config.allowed.allows(peer.ip()) || !reserve(hub.active, hub.config.max_conns)) {
+                close_raw(fd)
+                continue
+            }
             let i = p.legs.len()
             if (try p.spare.pop()).ok() is .Some(k) {
                 i = k
@@ -118,16 +124,19 @@ fn Pump.run(mut p: Pump, hub: Hub)
                 p.legs.push(Leg {})
                 if p.level >= 4 { p.repeats.push(Repeat {}); p.repeats.push(Repeat {}) }
                 if p.level >= 5 { p.alarms.push(Alarm {}) }
+                if p.setup >= 2 { p.accounts.push(Account {}) }
             }
             p.legs[i].fd = fd
-            if p.mode == .Deferred && !p.read(hub, i) { p.release(i); continue }
-            if !p.watch(i) { p.release(i) }
-            else if p.mode == .Deferred && !p.watch(i + 1) { p.release(i) }
+            if p.setup >= 2 { p.accounts[i / 2].peer = peer.text() }
+            if p.mode == .Deferred && !p.read(hub, i) { p.release(hub, i); continue }
+            if !p.watch(i) { p.release(hub, i) }
+            else if p.mode == .Deferred && !p.watch(i + 1) { p.release(hub, i) }
         }
     }
 }
 
-fn Pump.release(mut p: Pump, pair: u64) needs { std.sys.Net } {
+fn Pump.release(mut p: Pump, hub: Hub, pair: u64) needs { std.sys.Net, Log } {
+    let completed = p.legs[pair].eof && p.legs[pair + 1].eof
     for k in pair..pair + 2 {
         if p.legs[k].fd >= 0 { close_raw(p.legs[k].fd) }
         if p.legs[k].pipe is .Some(ends) {
@@ -138,6 +147,11 @@ fn Pump.release(mut p: Pump, pair: u64) needs { std.sys.Net } {
         if p.level >= 4 { p.repeats[k] = Repeat {} }
     }
     if p.level >= 5 { p.alarms[pair / 2] = Alarm {} }
+    if p.setup >= 2 {
+        let a = std.mem.replace(mut p.accounts[pair / 2], Account {})
+        if completed && a.opened { a.report(hub.config.upstream) }
+        if p.setup >= 5 { let _ = hub.active.fetch_sub(1, .SeqCst) }
+    }
     p.spare.push(pair)
 }
 
@@ -184,6 +198,7 @@ fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.sys.Poll, Sockets, std.s
     let j = i ^ 1
     if p.legs[j].fd < 0 { return false }
     if p.legs[j].eof {
+        p.legs[i].eof = true
         if p.mode == .Recycle && i & 1 != 0 && p.available < 0 { p.retrieve(i) }
         return false
     }
@@ -291,7 +306,7 @@ fn Pump.after_send(mut p: Pump, hub: Hub, i: u64, now: u64, tunnel: bool) {
     p.arm(pair, due)
 }
 
-fn Pump.fire(mut p: Pump, now: u64) needs { std.sys.Net } {
+fn Pump.fire(mut p: Pump, hub: Hub, now: u64) needs { std.sys.Net, Log } {
     if p.level < 5 { return }
     while p.timers.peek_cloned() is .Some(top) && top.value.at <= now {
         let _ = p.timers.pop()
@@ -307,7 +322,7 @@ fn Pump.fire(mut p: Pump, now: u64) needs { std.sys.Net } {
             continue
         }
         p.alarms[pair / 2].deadline = NEVER
-        p.release(pair)
+        p.release(hub, pair)
     }
 }
 
@@ -347,6 +362,7 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
     let j = i ^ 1
     if n == most { p.legs[i].level = true }
     if left != 0 {
+        if left == NEVER && p.setup >= 2 { p.accounts[i / 2].count(i, n) }
         if left != NEVER { p.legs[i].left -= n }
         p.legs[i].bulk = n >= HEAD_READ
         if p.legs[i].bulk { p.legs[i].level = true }
@@ -397,14 +413,18 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
         if p.legs[j].fd < 0 {
             let .Some(fresh) = floor_token(hub, p.id) else { return false }
             token = fresh
-            p.legs[j].fd = p.dial()
+            p.legs[j].fd = if p.setup >= 4 { parsed_dial(hub.config.upstream) } else { p.dial() }
             if p.legs[j].fd < 0 { return false }
             if p.keepalive != 0 { set_keepalive(p.legs[j].fd, p.keepalive) }
             if p.mode == .Delay {
                 let _ = Sockets.set_int(p.legs[j].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
             }
         }
-        p.legs[i].left = p.envelope.head(raw, end, i, tunnel, token, mut p.output)
+        if p.setup >= 2 && tunnel {
+            if !p.accounts[i / 2].record(hub.config, raw, end, i, token, p.setup >= 3, mut p.output) { return false }
+        }
+        if p.setup >= 3 && tunnel { p.legs[i].left = NEVER }
+        else { p.legs[i].left = p.envelope.head(raw, end, i, tunnel, token, mut p.output) }
         if p.level >= 4 && !tunnel {
             let out_head = p.output.len() - (used - end)
             let went = p.output.view_range(0, out_head)
@@ -471,6 +491,7 @@ fn Pump.transfer(mut p: Pump, i: u64, pipe: Pipe) -> bool needs { std.sys.Poll, 
         return p.finish(i)
     }
     if p.legs[i].left != NEVER { p.legs[i].left -= n }
+    if p.setup >= 2 { p.accounts[i / 2].count(i, n) }
     p.legs[i].pipe = .Some(pipe)
     p.legs[i].held = n
     p.drain(i)

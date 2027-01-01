@@ -9,24 +9,24 @@ const TCP_DEFER_ACCEPT: i32 = 9
 
 pub fn floor_main(mode: Transport) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
-    floor_start(mode, 0)
+    floor_start(mode, 0, 0)
 }
 
 pub fn floor_steps_main(level: u8) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
-    floor_start(.Splice, if level <= 5 { level } else { 0 })
+    floor_start(.Splice, if level <= 5 { level } else { 0 }, 0)
 }
 
-fn floor_start(mode: Transport, level: u8) -> u8
+fn floor_start(mode: Transport, level: u8, setup: u8) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let .Ok(opts) = try Options.parse(std.os.args()) else { return 2 }
     let .Ok(local) = try std.sys.SocketAddr.parse(opts.addr) else { return 2 }
     let .Ok(remote) = try std.sys.SocketAddr.parse(opts.proxy) else { return 2 }
     if local.ip().text() != "127.0.0.1" || remote.ip().text() != "127.0.0.1" || opts.upstream_tls { return 2 }
-    floor_run(opts, remote, mode, level)
+    floor_run(opts, remote, mode, level, setup)
 }
 
-fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport, level: u8) -> u8
+fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport, level: u8, setup: u8) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
     let .Ok(guard) = try open_source(opts) else { return 1 }
     let .Ok(config) = try build_config(opts) else { return 1 }
@@ -60,7 +60,7 @@ fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport, level: 
         for id in 0..hub.lanes {
             tasks.push_linear(fork {
                 provide { Kdc.Mit(principal, spn) } {
-                    if mode == .Ring { ring_loop(hub, id, remote) } else { floor_loop(hub, id, remote, mode, level) }
+                    if mode == .Ring { ring_loop(hub, id, remote) } else { floor_loop(hub, id, remote, mode, level, setup) }
                     std.os.exit(1)
                 }
             })
@@ -138,4 +138,9 @@ fn floor_dial(remote: std.sys.SocketAddr) -> i32 needs { std.sys.Net, Sockets } 
     }
     send_at_once(raw)
     raw
+}
+
+pub fn floor_setup_main(level: u8) -> u8
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    floor_start(.Splice, if level > 0 { 1 } else { 0 }, level)
 }
