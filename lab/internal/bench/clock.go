@@ -83,12 +83,9 @@ func watchClocks(cpus []int) (stop func() (gaps []clockGap, ok bool)) {
 func ms(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
 func stayOn(cpu int) error {
-	var mask [1024 / 64]uint64
-	if cpu < 0 || cpu >= len(mask)*64 {
-		return fmt.Errorf("no CPU %d", cpu)
-	}
+	mask := make([]uint64, cpu/64+1)
 	mask[cpu/64] = 1 << (cpu % 64)
-	if _, _, e := syscall.RawSyscall(syscall.SYS_SCHED_SETAFFINITY, 0, unsafe.Sizeof(mask), uintptr(unsafe.Pointer(&mask))); e != 0 {
+	if _, _, e := syscall.RawSyscall(syscall.SYS_SCHED_SETAFFINITY, 0, uintptr(8*len(mask)), uintptr(unsafe.Pointer(&mask[0]))); e != 0 {
 		return e
 	}
 	return nil

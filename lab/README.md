@@ -196,7 +196,7 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   of whole runs would need 1,000 to 2,000 blocks to show a difference of 20 %.
 - **Compare the tail with `steady_p99_ms`.** The lab takes the percentiles of each 250 ms of a run and then their median, so a pause does not
   move them. The report gives the ratio of each pair with an interval, without a winner. S2light has only 150 tunnels in each piece,
-  so its steady p99 is the second slowest of them.
+  so the p99 of a piece is about its second slowest answer.
 - **The pauses have a table of their own.** It counts the pieces with an answer slower than 20 ms, and in how many of them a clock stood still
   too. For that a thread on each CPU of the proxy and of the lab sleeps for 2 ms again and again and notes when it wakes 5 ms or more
   too late. If no clock stood still, look at the proxy. Each row has the pieces in `latency_windows` and the clocks in `clock_gaps`.
@@ -219,7 +219,7 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
 - **S4down, S4up, S4both** do the same with 16 tunnels. In S4both each tunnel carries data both ways at once. Every MiB starts with
   a tag that names its flow and its place, and a last tag gives the length. The receiver checks the tags, and the kernel drops the bytes
   between them without a copy. So a lost, repeated or moved byte is found, and a changed one between two tags is not. The plain S4 has
-  no tags and checks each byte.
+  tags too, and there the receiver checks each byte.
   The clock stops when the last tag has arrived, so data in buffers does not count as moved.
 - All six judge `gib_per_s`, both directions together, on one core and on two. S3both and S4both also show each direction.
 - **S1bulk** is S1light with 4 tunnels beside it that download as fast as they can. It judges the latency of the small requests and

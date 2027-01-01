@@ -2,6 +2,7 @@ package bench
 
 import (
 	"math"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -59,14 +60,20 @@ func TestOldRowsHaveNoPauses(t *testing.T) {
 }
 
 func TestClockNeedsItsCPU(t *testing.T) {
-	online, err := onlineCPUs()
+	status, err := os.ReadFile("/proc/self/status")
 	if err != nil {
 		t.Skip(err)
 	}
-	stop := watchClocks(online[:1])
+	_, list, _ := strings.Cut(string(status), "Cpus_allowed_list:")
+	list, _, _ = strings.Cut(list, "\n")
+	allowed, err := parseCPUs(strings.TrimSpace(list))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := watchClocks(allowed[:1])
 	time.Sleep(50 * time.Millisecond)
 	if _, ok := stop(); !ok {
-		t.Error("no clock on the first CPU")
+		t.Error("no clock on a CPU of this process")
 	}
 	stop = watchClocks([]int{1 << 20})
 	if _, ok := stop(); ok {

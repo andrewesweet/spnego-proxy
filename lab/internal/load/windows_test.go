@@ -31,3 +31,15 @@ func TestOnePauseStaysInItsWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestLimitsAreExact(t *testing.T) {
+	w := newWindows(TailWindow)
+	w.base = time.Now()
+	for _, limit := range []time.Duration{5 * time.Millisecond, 20 * time.Millisecond} {
+		w.add(w.base, limit)
+		w.add(w.base, limit+1)
+	}
+	if got := w.summary()[0]; got.Over5 != 3 || got.Over20 != 1 {
+		t.Errorf("over 5 ms: %d, over 20 ms: %d", got.Over5, got.Over20)
+	}
+}
