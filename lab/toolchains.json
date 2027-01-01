@@ -30,6 +30,16 @@
     "want": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)"
   },
   {
+    "name": "blood",
+    "version": "0.0.30",
+    "clang": 20,
+    "env": {
+      "BLOOD_TOOLCHAIN": "0.0.30"
+    },
+    "run": "blood --version",
+    "want": "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)"
+  },
+  {
     "name": "goose",
     "clang": 20,
     "cc": "/usr/bin/clang-20",
