@@ -2463,3 +2463,28 @@ Build as for whole. The profile uses the same six loads with full LTO.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, a blocked download
+
+The first version still copied the rest of a blocked write out of
+the pipe at the end of the turn. Keep it there only in the middle
+of a plain download with the limit in force. The client socket must have
+accepted bytes of the final reply. There must be nothing
+before the pipe in the output buffer. While the pipe has bytes the
+worker watches for room at the client. It cannot read another part
+from the server. Uploads and the end of the body take the old route.
+No extra pipes are allowed. A busy pool makes other transfers copy.
+
+The full socket test checks that bytes stay in the pipe, then sends
+another request. The limit comes off, the pipe empties and the first
+body arrives in order. The old code failed the first check. The kernel
+might take the rest at once when the limit comes off. A session test
+therefore checks the decision separately. Ignoring the end of pacing
+failed that test. The tests also cover the beginning and end of the
+body. All 335 tests and nine KDC tests passed.
+
+A first trial on the VPS kept the pipe whenever the limit applied and
+more plain bytes were due. At 3,000 requests/s beside 64 slow readers
+it peaked at 21.6 and 21.1 MiB against 23.4 and 23.6 in the first
+version. The relay took 17.5 and 17.4. The extra checks on the final
+reply and the output buffer came after that trial. Build as above.

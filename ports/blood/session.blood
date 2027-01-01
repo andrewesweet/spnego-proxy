@@ -377,6 +377,13 @@ fn Session.client_may_send(s: Session) -> bool {
     s.client.nagged || !s.client.rx.is_empty() || !s.work[0].upload.done
 }
 
+/// Leave only the middle of a committed download in the pipe. A new
+/// request or the end of pacing returns it before more bytes can follow.
+fn Session.keeps_pipe(s: Session) -> bool {
+    s.client.piped > 0 && s.client.tx.is_empty() && s.is_paced() &&
+        s.client.passed > s.work[0].final_start && s.plain_down() > 0
+}
+
 fn Session.client_has_room(s: Session) -> bool {
     s.client.has_room() && (!s.is_paced() || s.client.waiting() < s.work[0].room)
 }

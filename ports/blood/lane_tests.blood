@@ -1579,6 +1579,21 @@ test "a full client socket does not grow the room of a slow reader" {
         assert unsent_limit(fd) == FIRST_ROOM
         assert is_held(r.l.slots[1].session.server.fd)
         assert r.l.slots[1].session.client.passed > FIRST_ROOM
+        assert r.l.pipes.refused || r.l.slots[1].session.client.piped > 0
+        say(mut client, GET_ONE)
+        for _ in 0..RIG_TURNS {
+            r.soon()
+            if !r.l.slots[1].session.is_paced() { break }
+        }
+        assert !r.l.slots[1].session.is_paced() && r.l.slots[1].session.client.piped == 0
+        for _ in 0..20_000 {
+            if client.rx.len() > 600_000 { break }
+            let _ = flush(mut far)
+            r.soon()
+            let _ = read_wire(mut client)
+        }
+        let start = head_end(client.rx.view_of(), 0) ?? 0
+        assert client.rx.view_range(start, client.rx.len()) == pattern(600_000).view_of()
         close_wire(client)
         close_wire(far)
         r.end()

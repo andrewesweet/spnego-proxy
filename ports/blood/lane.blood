@@ -1156,7 +1156,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             if !asked && !up && !down { break }
         } else {
             let up_held = unpipe(mut l.slots[i].session.server)
-            let down_held = unpipe(mut l.slots[i].session.client)
+            let down_held = !l.slots[i].session.keeps_pipe() && unpipe(mut l.slots[i].session.client)
             if !asked && !up_held && !down_held && (!(up || down) || l.slots[i].session.is_settled()) { break }
         }
     }
