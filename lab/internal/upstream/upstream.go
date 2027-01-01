@@ -455,6 +455,8 @@ func (s *Server) handle(c net.Conn) {
 			switch host {
 			case "bulk":
 				s.spliceEcho(c, br)
+			case "flow-down", "flow-up", "flow-both":
+				s.tunnelFlow(c, br, host)
 			case "sink":
 				s.tunnelSink(br, ioBuf)
 			case "source":

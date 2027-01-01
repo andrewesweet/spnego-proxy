@@ -172,7 +172,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		if sc == "S7" {
 			renderS7Steps(&b, opts, rows)
 		}
-		if sc == "S3" || sc == "S4" {
+		if sc == "S3" || sc == "S4" || isDataRate(sc) {
 			renderShares(&b, sc, opts, rows)
 		}
 

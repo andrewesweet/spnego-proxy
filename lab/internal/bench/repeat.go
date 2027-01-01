@@ -11,7 +11,7 @@ const (
 	maxRunRepeats   = 2
 )
 
-var repeatedScenarios = []string{"S1", "S2", "S6", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high"}
+var repeatedScenarios = []string{"S1", "S2", "S6", "S1bulk", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high"}
 
 // otherLoad is all that may decide whether a run is repeated. A result must never get in here.
 type otherLoad struct {

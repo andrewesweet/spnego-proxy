@@ -22,6 +22,7 @@ var scenarioMetrics = map[string][]string{
 	"S1":      {"cpu_per_1k", "p50_ms", "p99_ms"},
 	"S1max":   {"throughput_rps"},
 	"S1wrk":   {"throughput_rps"},
+	"S1bulk":  {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
 	"S2":      {"cpu_ms_per_tunnel", "p50_ms", "p99_ms"},
 	"S2max":   {"tunnels_per_s"},
 	"S1light": {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
@@ -32,7 +33,13 @@ var scenarioMetrics = map[string][]string{
 	"S2mid":   {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
 	"S2high":  {"p50_ms", "p99_ms", "p999_ms", "p99_minus_p50_ms"},
 	"S3":      {"download_cpu_sec_per_gib", "upload_cpu_sec_per_gib"},
+	"S3down":  {"gib_per_s"},
+	"S3up":    {"gib_per_s"},
+	"S3both":  {"gib_per_s"},
 	"S4":      {"cpu_sec_per_gib", "gib_per_s"},
+	"S4down":  {"gib_per_s"},
+	"S4up":    {"gib_per_s"},
+	"S4both":  {"gib_per_s"},
 	"S5":      {"idle_cgroup_mib", "active_cgroup_mib"},
 	"S5burst": {"last_open_ms", "open_p99_ms", "listen_overflows"},
 	"S6":      {"p99_ms"},
@@ -53,7 +60,14 @@ var diagnosticMetrics = map[string][]string{
 	"S2mid":   {"p90_ms", "max_ms"},
 	"S2high":  {"p90_ms", "max_ms"},
 	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
+	"S1bulk":  {"p90_ms", "max_ms", "lab_p50_ms", "lab_p99_ms", "lab_p999_ms", "bulk_gib_per_s"},
+	"S3down":  {"cpu_sec_per_gib"},
+	"S3up":    {"cpu_sec_per_gib"},
+	"S3both":  {"down_gib_per_s", "up_gib_per_s", "cpu_sec_per_gib"},
 	"S4":      {transferSeconds, "lab_cpu_sec_per_gib"},
+	"S4down":  {"cpu_sec_per_gib"},
+	"S4up":    {"cpu_sec_per_gib"},
+	"S4both":  {"down_gib_per_s", "up_gib_per_s", "cpu_sec_per_gib"},
 	"S5":      {"idle_pss_mib", "active_pss_mib", "baseline_pss_mib", "idle_rss_mib", "active_rss_mib", "after_pss_mib", "pss_bytes_per_tunnel", "cgroup_bytes_per_tunnel", "threads", "echo_p50_ms", "echo_p99_ms"},
 	"S5burst": {"open_p50_ms"},
 	"S6":      {"proxy_peak_mib"},
@@ -64,8 +78,9 @@ var diagnosticMetrics = map[string][]string{
 const transferSeconds = "transfer_s"
 
 var pairedDiagnostics = map[string][]string{
-	"S4": {transferSeconds},
-	"S5": {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
+	"S1bulk": {"bulk_gib_per_s"},
+	"S4":     {transferSeconds},
+	"S5":     {"idle_pss_mib", "active_pss_mib", "echo_p50_ms"},
 }
 
 var (
@@ -103,7 +118,7 @@ func reportMetrics(scenario string, budget int) []string {
 
 func higherBetterMetric(metric string) bool {
 	switch metric {
-	case "throughput_rps", "tunnels_per_s", "gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_2x_share", "goodput_0.5x_rps":
+	case "throughput_rps", "tunnels_per_s", "gib_per_s", "bulk_gib_per_s", "down_gib_per_s", "up_gib_per_s", "download_gib_per_s", "upload_gib_per_s", "goodput_2x", "goodput_2x_share", "goodput_0.5x_rps":
 		return true
 	default:
 		return false
@@ -271,19 +286,25 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 		upstreamdBin: opts.UpstreamdBin,
 		wrkScript:    wrkFile,
 	}
-	up, err := startUpstreamd(ctx, opts.UpstreamdBin, cpus.upstream)
-	if err != nil {
-		return nil, err
-	}
-	r.up = up
-	defer func() { _ = up.stop() }()
-	if cpus.bulkUpstream != cpus.upstream && slices.Contains(opts.Scenarios, "S4") {
-		r.upBulk, err = startUpstreamd(ctx, opts.UpstreamdBin, cpus.bulkUpstream)
+	r.upstreams = map[string]*upstreamProc{}
+	for _, sc := range append([]string{""}, opts.Scenarios...) {
+		key, list := upstreamFor(cpus, sc)
+		if r.upstreams[key] != nil {
+			continue
+		}
+		var environ []string
+		if sc == "S1bulk" {
+			environ = []string{fmt.Sprintf("GOMAXPROCS=%d", besideProcs)}
+		}
+		up, err := startUpstreamd(ctx, opts.UpstreamdBin, list, environ...)
 		if err != nil {
 			return nil, err
 		}
-		defer func() { _ = r.upBulk.stop() }()
+		defer func() { _ = up.stop() }()
+		r.upstreams[key] = up
 	}
+	key, _ := upstreamFor(cpus, "")
+	r.up = r.upstreams[key]
 	kdc, err := env.StartKDC(ctx)
 	if err != nil {
 		return nil, err
@@ -530,6 +551,8 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	winStart := time.Now()
 	before := sampleOtherCPU()
 	r.genCPUList, r.upCPUList = "", ""
+	key, _ := upstreamFor(r.cpus, sc)
+	r.scenario, r.up = sc, r.upstreams[key]
 	restore, err := widenPorts(sc)
 	if err != nil {
 		row = r.initRow(sc, block, pos, c, opts.Budget, mask)
@@ -557,12 +580,12 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 		row = r.runTunnels(ctx, sc, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
 		row.Rate = rate
 	case "S4":
-		all := r.up
-		if r.upBulk != nil {
-			r.up = r.upBulk
-		}
 		row = r.runS4(ctx, c, opts.Budget, mask, block, pos)
-		r.up = all
+	case "S1bulk":
+		row = r.runRequests(ctx, sc, c, opts.Budget, mask, rate, opts.FixedRunDuration, block, pos)
+		row.Rate = rate
+	case "S3down", "S3up", "S3both", "S4down", "S4up", "S4both":
+		row = r.runData(ctx, sc, c, opts, mask, block, pos)
 	case "S3":
 		row = r.runS3(ctx, c, opts, mask, block, pos)
 	case "S5":

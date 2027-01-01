@@ -18,7 +18,8 @@ func Direct() Contestant { return Contestant{Name: DirectName} }
 
 func (c Contestant) direct() bool { return c.Name == DirectName }
 
-var directScenarios = []string{"S1", "S1max", "S2", "S2max", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high"}
+var directScenarios = []string{"S1", "S1max", "S2", "S2max", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high",
+	"S3down", "S3up", "S3both", "S4down", "S4up", "S4both"}
 
 func (o *Options) proxies() []Contestant {
 	return slices.DeleteFunc(slices.Clone(o.Contestants), Contestant.direct)
@@ -38,7 +39,7 @@ type loadLevel struct {
 
 var loadLevels = map[string]loadLevel{
 	"S1light": {"S1", 0}, "S1mid": {"S1", 1}, "S1high": {"S1", 2},
-	"S2light": {"S2", 0}, "S2mid": {"S2", 1}, "S2high": {"S2", 2},
+	"S1bulk": {"S1", 0}, "S2light": {"S2", 0}, "S2mid": {"S2", 1}, "S2high": {"S2", 2},
 }
 
 func isLoadLevel(scenario string) bool { return loadLevels[scenario].of != "" }
@@ -206,24 +207,60 @@ func renderLatency(b *strings.Builder, sc string, opts Options, rows []Row) {
 	b.WriteString("\n")
 }
 
-// renderCeiling shows how near each program comes to what generator and upstream reach alone.
+// proxyIsLimit is the share of its CPUs from which on the proxy itself holds the rate back.
+const proxyIsLimit = 0.95
+
+var saturated = map[string]string{"S1max": "throughput_rps", "S2max": "tunnels_per_s", "S3down": "gib_per_s", "S3up": "gib_per_s",
+	"S3both": "gib_per_s", "S4down": "gib_per_s", "S4up": "gib_per_s", "S4both": "gib_per_s"}
+
+// renderCeiling says for each program whether the proxy or the lab was the limit.
 func renderCeiling(b *strings.Builder, sc string, opts Options, rows []Row) {
-	metric := map[string]string{"S1max": "throughput_rps", "S2max": "tunnels_per_s"}[sc]
-	rates := map[string][]float64{}
-	for _, row := range rows {
-		if v, ok := row.Metrics[metric]; ok && row.Scenario == sc && row.Valid && !row.Discarded {
-			rates[row.Contestant] = append(rates[row.Contestant], v)
-		}
-	}
-	if metric == "" || len(rates[DirectName]) == 0 {
+	metric := saturated[sc]
+	if metric == "" {
 		return
 	}
-	lab, _, _ := medianValues(rates[DirectName])
-	fmt.Fprintf(b, "### %s, as a share of the lab's own limit\n\nWithout a proxy, generator and upstream reach %.0f/s together. A program near that is held back by the lab.\n\n| Program | Share |\n|---|---:|\n", sc, lab)
-	for _, c := range opts.proxies() {
-		if v, _, _ := medianValues(rates[c.Name]); len(rates[c.Name]) > 0 {
-			fmt.Fprintf(b, "| %s | %.0f%% |\n", c.Name, 100*v/lab)
+	type seen struct{ rate, proxy, generator, upstream []float64 }
+	programs := map[string]*seen{}
+	for _, row := range rows {
+		if row.Scenario != sc || !row.Valid || row.Discarded {
+			continue
 		}
+		s := programs[row.Contestant]
+		if s == nil {
+			s = &seen{}
+			programs[row.Contestant] = s
+		}
+		if v, ok := row.Metrics[metric]; ok {
+			s.rate = append(s.rate, v)
+		}
+		s.proxy = append(s.proxy, row.ProxyCPUShare)
+		s.generator = append(s.generator, row.GenCPUShare)
+		s.upstream = append(s.upstream, row.UpstreamShare)
+	}
+	alone := 0.0
+	if s := programs[DirectName]; s != nil && len(s.rate) > 0 {
+		alone, _, _ = medianValues(s.rate)
+	}
+	fmt.Fprintf(b, "### %s, who was the limit\n\nMedian share of the CPUs that each side may use. A proxy that is busy for %.0f%% or more is the limit itself. ", sc, 100*proxyIsLimit)
+	b.WriteString("One that is less busy waited for the lab or for something else, and its rate is not its ceiling.\n\n")
+	b.WriteString("| Program | Rate as a share of `direct` | Proxy | Generator | Upstream | Limit |\n|---|---:|---:|---:|---:|---|\n")
+	for _, c := range opts.runners(sc) {
+		s := programs[c.Name]
+		if s == nil {
+			continue
+		}
+		part, limit := "-", "not the proxy"
+		if alone > 0 && len(s.rate) > 0 {
+			rate, _, _ := medianValues(s.rate)
+			part = fmt.Sprintf("%.0f%%", 100*rate/alone)
+		}
+		proxy, _, _ := medianValues(s.proxy)
+		if proxy >= proxyIsLimit {
+			limit = "the proxy"
+		}
+		generator, _, _ := medianValues(s.generator)
+		upstream, _, _ := medianValues(s.upstream)
+		fmt.Fprintf(b, "| %s | %s | %.0f%% | %.0f%% | %.0f%% | %s |\n", c.Name, part, 100*proxy, 100*generator, 100*upstream, limit)
 	}
 	b.WriteString("\n")
 }

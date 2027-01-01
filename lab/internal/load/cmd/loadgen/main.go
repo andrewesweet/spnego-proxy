@@ -31,7 +31,7 @@ func main() {
 	var lead time.Duration
 	var maxLateness time.Duration
 
-	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S5burst|S6|S7")
+	flag.StringVar(&mode, "mode", "S1", "S1|S2|S3|S4|S5|S5burst|S6|S7|flow|S1bulk")
 	flag.StringVar(&cfg.Target, "target", "", "proxy or upstream host:port")
 	flag.StringVar(&cfg.Host, "host", "any", "absolute-form Host authority for S1")
 	flag.StringVar(&cfg.ConnectHost, "connect-host", "echo:443", "CONNECT authority")
@@ -50,13 +50,15 @@ func main() {
 	flag.DurationVar(&maxLateness, "max-lateness", 0, "skip slots later than this (0 keeps them)")
 	flag.IntVar(&gcPercent, "gc", -1, "GOGC for the generator (-1 disables GC so pauses cannot reach p99)")
 	flag.IntVar(&gomaxprocs, "gomaxprocs", 4, "GOMAXPROCS for the generator")
-	flag.IntVar(&cfg.Tunnels, "tunnels", 0, "bulk tunnel count (S4)")
+	flag.IntVar(&cfg.Tunnels, "tunnels", 0, "bulk tunnel count (S4, flow, S1bulk)")
 	flag.Int64Var(&cfg.Bytes, "bytes", 0, "total payload bytes per direction (S4)")
 	flag.IntVar(&cfg.Chunk, "chunk", 0, "bulk chunk bytes (S4)")
 	flag.IntVar(&cfg.IdleTunnels, "idle", 0, "idle tunnel count (S5)")
 	flag.DurationVar(&hold, "hold", time.Second, "idle hold duration (S5)")
 	flag.IntVar(&cfg.ProbeSize, "probe", 0, "idle probe payload bytes (S5)")
-	flag.BoolVar(&cfg.Upload, "upload", false, "S3 direction: upload instead of download")
+	flag.StringVar(&cfg.Beside, "beside", "", "host:port of the upstream, which S1bulk also asks without the proxy")
+	flag.BoolVar(&cfg.Upload, "upload", false, "direction of S3 and flow: upload instead of download")
+	flag.BoolVar(&cfg.Both, "both", false, "directions of S3 and flow: half of the connections of S3 upload, and each tunnel of flow carries both")
 	flag.IntVar(&cfg.SlowReaders, "slow-readers", 0, "slow readers beside S1 load (S6)")
 	flag.IntVar(&cfg.SlowRate, "slow-rate", 0, "bytes per second per slow reader (S6)")
 	flag.IntVar(&cfg.SlowBody, "slow-body", 0, "streamed body bytes per slow reader (S6)")
