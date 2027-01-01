@@ -2439,3 +2439,27 @@ counts when the compiler changes the boundaries of functions.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
 ```
+
+## Ceiling experiment, 1 January 2027, one wake-up for a place
+
+The heap wakes a worker to check a slot. The session that occupies
+it now supplies the deadline. Keep the earliest wake-up with the slot
+across a close or a move. A session arriving from another worker takes
+the wake-up here. If its deadline is earlier, insert that time. When
+the wake-up comes, clear it even if the slot is empty. A live session
+gets its own deadline checked and another wake-up if it needs one.
+
+An earlier deadline can leave an entry behind. At more than twice the
+number of slots plus 64 entries, build the heap again from the times
+in the slots. The bound depends on the most places in use together.
+
+The new test reused one place 10,000 times. Before the change the heap
+grew from two entries to 10,002. Now it stays at two. It checks expiry
+between owners and 1,999 moves to earlier deadlines. Skipping the
+empty slot before clearing its time failed the expiry check.
+
+Build as for whole. The profile uses the same six loads with full LTO.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```

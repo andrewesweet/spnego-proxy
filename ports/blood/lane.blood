@@ -845,7 +845,8 @@ fn Lane.vacate(mut l: Lane, i: u64) -> Slot {
     l.resume(i)
     l.closed.push(i)
     l.live -= 1
-    std.mem.replace(mut l.slots[i], Slot { place: .None, session: Session.ended(), queued: NEVER })
+    let queued = l.slots[i].queued
+    std.mem.replace(mut l.slots[i], Slot { place: .None, session: Session.ended(), queued })
 }
 
 fn forget_wire(mut poller: std.sys.Poller, mut pipes: Pipes, mut w: Wire) needs { std.sys.Net, std.sys.Poll, Sockets } {
@@ -1024,6 +1025,7 @@ fn Lane.seat(mut l: Lane, move slot: Slot) -> u64 {
     l.live += 1
     match try l.free.pop() {
         .Ok(i) => {
+            slot.queued = l.slots[i].queued
             forget(std.mem.replace(mut l.slots[i], slot))
             i
         },
@@ -1521,6 +1523,7 @@ fn Lane.arm(mut l: Lane, hub: Hub, i: u64) {
     if due >= l.slots[i].queued { return }
     l.slots[i].queued = due
     l.timers.push(std.Reverse { value: Due { at: due, slot: i } })
+    if l.timers.len() > l.slots.len() * 2 + 64 { l.compact_timers() }
 }
 
 fn Lane.due_of(l: Lane, hub: Hub, i: u64) -> u64 {
@@ -1541,8 +1544,9 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     while l.timers.peek_cloned() is .Some(top) && top.value.at <= now {
         let _ = l.timers.pop()
         let i = top.value.slot
-        if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
+        if l.slots[i].queued != top.value.at { continue }
         l.slots[i].queued = NEVER
+        if !l.slots[i].is_live() { continue }
         if l.due_of(hub, i) > now {
             l.arm(hub, i)
             continue
@@ -1824,4 +1828,16 @@ fn Session.still_sending(mut s: Session, now: u64) -> bool needs { Sockets } {
     s.mark = sent
     s.work[0].look = Look { mark: sent, left }
     true
+}
+
+/// Only the earliest outstanding wake-up matters for a slot. The current
+/// occupant's own deadline is checked when it fires. Repeated changes to
+/// earlier deadlines can leave other entries behind.
+fn Lane.compact_timers(mut l: Lane) {
+    let fresh: Vec<std.Reverse<Due>> = Vec.with_capacity(l.slots.len())
+    for i in 0..l.slots.len() {
+        let at = l.slots[i].queued
+        if at != NEVER { fresh.push(std.Reverse { value: Due { at, slot: i } }) }
+    }
+    l.timers = std.BinaryHeap.from_vec(fresh)
 }

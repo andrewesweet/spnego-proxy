@@ -2278,3 +2278,42 @@ test "two compact clients keep their own patterns and replies apart" {
         p.end()
     }
 }
+
+test "the slot shares a wake-up across many owners and clears it even when empty" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        r.go_back(.Head)
+        r.l.slots[0].session.mark = 0
+        r.l.arm(r.hub, 0)
+        let first = r.l.due_of(r.hub, 0)
+        let size = r.l.timers.len()
+        assert first == 30 * SECOND
+        for now in 1..10_001 {
+            let slot = r.l.vacate(0)
+            slot.queued = NEVER
+            slot.session.mark = now
+            r.l.free.append_move(std.mem.take(mut r.l.closed))
+            let i = r.l.seat(slot)
+            r.l.arm(r.hub, i)
+        }
+        assert r.l.timers.len() == size
+        r.l.fire_timers(r.hub, first)
+        assert r.is_live() && r.l.slots[0].queued == first + 10_000
+        let last = r.l.vacate(0)
+        last.queued = NEVER
+        r.l.fire_timers(r.hub, first + 10_000)
+        assert r.l.slots[0].queued == NEVER
+        r.l.free.append_move(std.mem.take(mut r.l.closed))
+        last.session.mark = 2 * first
+        let i = r.l.seat(last)
+        r.l.arm(r.hub, i)
+        assert r.l.slots[i].queued == 3 * first
+        for k in 1..2000 {
+            r.l.slots[i].session.setup = 3 * first - k
+            r.l.arm(r.hub, i)
+        }
+        assert r.l.timers.len() <= 2 * r.l.slots.len() + 64
+        assert r.l.next_timeout(2 * first) == .Some(first - 1999)
+        r.end()
+    }
+}
