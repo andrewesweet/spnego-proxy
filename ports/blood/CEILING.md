@@ -1924,3 +1924,275 @@ Blood directory as for greedy.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --pgo use=proxy.profdata -o "$out/dash"
 ```
+
+## Third laptop race, 1 January 2027
+
+The lab returned 509 rows, one invalid. These are medians of
+ratios within blocks to closing Blood at `d9168012`. There were
+at most six blocks for one core. Read differences below about
+3 % as unresolved. Higher rates and lower times are better.
+
+| Measure | Goose | Hot | Whole | Awake | Models | Ledger | Splice |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1max, one core | 1.07 | 1.05 | 1.05 | 1.05 | 1.06 | 1.05 | 1.11 |
+| S1max, 512 connections | 1.15 | 1.08 | 1.09 | 1.08 | 1.13 | 1.07 | 1.31 |
+| S1max, two cores | 1.05 | 1.03 | 1.02 | 1.17 | 1.04 | 1.02 | 1.06 |
+| S2max, one core | 1.04 | 1.01 | 1.09 | 1.11 | 1.06 | 1.15 | 1.50 |
+| S2max, two cores | 1.08 | 0.98 | 1.06 | 1.07 | 1.05 | 1.08 | 1.13 |
+| S1 light median | 0.97 | 0.99 | 0.99 | 0.79 | 0.98 | 0.98 | 0.99 |
+| S1 middle median | 1.02 | 1.02 | 1.02 | 0.76 | 1.02 | 1.02 | 1.03 |
+| S1 high median | 0.76 | 0.89 | 0.84 | 0.60 | 0.79 | 0.81 | 0.77 |
+| S1 high p90 | 0.35 | 0.55 | 0.49 | 0.33 | 0.41 | 0.40 | 0.29 |
+| S2 middle median | 0.87 | 0.98 | 0.91 | 0.83 | 0.93 | 0.90 | 0.77 |
+| S7 goodput at twice capacity | 1.17 | | 1.07 | 1.04 | 1.14 | | |
+
+In this set splice served about 5 % more requests on one core
+than models, 16 % more at 512 connections and 30 % more tunnels
+than ledger. On two cores awake passed splice for requests.
+For tunnels splice led ledger by about 5 %. A relay can give a
+new target only where it leads.
+
+### What the controls cost
+
+At 512 connections start with splice at 117,500 requests/s.
+The six steps gave 1.000, 0.990, 0.956, 0.914, 0.844 and 0.832
+times that rate. The largest differences were seven points for
+the patterns, 4.2 for checking idle sockets and 3.4 for the worker
+buffer. Each difference includes the effects of earlier steps.
+
+In S2max splice reached 19,600 tunnels/s. The setup levels gave
+0.960, 0.910, 0.737, 0.706, 0.717 and 0.716 of that rate.
+Whole reached 0.728 and alarms 0.734. The 17.3 points between
+levels one and two include the names, byte counts, formatting
+and the write. That is about 3,400 tunnels/s. It cannot all be
+attributed to the write from these figures.
+
+Ink at `a1b04e74` on `compete/blood-ceiling-ink` separates them.
+It is a control for trusted peers and a disposable KDC on a
+private network. The ordinary proxy has none of these switches.
+Use one executable at four settings in this order.
+
+| BLOOD_FLOOR_SETUP | Work | Risk to the comparison |
+| --- | --- | --- |
+| 1 | Keepalive | Low. Same as setup |
+| 6 | Add both names and byte counts | Low. One report for each 1,024 completed tunnels per worker |
+| 7 | Add the full formatter and clock | Low. Same report, including the total length of the lines |
+| 2 | Write every line | Low. Removes the occasional report |
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.floor.setup.main -o "$out/ink"
+for level in 1 6 7 2
+do
+    printf '#!/bin/sh\nexport BLOOD_TOOLCHAIN=0.0.28 BLOOD_FLOOR_SETUP=%s\nexec "$(dirname "$0")/ink" "$@"\n' "$level" > "$out/ink$level"
+    chmod +x "$out/ink$level"
+done
+```
+
+On the VPS both orders completed without errors. Each of the 147
+whole groups carried 65,536 bytes each way. The last partial group
+per worker has no report. Level two wrote 81,624 records for
+81,624 tunnels. Running the formatter without writing gave 15.7
+and 22.2 thousand tunnels/s against 18.7 and 22.0 with the write.
+The order reversed. Compare all four settings in the same blocks.
+
+### What a cheaper idle check could promise
+
+Keep the current check in the proxy. The proposed change for
+consideration is a group of at most 16 plain, complete requests.
+Fit all heads first. Check each socket in one poll with zero
+timeout. Send only on quiet sockets, immediately in their original
+order. Use no earlier result. Keep the tests for buffered input,
+the connection owner and the route. End a group at a second
+event for one of its connections or any ordinary event. Discard
+a failed group check and check individually. TLS and incomplete
+heads stay on their usual paths.
+
+| Check | What the worker knows before reuse | Cost and risk |
+| --- | --- | --- |
+| Poll one after fitting each head, as today | At the last check before this write the server had no pending input, priority data, close or error | One call per request. A later close is still possible |
+| Poll the group after fitting all heads | The same observation for every socket after its own request arrived | About one call per 13 requests in the private control. Earlier writes in the group can delay the later ones |
+| Use the last event from the loop | The worker has seen no reason to retire the connection so far | No new call. A close already visible to the kernel can go unseen. Reject |
+
+The single relay made 60,472 polls for 60,459 requests
+and vector made 6,270 for 80,202. Tracing changes the rate.
+The grouped snapshot gives up the individual check immediately
+before each write. It needs a decision on that timing. The
+test for a close before reuse still runs on blend.
+
+If the check sees a close, open a fresh connection for the
+request. After the check a close can lose the request or its answer.
+A successful local write cannot tell whether the peer processed
+the request. Resending on a lost answer could cause duplicate
+processing. Keep the [existing retry rule](../../README.md#tunnel-setup-timeout)
+and the [contract](../../lab/contract/catalogue.json) on all paths.
+An ordinary request gets no automatic replay. Only a completed
+407 challenge can allow a second CONNECT with a fresh token.
+STD-I3 still requires that an idle server's bytes never supply
+a later answer. A count of successful requests cannot establish
+that property.
+
+### Where awake buys time
+
+On the laptop awake spent 30, 16 and 3 % more CPU per request
+than closing Blood at light, middle and high load. With 1 ms
+of network delay there was no visible median gain. At S2 light
+it still spent 29 % more CPU per tunnel. Room used 46 % of
+whole's peak memory with slow readers, about 18 against 40 MiB.
+There was no visible loss in S3 down.
+
+At S1 light awake cut the median by 21 %. Its p99 minus p50
+was 1.15 times the old spread, with an interval of 1.12 to 1.30.
+A faster median can widen this gap even if p99 stands still.
+For example, take one block with the two reported ratios.
+If the old median is M and the old p99 is P, the change in p99
+is 0.15(P − M) − 0.21M. It is zero at P = 2.4M. The ratios
+come from separate medians, so use the paired times in each
+block to find how much each end moved.
+
+I counted how replies arrived in a private build of awake on
+the VPS. The time here runs from the worker's request turn to
+its reply turn. It includes scheduling. Each run at 16,000/s
+had 51,744 replies on the short path including warm-up. The
+client percentiles exclude warm-up. There were 64 connections.
+
+| Run | Client p50 / p99, ms | Gaps over 30 µs between polls | Replies over 300 µs | Of those, during a pause | Of those, caught after an empty poll |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Forward | 0.127 / 0.203 | 40 | 21 | 6 | 12 |
+| Reverse | 0.169 / 2.068 | 102 | 383 | 311 | 3 |
+
+In the second run 68 more slow replies were ready on the
+first poll. The active wait catches many short replies but
+cannot help while the worker is off the CPU. A long gap also
+pauses active waiting for 10 ms. Slow replies can cause pauses
+themselves, so these counts do not show that the pause caused
+the tail. At 3,000/s just one of 15 slow replies fell in a pause.
+Keep the absolute p50, p99 and p99.9 from the laptop.
+
+### Blend
+
+Blend at `0e12b67c` on `compete/blood-ceiling-blend` combines
+five changes to whole. Models keeps the two patterns together
+for each connection. Ledger writes complete lines together
+before the next wait, even when stopping after a poller failure.
+Room limits how far a large reply can get ahead of its reader.
+Greedy accepts until the queue empties or 64 clients have arrived
+and offers alternate eligible clients to the next worker.
+Awake checks for more work for up to 60 µs. Keep the individual
+idle check. Leave dash out until its cost with delay is clear.
+
+When connections overlap, a worker can find plenty of events
+inside 60 µs even though no reply is quick enough to catch.
+Take one sample when the first bytes of a CONNECT reply arrive.
+Use the last progress time before advancing the read. The
+second part of a split head must not count again. Apply the
+same rule as for repeated HTTP requests. After 16 replies in
+a row take over 300 µs each, pause active waits for 10 ms.
+More slow replies renew the pause. A fast reply clears the
+count. The split reply test failed before this change.
+
+Two private builds with counters compared the combination
+before and after this sample. One worker served 64 clients
+for two seconds per load. Each tunnel echoed 64 bytes.
+The delay applies to every round trip. Polling time excludes
+gaps over 30 µs. CPU is scheduled time for the whole proxy.
+
+| Delay | Tunnels/s | Active waits before / after | Polling ms | CPU µs per tunnel | Client median ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 ms | 600 | 1,502 / 18 | 56 / 0.37 | 150 / 121 | 6.439 / 6.439 |
+| 1 ms | 3,000 | 11,332 / 19 | 238 / 0.36 | 124 / 83 | 6.406 / 6.406 |
+| None | 600 | 10,289 / 10,396 | 213 / 200 | 330 / 309 | 0.417 / 0.384 |
+| None | 3,000 | 43,485 / 47,944 | 665 / 688 | 200 / 193 | 0.263 / 0.232 |
+
+This shows that the worker stops polling on the delayed path.
+The CPU and latency estimates need repeats. At 3,000/s with
+delay even the p99 moved from 11.37 to 16.48 ms in one pair.
+
+The release builds completed 464,675 tunnels at saturation
+on the VPS. The record count and byte totals matched in both
+directions. Runs lasted two seconds in each order. Writes
+include wake-ups. They count calls across the proxy.
+
+| Workers | Build | Thousands of tunnels/s | Writes per tunnel |
+| ---: | --- | ---: | ---: |
+| 1 | Greedy | 19.95 / 15.70 | 1.00 / 1.00 |
+| 1 | Ledger | 16.50 / 15.24 | 0.515 / 0.433 |
+| 1 | Blend | 22.03 / 16.01 | 0.103 / 0.135 |
+| 2 | Greedy | 26.12 / 16.81 | 1.172 / 1.175 |
+| 2 | Ledger | 23.73 / 21.55 | 0.544 / 0.540 |
+| 2 | Blend | 20.02 / 18.27 | 0.599 / 0.602 |
+
+With two workers blend used more writes than ledger and
+trailed it in both runs. One p99.9 reached
+59.9 ms. In a separate test the workers split each of 24
+bursts of 16 clients and 24 bursts of 64 exactly in half.
+An even split alone does not establish a gain.
+
+With 512 connections on one worker, blend served 156,400 and
+174,800 requests/s against 95,400 and 149,600 for models.
+At 16 connections the rates were 107,100 and 108,000 against
+107,400 and 80,100. At 16,000/s with 64 connections the
+blend medians were 151 and 126 µs against 174 and 170 for
+awake. One blend p99 reached 56.75 ms. The shared machine
+varies too much to call these gains.
+
+| Comparison for the laptop | What would carry over | Risk |
+| --- | --- | --- |
+| Blend against models and awake at S1max and S7 | The gains at 512 connections, on two cores and in overload | Medium. Longer turns can delay a reply |
+| Blend against awake and closing Blood at fixed rates | Lower medians without a higher p99 or p99.9 | High. Keep the two ends of the spread for each block |
+| Blend against greedy and ledger at S2max | Fewer writes and more tunnels per second | High. Two workers do more to share a burst |
+| First reply sample against awake on a delayed network | Less CPU at the same median | Medium. A mix of quick and slow replies may keep the worker awake |
+| Blend against room at S6 and S3 down | Lower peak memory without losing throughput | Medium. Readers compete for pipes |
+
+### Five-second lab blocks on the VPS
+
+Use one worker, two blocks each and the same release builds.
+The lab repeated one row for other activity in each scenario.
+All twelve retained rows were valid with no violations. Each
+entry gives the first and second blocks in order.
+
+| S1 at 16,000/s | Median µs | p99 µs | Spread µs | CPU µs per request |
+| --- | ---: | ---: | ---: | ---: |
+| Closing Blood | 129 / 143 | 238 / 226 | 109 / 83 | 17.5 / 19.9 |
+| Awake | 129 / 135 | 238 / 339 | 109 / 204 | 49.1 / 55.0 |
+| Blend | 138 / 122 | 251 / 186 | 114 / 64 | 55.6 / 58.9 |
+
+The spread went both ways with blend. On this machine even
+the smaller gap in the second block took almost a full core.
+Do not transfer the CPU ratios to the laptop.
+
+| S6 at 3,000/s | Peak MiB | Process PSS MiB | p99 µs |
+| --- | ---: | ---: | ---: |
+| Whole | 23.37 / 24.65 | 9.05 / 8.51 | 501 / 472 |
+| Room | 24.40 / 23.86 | 8.46 / 7.67 | 382 / 257 |
+| Blend | 20.23 / 21.37 | 3.62 / 3.63 | 269 / 386 |
+
+### Checks and one open result
+
+Blend passed check, lint, 348 ordinary tests, nine KDC tests
+and 19 native checks. FEAT-RULE-67 did not apply. P2 FEAT-AUTH-10
+still has no native check. All 245 wire checks passed with one
+worker. With two workers 244 passed. P1 FEAT-LIMITS-7 failed
+on the upstream route. Counts of descriptors other than sockets
+rose from 21 to 27 to 29 to 31 over four batches.
+
+The [rule](../../lab/contract/catalogue.json) allows a bounded
+pool of spare pipes but rejects three successive increases.
+Keep that result open. Four repeats of the same case on two
+workers passed. I sampled the open descriptors roughly
+every 60 ms during those repeats. In all 178 samples with one
+socket there were seven other descriptors besides pipes and
+four to thirteen pairs of pipe ends. One run went from thirteen
+pairs down to four. Each worker keeps at most eight empty pipes.
+The original counts fit seven, ten, eleven and twelve pairs,
+but the failed run has no breakdown. This could be the check
+rejecting a bounded pool. Leave both the case and the proxy
+unchanged pending a decision.
+
+This is a scouting build. Live checks and judgement remain.
+The profile has one run of each of the six loads. The compiler
+reported no stale functions. The rebuild matched byte for byte.
+Build in the Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/blend"
+```
