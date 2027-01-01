@@ -44,7 +44,7 @@ showed nothing.
 - The program at the end passes `conform` with one and with two workers, `native`, `live`, and its own tests. Experiments on the way need not.
 - Our own code is in Blood only. An exception needs the operator.
 - The proxy runs without root and without special rights. An idea that needs them goes into the log with its measured gain, and not into the program.
-- Blood stays at 0.0.28. The race machine has Linux 6.6 under WSL.
+- Blood 0.0.28 until the same source has raced with 0.0.28 and 0.0.30. After that all new builds, and the judging race, use 0.0.30. The race machine has Linux 6.6 under WSL.
 - No detection of the lab, and nothing that only fits its loads. Workloads that no thread has seen are part of the last judgement.
 
 ## Limits for gain and harm
