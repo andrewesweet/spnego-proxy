@@ -130,6 +130,9 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 || cfg.Mode == ModeS1bulk {
 		cfg.stalls = stalls
 	}
+	if cfg.Rate > 0 && (cfg.Mode == ModeS1 || cfg.Mode == ModeS2) {
+		cfg.windows = newWindows(cfg.Duration)
+	}
 	cs := newConnSet()
 	var started, completed atomic.Int64
 	var wg, ready sync.WaitGroup
@@ -158,8 +161,12 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		cfg.Progress(Event{Type: "event", Phase: "measure_start", UnixNano: time.Now().UnixNano()})
 	}
 	base := time.Now().Add(cfg.Lead)
+	res.LoadUnixNano = base.UnixNano()
 	if stalls != nil {
 		stalls.start(base)
+	}
+	if cfg.windows != nil {
+		cfg.windows.base = base
 	}
 	var scheduled, missed int64
 	var schedCPU float64
@@ -241,6 +248,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	} else {
 		res.StallsOver100ms = workerStalls
 	}
+	res.Windows = cfg.windows.summary()
 	res.Latency, res.Buckets, res.Beside = hist.Summary(), hist.Buckets(), apart.Summary()
 	if res.DurationSeconds > 0 {
 		res.ThroughputRPS = float64(res.Success) / res.DurationSeconds

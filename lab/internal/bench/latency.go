@@ -71,6 +71,12 @@ const minForP999 = 10_000
 func (row *Row) fillLatency(gen *load.Result) {
 	l := gen.Latency
 	row.Buckets = gen.Buckets
+	row.Windows = gen.Windows
+	if len(gen.Windows) > 0 {
+		row.Metrics["steady_p50_ms"] = steady(gen.Windows, func(w load.Window) float64 { return w.P50 })
+		row.Metrics["steady_p90_ms"] = steady(gen.Windows, func(w load.Window) float64 { return w.P90 })
+		row.Metrics["steady_p99_ms"] = steady(gen.Windows, func(w load.Window) float64 { return w.P99 })
+	}
 	row.Metrics["p90_ms"] = l.P90Ms
 	row.Metrics["max_ms"] = l.MaxMs
 	row.Metrics["p99_minus_p50_ms"] = l.P99Ms - l.P50Ms

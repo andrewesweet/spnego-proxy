@@ -34,6 +34,10 @@ func TestWorkload(t *testing.T) {
 	if s1.Conns != 3 || s1.BodySize != 1024 || len(s1.Headers) != 1 {
 		t.Errorf("S1 = %+v", s1)
 	}
+	flow := load.Config{Mode: load.ModeFlow, Tunnels: 16}
+	if (Workload{Tunnels: 5}).apply(&flow); flow.Tunnels != 5 {
+		t.Errorf("S4down = %+v", flow)
+	}
 	s3 := load.Config{Mode: load.ModeS3, Conns: 16, BodySize: 1}
 	w.apply(&s3)
 	if s3.Conns != 16 || s3.BodySize != 7 {

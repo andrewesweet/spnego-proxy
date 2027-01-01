@@ -44,6 +44,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 	fmt.Fprintf(&b, "- Lab revision: `%s`\n", revision)
 	fmt.Fprintf(&b, "- Budget: %d vCPU per proxy; mask A = `%s`, mask B = `%s`; the CPUs of the helpers are in the rows\n", opts.Budget, maskCPUs(opts.Budget, "A"), maskCPUs(opts.Budget, "B"))
 	fmt.Fprintf(&b, "- Blocks: %d; scenarios: %s; contestants: %s\n", opts.Blocks, strings.Join(opts.Scenarios, ", "), strings.Join(contestantNames(opts.Contestants), ", "))
+	renderSources(&b, rows)
 	if opts.Unlocked {
 		fmt.Fprintf(&b, "- Taken without the lock, beside other runs: counts only, no comparison\n")
 	}
@@ -168,6 +169,7 @@ func renderReport(opts Options, root, revision string, versions map[string]strin
 		renderCeiling(&b, sc, opts, rows)
 		if isLoadLevel(sc) {
 			renderLatency(&b, sc, opts, rows)
+			renderPauses(&b, sc, opts, rows)
 		}
 		if sc == "S7" {
 			renderS7Steps(&b, opts, rows)

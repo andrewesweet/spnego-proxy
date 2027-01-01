@@ -437,6 +437,16 @@ func TestErrorClasses(t *testing.T) {
 	}
 }
 
+func TestTooManySourcesAreRefused(t *testing.T) {
+	for sources, ok := range map[int]bool{-1: false, 0: true, 250: true, 251: false} {
+		cfg := baseConfig(ModeS2, "127.0.0.1:1")
+		cfg.Sources, cfg.Duration = sources, time.Second
+		if err := cfg.normalize(); (err == nil) != ok {
+			t.Errorf("%d addresses: %v", sources, err)
+		}
+	}
+}
+
 func TestS2ComesFromSeveralAddresses(t *testing.T) {
 	var mu sync.Mutex
 	for sources, want := range map[int]int{0: 1, 3: 3} {

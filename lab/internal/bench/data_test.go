@@ -24,7 +24,7 @@ func TestDataRatesWithoutAProxy(t *testing.T) {
 	}
 	defer func() { _ = up.stop() }()
 	opts := Options{Budget: 1, FixedRunDuration: 100 * time.Millisecond}
-	r := &runner{kdc: &env.KDC{}, cpus: helperCPUs{"0", "0", "0", "0"}, up: up, loadgenBin: loadgen, opts: opts}
+	r := &runner{kdc: &env.KDC{}, cpus: helperCPUs{"0", "0", "0", "0", true}, up: up, loadgenBin: loadgen, opts: opts}
 	for _, sc := range []string{"S3down", "S3up", "S3both", "S4down", "S4up", "S4both"} {
 		row := r.runData(t.Context(), sc, Direct(), opts, "A", 0, 0)
 		if !row.Valid || row.Metrics["gib_per_s"] <= 0 {

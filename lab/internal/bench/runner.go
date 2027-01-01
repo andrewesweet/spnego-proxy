@@ -358,6 +358,8 @@ func (u *upstreamProc) snapshot(ctx context.Context) (upSnapshot, error) {
 type runner struct {
 	kdc          *env.KDC
 	genPID       int
+	sources      int
+	bindMs       float64
 	cpus         helperCPUs
 	up           *upstreamProc
 	upstreams    map[string]*upstreamProc
@@ -594,6 +596,8 @@ type measurement struct {
 	genPeak       float64
 	upPeak        float64
 	steps         []stepCPU
+	gaps          []clockGap
+	clocked       bool
 }
 
 type measureOpts struct {
@@ -601,6 +605,7 @@ type measureOpts struct {
 	extraArgs []string
 	warmup    int
 	peaks     bool
+	clock     bool
 	steps     []time.Duration
 	onEvent   func(load.Event, *env.Proxy)
 }
@@ -637,6 +642,9 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 	var genPeak, upPeak float64
 	var stopGen, stopUp func() float64
 	var stopSteps func() []stepCPU
+	var stopClocks func() ([]clockGap, bool)
+	var gaps []clockGap
+	clocked := false
 	var steps []stepCPU
 	stopPeaks := func() {
 		if stopGen != nil {
@@ -645,6 +653,10 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 		}
 		if stopSteps != nil {
 			steps, stopSteps = stopSteps(), nil
+		}
+		if stopClocks != nil {
+			gaps, clocked = stopClocks()
+			stopClocks = nil
 		}
 	}
 	gen, err := r.runLoadgen(ctx, cfg, func(ev load.Event) {
@@ -660,6 +672,9 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 				if mo.peaks {
 					stopGen = watchPeak(processCPU(r.genPID), peakInterval)
 					stopUp = watchPeak(processCPU(r.up.cmd.Process.Pid), peakInterval)
+				}
+				if mo.clock {
+					stopClocks = watchClocks(r.clockCPUs(budget, mask))
 				}
 				if mo.steps != nil {
 					stopSteps = watchSteps(stepBounds(time.Unix(0, ev.UnixNano).Add(cfg.Lead), mo.steps), r.cpuReader(proxy))
@@ -716,6 +731,11 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 			wall = d
 		}
 	}
+	if gen != nil {
+		for i := range gaps {
+			gaps[i].StartMs = ms(gaps[i].due.Sub(time.Unix(0, gen.LoadUnixNano)))
+		}
+	}
 	counterRead := max(midSnap.took, endSnap.took)
 	return &measurement{
 		gen: gen, proxy: proxy,
@@ -724,7 +744,7 @@ func (r *runner) measure(ctx context.Context, c Contestant, budget int, mask str
 		wall: wall, elapsed: elapsed, labCPU: labCPU,
 		genCPU: genCPU, systemCPU: systemCPU, unassignedCPU: unassigned,
 		counterRead: counterRead,
-		genPeak:     genPeak, upPeak: upPeak, steps: steps,
+		genPeak:     genPeak, upPeak: upPeak, steps: steps, gaps: gaps, clocked: clocked,
 	}, err
 }
 

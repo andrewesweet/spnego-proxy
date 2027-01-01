@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -82,6 +83,7 @@ type Config struct {
 	preSchedule  func()
 	postSchedule func()
 	stalls       *stallTracker
+	windows      *windows
 
 	dial     func(context.Context, string, time.Duration) (net.Conn, error)
 	waitSlot func(time.Time)
@@ -191,6 +193,7 @@ type Result struct {
 	StallsOver100ms     int64          `json:"stalls_over_100ms"`
 	Latency             LatencySummary `json:"latency"`
 	Buckets             Buckets        `json:"latency_buckets,omitempty"`
+	Windows             []Window       `json:"latency_windows,omitempty"`
 	ThroughputRPS       float64        `json:"throughput_rps"`
 	BytesPerSecond      float64        `json:"bytes_per_second"`
 	BytesSent           int64          `json:"bytes_sent"`
@@ -210,6 +213,7 @@ type Result struct {
 	CPUsAllowed         int            `json:"cpus_allowed"`
 	CPUList             string         `json:"cpu_list"`
 	StartUnixNano       int64          `json:"start_unix_nano"`
+	LoadUnixNano        int64          `json:"load_unix_nano,omitempty"` // when the first request was due
 	EndUnixNano         int64          `json:"end_unix_nano"`
 	SlowReaders         int            `json:"slow_readers,omitempty"`
 	SlowRequests        int64          `json:"slow_requests,omitempty"`
@@ -248,6 +252,9 @@ func (c *Config) normalize() error {
 	}
 	if c.QueueCap <= 0 {
 		c.QueueCap = 64
+	}
+	if c.Sources < 0 || c.Sources > maxSources {
+		return fmt.Errorf("load: %d source addresses, want 0 to %d", c.Sources, maxSources)
 	}
 	if c.BodySize <= 0 {
 		c.BodySize = 1024
@@ -598,6 +605,9 @@ func dialTCP(ctx context.Context, target string, timeout time.Duration) (net.Con
 
 // ipBindAddressNoPort is IP_BIND_ADDRESS_NO_PORT: connect chooses the port, so that each source address has all of them for itself.
 const ipBindAddressNoPort = 24
+
+// maxSources keeps the addresses of sourceOf within 127.0.0.0/24.
+const maxSources = 250
 
 // sourceOf gives each worker one of n loopback addresses.
 func sourceOf(worker, n int) *net.TCPAddr {
