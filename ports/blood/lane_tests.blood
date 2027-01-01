@@ -2205,3 +2205,47 @@ test "the compact loop checks the server again before each request" {
         r.end()
     }
 }
+
+test "two compact clients keep their own patterns and replies apart" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(2)?
+        let names = ["alpha", "bravo"]
+        for i in 0..2 {
+            p.one.slots[i].session.direct = false
+            p.one.slots[i].session.work = [Work.new("127.0.0.1")]
+            p.one.slots[i].session.phase = .Head
+            p.one.serve(p.hub, i, 0)
+        }
+        for turn in 0..5 {
+            for i in 0..2 {
+                let name = names[i]
+                let extra = if i == 0 && turn >= 3 { "X-Extra: fallback\r\n" } else { "" }
+                say(mut p.clients[i], "GET http://$name.test/$turn HTTP/1.1\r\nHost: $name.test\r\nX-Side: $name\r\n${extra}\r\n")
+            }
+            p.go_on()
+            for i in 0..2 {
+                let name = names[i]
+                if turn >= 2 { assert p.one.runs.pairs[i].waiting == !(turn == 3 && i == 0) }
+                assert read_wire(mut p.servers[i])
+                let request = p.servers[i].rx.to_str() ?? ""
+                assert request.starts_with("GET http://$name.test/$turn HTTP/1.1\r\n")
+                assert request.contains("Host: $name.test\r\n") && request.contains("X-Side: $name\r\n")
+                assert request.contains("X-Extra:") == (turn >= 3 && i == 0)
+                assert !request.contains(names[1 - i])
+                p.servers[i].rx.clear()
+                say(mut p.servers[i], "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nX-Origin: $name\r\n\r\n$name$turn")
+            }
+            p.go_on()
+            for i in 0..2 {
+                let name = names[i]
+                assert read_wire(mut p.clients[i])
+                let reply = p.clients[i].rx.to_str() ?? ""
+                assert reply.contains("X-Origin: $name\r\n") && reply.ends_with("\r\n\r\n$name$turn")
+                assert !reply.contains(names[1 - i])
+                p.clients[i].rx.clear()
+            }
+        }
+        assert p.one.runs.pairs[0].count == 1 && p.one.runs.pairs[1].count == 3
+        p.end()
+    }
+}

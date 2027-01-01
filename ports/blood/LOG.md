@@ -2398,3 +2398,9 @@ failed when the loop ignored the readiness result, and passed with the check res
 This is a scouting build. Compare 64 and 512 clients, changing fields and S7. The test for
 a quiet client brings the session up to date before inspecting its count. The new split-answer
 test checks both deadlines and a return from a run with changing paths and bodies.
+
+Two clients on one worker send changing paths and equal-length bodies. One
+changes a field and returns to the ordinary session for a turn. Both get
+their own headers and bytes. The test failed separately with a wrong choice
+of pattern and with a substituted body. It passed after each was restored.
+Only the worker buffers are shared. The checked heads belong to the slot.
