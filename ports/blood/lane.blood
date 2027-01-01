@@ -1091,12 +1091,14 @@ fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
 }
 
 fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
-    if l.slots[i].session.server.bulky {
+    if l.slots[i].session.server.bulky || l.slots[i].session.is_paced() {
         let most = l.slots[i].session.plain_down()
         if most >= WORTH_A_PIPE && l.pipes.lend() is .Some(ends) {
             let n = l.pipes.fill(mut l.slots[i].session.server, mut l.slots[i].session.client, ends, most, l.slots[i].session.most_down())
             l.slots[i].session.piped_down(n)
-            return n > 0
+            if n > 0 { return true }
+            if l.slots[i].session.server.eof || l.slots[i].session.server.broken || !l.slots[i].session.is_paced() { return false }
+            // Try the ordinary read before another splice under memory pressure.
         }
     }
     l.spares.lend_to_read(mut l.slots[i].session.server.rx)

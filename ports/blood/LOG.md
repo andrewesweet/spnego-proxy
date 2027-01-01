@@ -2488,3 +2488,23 @@ more plain bytes were due. At 3,000 requests/s beside 64 slow readers
 it peaked at 21.6 and 21.1 MiB against 23.4 and 23.6 in the first
 version. The relay took 17.5 and 17.4. The extra checks on the final
 reply and the output buffer came after that trial. Build as above.
+
+## Ceiling experiment, 1 January 2027, short reads of long answers
+
+A long answer can start with a short read. Waiting for the first full
+read before trying a pipe can leave a slow reader holding a large
+output buffer. In two short S6 blocks with private counters 21 and 35
+of 64 slow readers held pipes. The other readers held 5.37 and 3.62
+MiB of output buffers together.
+
+While the limit applies, try the pipe on a long plain body even after
+a short read. The trial then saw 64 pipes and no output buffers for
+the slow clients in both blocks. The pool still has its original cap.
+If no pipe is free, copy. If the kernel cannot fill a pipe and the
+socket has neither failed nor ended, try an ordinary read. This
+avoids relying on a later splice succeeding under memory pressure.
+The trial with counters preceded this last change.
+
+The short read test failed on the previous build. It checks a pause
+after the head and the same 4,096 bytes with and without a pipe.
+The 336 tests and nine KDC tests passed. Build as above.

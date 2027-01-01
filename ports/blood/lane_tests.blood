@@ -2326,3 +2326,34 @@ test "two compact clients keep their own patterns and replies apart" {
         p.end()
     }
 }
+
+test "a short read of a long answer still leaves its next bytes in a pipe" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for copy in [false, true] {
+            let r = new_rig()?
+            let far = r.without_tls()
+            r.go_back(.Head)
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            let _ = read_wire(mut far)
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n")
+            assert r.l.read_server(0)
+            r.l.serve(r.hub, 0, 0)
+            assert r.l.slots[0].session.is_paced() && !r.l.slots[0].session.server.bulky
+            r.l.pipes.refused = copy
+            assert !r.l.read_server(0)
+            r.l.serve(r.hub, 0, 0)
+            say(mut far, "a".repeat(4096))
+            assert r.l.read_server(0)
+            assert r.l.slots[0].session.client.piped == (if copy { 0 } else { 4096 })
+            assert r.l.slots[0].session.server.rx.len() == (if copy { 4096 } else { 0 })
+            r.l.serve(r.hub, 0, 0)
+            let _ = read_wire(mut r.client)
+            let start = head_end(r.client.rx.view_of(), 0) ?? 0
+            assert r.client.rx.len() == start + 4096
+            assert (r.client.rx.to_str_range(start, r.client.rx.len()) ?? "") == "a".repeat(4096)
+            close_wire(far)
+            r.end()
+        }
+    }
+}
