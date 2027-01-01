@@ -9,16 +9,26 @@ Until then its results stay apart from the [standings](results-closing-round.md)
 Blood's proxy is not at its ceiling. Goose serves 8 % more small requests and 18 % more under overload, and Blood takes 10 to 15 % more CPU for a tunnel.
 Nobody has shown that Goose is at the ceiling either. Find out how fast this proxy can be in Blood, and build it.
 
-**The goal is less work in total for each request, tunnel and GiB.** Work is the CPU time of the whole machine that the proxy causes: in its own code, in
-its system calls, and in kernel threads and interrupts that work for it. Moving work from the kernel into the program, or back, is no gain by itself. Neither is
-a lower number of system calls or instructions. Earlier rounds halved some of these counts and the clock showed nothing.
+**The goal is what a user of the proxy gets.** The operator set this order on 1 January 2027. It replaces the first version of this page, which put CPU work first.
 
-Most of the work is in the kernel today: about 85 % of the instructions of a small request and 79 % of those of a tunnel, by the
-[counts](counts-before-closing-round.md) and the [kernel counts](kernel-counts.md). So ask of each step why it is done at all, by whom, and how often.
-Avoid it, join it with others, or do it where it costs least.
+| Order | Goal | Measures |
+| --- | --- | --- |
+| 1 | More requests and new tunnels each second, more data each second, lower latency, and less variance between requests | Requests/s, tunnels/s and GiB/s at saturation, on one core and on two. p50, p99 and p99.9 at a light, a middle and a high load. The spread, p99 minus p50 |
+| 2 | Fewer resources for the same service, once the first goal has no gain left | CPU for each request, tunnel and GiB. Memory |
+| 3 | The rest | Start-up, size of the program, build time |
 
-1. **Measure the floor.** Write the smallest relays in Blood that carry the same bytes, without checks, one for each promising way to use the kernel. Each
-   load gets a floor: the best of these relays. Report how far the proxy is from it. No number, no theory.
+CPU work still matters for the first goal where the proxy is the bottleneck: at saturation, less work means more requests. Elsewhere it is a resource, and may be spent
+for throughput or latency. So a thread that waits actively while traffic flows is allowed, if the race shows that users gain. A proxy without traffic has to rest,
+because it runs on the machines of its users.
+
+**Where the work is.** Most of it is in the kernel today: about 85 % of the instructions of a small request and 79 % of those of a tunnel, by the
+[counts](counts-before-closing-round.md) and the [kernel counts](kernel-counts.md). Ask of each step why it is done at all, by whom, how often, and who waits for it.
+Fewer system calls or instructions, or work moved between kernel and program, are no gain by themselves. Earlier rounds halved some of these counts and the clock
+showed nothing.
+
+1. **Measure the limit.** Write the smallest relays in Blood that carry the same bytes, without checks, one for each promising way to use the kernel. The best of
+   them gives the limit for each measure of the first goal. For latency, also measure the same exchange without any proxy: what is left above it is
+   the proxy's own part. Report how far the proxy is from these limits. No number, no theory.
 2. **Explore rival designs.** Nothing in the present design is protected: the event loop, the memory layout, the handling of connections and the order of
    the work are all open. You may read the code and the logs of all four ports, and take designs from them. Let several designs compete, each in a
    worktree of its own.
@@ -43,15 +53,14 @@ These replace all earlier thresholds for this work. They are wide on purpose.
 
 **While exploring there are none.** Keep what teaches something, and drop what does not.
 
-**First in rank:** throughput, work for each request, tunnel and GiB, and latency (p50 and p99).
-**Second in rank:** memory, start-up, size of the program and build time.
-
 | Question | Limit |
 | --- | --- |
-| How large must a gain be to stay? | Any size, if the 95 % interval excludes 1. Without a proven gain a change stays only if it makes the program simpler |
-| How much may a first-rank metric lose? | Up to 10 % in the median, 25 % for a p99, if another one gains more than that. The sum has to be worth it, and `LOG.md` says why |
-| How much may memory grow? | Up to 128 MiB at the peak of S6 and 32 MiB in S5, in exchange for a proven gain of the first rank. It must stay bounded for each connection, and must not grow with time or with the number of past connections |
-| How much may start-up grow? | Up to 100 ms |
+| How large must a gain of the first goal be to stay? | Any size, if the 95 % interval excludes 1. Without a proven gain a change stays only if it makes the program simpler |
+| May one measure of the first goal pay for another? | Up to 10 %, 25 % for a p99 or p99.9, if the gain is larger than the loss. `LOG.md` says why the trade is good for users |
+| What may a gain of the first goal cost in CPU? | Anything inside the one or two cores of the race. An idle proxy uses no more CPU than today |
+| What may it cost in memory? | Up to 128 MiB at the peak of S6 and 32 MiB in S5. It must stay bounded for each connection, and must not grow with time or with the number of past connections |
+| What may it cost in start-up? | Up to 100 ms |
+| When does the second goal start? | When the first has met its end below. Savings then stay if no measure of the first goal loses more than 2 % |
 | And a trade beyond these limits? | Hand it in as a variant of its own, with what it gains and costs. The operator decides |
 
 If two designs each win something, hand in both. Do not average them into a compromise.
@@ -70,7 +79,7 @@ If two designs each win something, hand in both. Do not average them into a comp
 No pull request for each gain. The work lives on `compete/blood-ceiling`, one commit for each change that stays, and rival designs on
 `compete/blood-ceiling-<name>`. There is one pull request into `lab/port-comparison`, at the end. `ports/blood/CEILING.md` holds the current state:
 
-- the floor of each load, and the distance to it
+- the limit of each measure of the first goal, and the distance to it
 - a table of all ideas, by size of the gain and by risk (high, medium, low), with those that failed and why
 - the design, in words that someone could build in another language
 
@@ -82,5 +91,5 @@ parts are independent. Eight shared cores set the limit for what runs at once, a
 
 ## The end
 
-At each look the orchestrator sends the distance to the floor and the largest cost that is left. The work ends when every first-rank metric is within 5 % of
-its floor, or when two judging races in a row show no proven gain of at least 2 %.
+At each look the orchestrator sends the distance to the limits and the largest part that is left. The work on the first goal ends when each of its measures is within 5 % of
+its limit, or when two judging races in a row show no proven gain of at least 2 %. Then one round for the second goal follows, and the third comes last.
