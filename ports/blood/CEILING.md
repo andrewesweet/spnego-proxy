@@ -1837,3 +1837,90 @@ runs for S2 and one each for the rest. The compiler reported no
 stale functions. A rebuild from the saved profile matched the
 tested binary byte for byte. Live checks and judgement remain
 for the finalists.
+
+## The first CONNECT write, 1 January 2027
+
+Dash starts from greedy `3241e32f`. It changes neither admission
+nor the grouping of clients. Keep the closing compiler options.
+For an upstream CONNECT on plain TCP, prepare the normal request
+once and try to write it immediately after starting the connection.
+The first data still carries the handshake ACK. If all the bytes
+go through, watch the socket for a response straight away.
+
+Keep the prepared bytes with the dial until the socket opens.
+A blocked send still waits for writability under the original
+limits. On a dial failure the next address gets the same bytes.
+The first positive write ends address selection. Carry any tail
+into the ordinary queue. Leave TLS, direct connections, debug
+logging and ordinary HTTP on the existing path.
+
+### What changes in the kernel
+
+Use the same private networks, 64 clients, four source addresses
+and 64 bytes each way as for greedy. Count the calls of all proxy
+threads from start to exit under strace. For the delayed run add
+2 ms each way just between proxy and upstream. Tracing changes
+the order of events, so measure time in separate runs.
+
+| Load | Cores | Build | Tunnels | Writable registrations per tunnel | epoll_ctl | Waits | Events | Sends | All calls |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Saturated | 1 | Greedy | 5,729 | 1 | 4.00 | 0.101 | 8.16 | 4.00 | 30.43 |
+| Saturated | 1 | Dash | 5,753 | 0 | 3.00 | 0.085 | 7.10 | 4.00 | 29.38 |
+| Saturated | 2 | Greedy | 5,289 | 1 | 4.00 | 0.244 | 8.30 | 4.00 | 31.17 |
+| Saturated | 2 | Dash | 5,329 | 0 | 3.00 | 0.198 | 7.33 | 4.00 | 30.17 |
+| 600/s | 1 | Greedy | 1,200 | 1 | 4.00 | 8.366 | 9.79 | 4.00 | 40.01 |
+| 600/s | 1 | Dash | 1,200 | 0 | 3.00 | 7.114 | 8.63 | 4.00 | 37.74 |
+| 600/s with delay | 1 | Greedy | 1,200 | 1 | 4.00 | 7.358 | 9.97 | 4.00 | 38.99 |
+| 600/s with delay | 1 | Dash | 1,200 | 1 | 4.00 | 7.803 | 9.98 | 5.00 | 40.62 |
+
+Each of the last six columns is per tunnel. Without delay every
+first write went through. One fewer event saved about a whole
+wait at 600/s. At saturation the same wait already served many
+connections. With delay all 1,200 first writes returned EAGAIN.
+The fifth send then buys nothing. Both builds still set five
+socket options and sent about 20 TCP segments per tunnel over
+the two connections together.
+
+### When the client hears back
+
+Run greedy, dash, dash and greedy for two seconds each at
+each rate. All 303,652 tunnels without delay had a completion
+record and the right byte counts. No errors or missed arrivals.
+Each cell below holds both runs, in order, in ms.
+
+| Cores | Tunnels/s | Greedy median | Dash median | Greedy p99 | Dash p99 | Greedy p99.9 | Dash p99.9 |
+| ---: | ---: | --- | --- | --- | --- | --- | --- |
+| 1 | 600 | 0.454, 0.719 | 0.429, 0.353 | 4.73, 5.95 | 3.43, 3.55 | 11.57, 9.14 | 4.24, 6.73 |
+| 1 | 3,000 | 0.380, 0.325 | 0.409, 0.310 | 5.06, 5.46 | 5.13, 4.96 | 9.99, 8.95 | 8.14, 8.24 |
+| 2 | 600 | 0.417, 0.404 | 0.427, 0.388 | 16.15, 6.57 | 4.28, 4.04 | 26.02, 16.35 | 6.60, 5.95 |
+| 2 | 3,000 | 0.355, 0.347 | 0.306, 0.333 | 5.98, 6.34 | 5.98, 6.11 | 9.34, 12.81 | 11.24, 11.17 |
+
+On one core at saturation greedy reached 13.23 and 12.37
+thousand tunnels/s. Dash reached 15.46 and 13.68. Its second
+p99.9 reached 76 ms against 19 ms for greedy. On two cores
+greedy reached 16.27 and 17.01 thousand, dash 16.84 and 17.85.
+By the same estimate from log bytes as above, the smaller worker
+took 49.4 and 49.2 % on dash. The threads upstream switched
+context 0.85 and 0.82 times per tunnel against 0.97 and 0.89
+on greedy. The two samples favour dash for rate. Neither the
+rate nor the tails are settled on this shared machine.
+
+With delay on one core all 28,800 tunnels completed with the
+right byte counts. Both builds had medians of 12.49 and 12.55 ms
+at 600/s. At 3,000/s greedy took 12.81 and 13.21 ms, dash 13.47
+and 13.34. At 600/s the two dash p99s of 17.63 and 20.91 ms
+both exceeded greedy's 15.96 and 16.35. Include a delayed
+network in the comparison. The risk is medium. If the local
+gain holds, try waiting normally after repeated blocked writes.
+
+Dash at `15cf1b4f` on `compete/blood-ceiling-dash` passed check,
+lint, 334 ordinary tests, nine KDC tests and all 245 wire checks
+with each worker count. The native run passed 19. FEAT-RULE-67
+did not apply and P2 FEAT-AUTH-10 still has no native check.
+The profile has one run of each of the six loads, with no stale
+functions. The rebuild matched byte for byte. Build from the
+Blood directory as for greedy.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --pgo use=proxy.profdata -o "$out/dash"
+```
