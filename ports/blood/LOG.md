@@ -2501,3 +2501,21 @@ to the wire. A worker that takes over sets a fresh watch.
 The new test failed on quill at the first repeat. It checks both
 ends finishing and a late reply after one end finishes. In the
 latter case the poller must fall quiet before the reply.
+
+## 1 January 2027, take waiting clients in groups
+
+In a trace with 64 clients opening tunnels, the closing proxy took
+one client per wait. Go took about 14 per wait of its tunnel loop.
+Try a larger group on top of hush. With fewer than four events,
+keep one accept. Otherwise allow up to 32 on a single worker, or
+eight each when workers share the listener. Stop at the first miss.
+The same rule on the splice relay gives a control without the proxy
+work. Build it with `blood build proxy.floor.wave.main -o "$out/relay-wave"`.
+It has the same restrictions as the other private relays.
+
+Each accept still checks shutdown, reserves a place, observes the
+common back-off and takes the ordinary admission path. A turn still
+visits every other ready event. The test with a listening socket and
+busy tunnels failed with the old rule. With this one it takes eight
+of ten waiting clients, or all four if only four wait. Watch for
+uneven shares on two workers and longer waits beside a burst.

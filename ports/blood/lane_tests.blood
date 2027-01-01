@@ -1183,17 +1183,21 @@ fn Pair.busy(mut p: Pair, tunnels: u64) needs { std.sys.Net, Sockets, OpenSsl } 
     for i in 0..tunnels { say(mut p.servers[i], "x") }
 }
 
-test "a loop takes more waiting clients in a turn the more sockets are ready" {
+test "one worker can take a larger burst when other sockets are ready" {
+    assert accept_limit(3, 1) == 1 && accept_limit(4, 1) == 32 && accept_limit(512, 1) == 32
+}
+
+test "a busy loop shares a burst with the other worker and stops when the queue empties" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        let tunnels = 2 * READY_FOR_ONE_MORE
-        let cases: Vec<(u64, u64)> = [(0, 1), (READY_FOR_ONE_MORE - 2, 1), (tunnels, 3)]
-        for (ready, expected) in cases {
+        let tunnels = 8u64
+        let cases: Vec<(u64, u64, u64)> = [(0, 10, 1), (2, 10, 1), (3, 10, 8), (tunnels, 4, 4)]
+        for (ready, pending, expected) in cases {
             let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
             let port = (try std.sys.Net.local_port(listener)).ok() ?? 0
             let _ = try std.sys.Net.set_nonblocking(listener, true)
             let door = std.os.into_raw(move listener)
             let waiting: Vec<Wire> = []
-            for _ in 0..5 {
+            for _ in 0..pending {
                 let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
                 waiting.push(wire_on(std.os.into_raw(move fd)))
             }

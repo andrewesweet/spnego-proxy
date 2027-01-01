@@ -3,7 +3,7 @@
 namespace proxy
 
 @derive(Copy, Eq)
-pub enum Transport { Copy, Splice, Edge, Peek, Ring, Paced, Group, Delay, Deferred, Recycle, Quiet, Burst }
+pub enum Transport { Copy, Splice, Edge, Peek, Ring, Paced, Group, Delay, Deferred, Recycle, Quiet, Burst, Wave }
 
 const TCP_DEFER_ACCEPT: i32 = 9
 

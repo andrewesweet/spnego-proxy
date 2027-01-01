@@ -69,7 +69,10 @@ fn Pump.run(mut p: Pump, hub: Hub)
         }
         first ^= 1
         // Only now may an index from this batch name another pair.
-        if accept && backoff.accept(hub.listener, 0, std.sys.Clock.now()) is .Client { fd, .. } {
+        if !accept { continue }
+        let count = if p.mode == .Wave { accept_limit(ready.len(), hub.lanes) } else { 1 }
+        for _ in 0..count {
+            let .Client { fd, .. } = backoff.accept(hub.listener, 0, std.sys.Clock.now()) else { break }
             let i = p.legs.len()
             if (try p.spare.pop()).ok() is .Some(k) {
                 i = k

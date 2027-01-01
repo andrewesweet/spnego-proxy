@@ -682,10 +682,12 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
     }
 }
 
-/// A new exchange waits for one round over all ready sockets at each step, and the listener is one
-/// of them. A loop with little to do still takes one client at a time, so that the other loops get
-/// their part of a burst.
-const READY_FOR_ONE_MORE: u64 = 64
+/// On a quiet loop the next accept would usually find an empty queue.
+/// Leave more of a burst to the other workers when the listener is shared.
+fn accept_limit(ready: u64, workers: u64) -> u64 {
+    if ready < 4 { return 1 }
+    if workers == 1 { 32 } else { 8 }
+}
 
 pub fn run_lane(hub: Hub, id: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -725,7 +727,7 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
     let now = std.sys.Clock.now()
     for ev in ready {
         match ev.token.raw {
-            LISTENER => for _ in 0..1 + ready.len() / READY_FOR_ONE_MORE {
+            LISTENER => for _ in 0..accept_limit(ready.len(), hub.lanes) {
                 if !l.accept(hub, now) { break }
             },
             WAKE => l.wake(hub, now),
