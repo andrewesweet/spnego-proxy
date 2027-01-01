@@ -177,6 +177,10 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.sys.Poll, std.sy
     }
     let .Some(end) = head_end(p.input.view_of(), start) else {
         if p.input.len() > MAX_HEAD { return false }
+        if p.mode == .Quiet && i & 1 == 0 {
+            // A client using Nagle may need the ACK before it can finish the head.
+            let _ = Sockets.set_int(p.legs[i].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 1 }, 4)
+        }
         p.legs[i].partial.push_bytes(p.input.view_range(start, start + n))
         return true
     }

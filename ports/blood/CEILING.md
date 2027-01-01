@@ -171,7 +171,7 @@ pipes. All share the same restrictions on traffic and use.
 | --- | --- | --- | --- |
 | `burst` | Can the loop catch a reply without going to sleep? | Try zero-time waits for up to 60 µs after a non-empty batch. Sleep normally thereafter | Medium, CPU while busy |
 | `group` | Does the next process get more work per wake-up? | At eight or more events, handle one direction then the other. Alternate which goes first. Try the next wait without blocking | Medium, longer queues |
-| `quiet` | Can the first reply carry an ACK? | One less segment per tunnel | High, the first incomplete head may wait longer |
+| `quiet` | Can the first reply carry an ACK? | One less segment per tunnel. Ask for a prompt ACK on a partial head | High, other small writes may wait longer |
 | `deferred` | Can a worker start with bytes ready? | One less wait per tunnel with TCP_DEFER_ACCEPT and a read at accept | High, changes when the clock starts for silent clients |
 | `recycle` | Can a worker use a socket again after both ends close? | 12 socket calls in 300 tunnels including startup | High, requires a fully closed socket and a fresh handshake |
 | `delay` | Can the first upload carry an ACK of the server reply? | No change in segment count. Leave out | Medium |
@@ -199,6 +199,14 @@ overhead includes startup and the lab. Counting a call to close a socket as free
 packets and the work of the peer. Recycle asks TCP_INFO for TCP_CLOSE after both ends finish,
 removes the watch and disconnects the socket with AF_UNSPEC. Only one such socket waits per worker.
 It still makes a new TCP connection, with a new authenticator, after the next request arrives.
+
+The original quiet relay was poor for a client using Nagle. With two writes 100 µs apart for
+the CONNECT head, the median wait for success was 40.7 ms. The revised relay asks for an
+immediate ACK on incomplete client heads. The median fell to 138 µs against 134 µs for splice.
+Omit the first pair and alternate Nagle off and on. There were 14 samples per setting for
+each control and 28 for the revision. In two further runs with whole heads and the private
+echo server, quiet sent 11,430 segments against 12,030 for splice over 600 tunnels each time.
+Test a slow server and short bodies before using this in a proxy.
 
 ### Taking parts away
 
@@ -268,6 +276,9 @@ p50 is 31, −2 and −5 µs higher for a request, and 47, 10 and 42 µs higher 
 At low load burst caught the median tunnel quickly and lost badly in the tail. A few rows
 even show a smaller tail through the proxy than without it. Repeat before drawing conclusions.
 
+Three more one-second runs at 300 tunnels/s gave burst a p99 of 0.85, 1.70 and 0.76 ms.
+Blood gave 2.22, 0.73 and 0.82 ms. The earlier 62 ms tail remains unexplained.
+
 ### Saturation
 
 For small requests, three one-second closed runs with 64 clients per binary and core count.
@@ -292,6 +303,23 @@ the three request runs the two busiest threads took 2.83 and 2.77 CPU seconds. O
 they took 0.90 and 0.89. One idle worker cannot explain the shortfall. On the other hand
 the level relay had 0.68 and 1.01 in one request run. Look next at how the two workers
 share the listener, sync on admission, and wait for the other processes.
+
+To separate work shared in the proxy from work shared elsewhere, run two generators with
+32 clients each. Pin the generators to two CPUs each, the proxy to one or two and the server
+to two. Keep all eight assignments distinct. When splitting a process give each half one CPU
+and its own listener. The table gives median total requests per second in thousands, across
+three one-second runs of each arrangement. Every request succeeded.
+
+| Proxy | One worker | Two workers | Two proxies | Two proxies and two servers |
+| --- | ---: | ---: | ---: | ---: |
+| Blood | 92.8 | 164.2 | 159.0 | 184.4 |
+| hot | 106.5 | 152.6 | 172.3 | 193.5 |
+
+With one shared server and no proxy, the two sets of three runs gave 188.6 and 222.6.
+Even two independent proxies reached only 1.71 and 1.62 times their single-worker rates
+against the shared server. Splitting the server too gave 1.99 and 1.82. The spread between
+the two identical controls is large. Check the upstream on the race machine before attributing
+the whole shortfall to coordination between workers.
 
 For bulk transfers, use the three earlier blocks with common coverage and the same two-core
 sample as above. This is the data rate that went with those CPU numbers.
@@ -335,6 +363,7 @@ the client watch in place until the client sends early.
 | Design | Question for the race | Evidence and risk |
 | --- | --- | --- |
 | `hot` | Can a smaller record raise saturation and cut the queue in S7? | About half the data misses at 512. High risk on return to the ordinary session |
+| `active` | Can waiting briefly for a reply shorten light and middle latency? | About 3–4 µs less to wake in the burst probe. Medium risk of a longer tail |
 | `tunnel` | How fast can a new tunnel open and pass its first bytes? | One less wait on a completed local handshake. Medium risk on a blocked transfer |
 | `direct` | How much can the ordinary state machine save on complete exchanges? | About a third fewer instructions at 512. Medium risk on partial replies |
 | `burst`, `group` | Can a short active wait or changing the order of service reduce the spread? | The long tail of burst needs another machine. Medium risk |
@@ -347,6 +376,13 @@ the send, and copy the new body. For each request set the answer deadline, and f
 the next request deadline. On a different event, partial message or blocked write, restore the
 session with its counters and the original time. Hand it all the remaining bytes. The table
 owns no connection or credential.
+
+Active uses hot and waits only for replies on those connections. On sending a request,
+allow twice the recent mean reply time from the start of the batch, up to 50 µs. Stop
+at the next timer or after 96 empty polls. A mean above 100 µs turns the wait off.
+Exclude time in empty polls from the estimate of spare capacity used when moving tunnels.
+The first two one-second idle checks per build after traffic found zero CPU ticks for both
+active and hot. Measure again over a longer idle period on the laptop.
 
 In tunnel, keep admission, authentication and the decision to enter the tunnel in the normal
 loop. When the request itself started a plain upstream dial, take a writable result immediately
