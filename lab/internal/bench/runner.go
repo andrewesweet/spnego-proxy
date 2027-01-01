@@ -243,9 +243,10 @@ type upstreamProc struct {
 	done   chan struct{}
 }
 
-func startUpstreamd(ctx context.Context, bin, cpus string) (*upstreamProc, error) {
+func startUpstreamd(ctx context.Context, bin, cpus string, environ ...string) (*upstreamProc, error) {
 	pctx, cancel := context.WithCancel(ctx)
 	cmd := exec.CommandContext(pctx, "taskset", "-c", cpus, bin, "-addr", "127.0.0.1:0", "-admin", "127.0.0.1:0")
+	cmd.Env = append(os.Environ(), environ...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		cancel()
@@ -397,6 +398,9 @@ func loadgenArgs(cfg load.Config, cpus int) []string {
 	if cfg.Mode == load.ModeS4 || cfg.Mode == load.ModeFlow {
 		procs = "0"
 	}
+	if cfg.Mode == load.ModeS1bulk {
+		procs = strconv.Itoa(besideProcs)
+	}
 	args := []string{
 		"-mode", string(cfg.Mode),
 		"-target", cfg.Target,
@@ -435,6 +439,9 @@ func loadgenArgs(cfg load.Config, cpus int) []string {
 	}
 	if cfg.DirectToken {
 		args = append(args, "-direct-token")
+	}
+	if cfg.Beside != "" {
+		args = append(args, "-beside", cfg.Beside)
 	}
 	if cfg.Both {
 		args = append(args, "-both")

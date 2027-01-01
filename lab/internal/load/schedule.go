@@ -215,7 +215,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	}
 	res.SchedulerCPUSeconds = schedCPU
 	res.Workers = make([]WorkerCPU, 0, workers)
-	var hist Histogram
+	var hist, apart Histogram
 	var workerStalls int64
 	for i := range stats {
 		st := &stats[i]
@@ -226,7 +226,11 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		workerStalls += st.Stalls
 		res.BytesSent += st.BytesSent
 		res.BytesReceived += st.BytesReceived
-		hist.Merge(&st.Hist)
+		if cfg.apart > 0 && i >= cfg.apart {
+			apart.Merge(&st.Hist)
+		} else {
+			hist.Merge(&st.Hist)
+		}
 		res.Workers = append(res.Workers, WorkerCPU{
 			Worker:  st.Worker,
 			Success: st.Success,
@@ -237,7 +241,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	} else {
 		res.StallsOver100ms = workerStalls
 	}
-	res.Latency, res.Buckets = hist.Summary(), hist.Buckets()
+	res.Latency, res.Buckets, res.Beside = hist.Summary(), hist.Buckets(), apart.Summary()
 	if res.DurationSeconds > 0 {
 		res.ThroughputRPS = float64(res.Success) / res.DurationSeconds
 	}

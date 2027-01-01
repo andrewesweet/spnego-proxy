@@ -60,7 +60,7 @@ var diagnosticMetrics = map[string][]string{
 	"S2mid":   {"p90_ms", "max_ms"},
 	"S2high":  {"p90_ms", "max_ms"},
 	"S3":      {"download_gib_per_s", "upload_gib_per_s", "download_lab_cpu_sec_per_gib", "upload_lab_cpu_sec_per_gib"},
-	"S1bulk":  {"p90_ms", "max_ms", "bulk_gib_per_s"},
+	"S1bulk":  {"p90_ms", "max_ms", "lab_p50_ms", "lab_p99_ms", "lab_p999_ms", "bulk_gib_per_s"},
 	"S3down":  {"cpu_sec_per_gib"},
 	"S3up":    {"cpu_sec_per_gib"},
 	"S3both":  {"down_gib_per_s", "up_gib_per_s", "cpu_sec_per_gib"},
@@ -288,18 +288,23 @@ func Run(ctx context.Context, opts Options) (*Summary, error) {
 	}
 	r.upstreams = map[string]*upstreamProc{}
 	for _, sc := range append([]string{""}, opts.Scenarios...) {
-		_, list := cpus.split(sc)
-		if r.upstreams[list] != nil {
+		key, list := upstreamFor(cpus, sc)
+		if r.upstreams[key] != nil {
 			continue
 		}
-		up, err := startUpstreamd(ctx, opts.UpstreamdBin, list)
+		var environ []string
+		if sc == "S1bulk" {
+			environ = []string{fmt.Sprintf("GOMAXPROCS=%d", besideProcs)}
+		}
+		up, err := startUpstreamd(ctx, opts.UpstreamdBin, list, environ...)
 		if err != nil {
 			return nil, err
 		}
 		defer func() { _ = up.stop() }()
-		r.upstreams[list] = up
+		r.upstreams[key] = up
 	}
-	r.up = r.upstreams[cpus.upstream]
+	key, _ := upstreamFor(cpus, "")
+	r.up = r.upstreams[key]
 	kdc, err := env.StartKDC(ctx)
 	if err != nil {
 		return nil, err
@@ -546,8 +551,8 @@ func (r *runner) runScenario(ctx context.Context, sc string, c Contestant, opts 
 	winStart := time.Now()
 	before := sampleOtherCPU()
 	r.genCPUList, r.upCPUList = "", ""
-	_, list := r.cpus.split(sc)
-	r.scenario, r.up = sc, r.upstreams[list]
+	key, _ := upstreamFor(r.cpus, sc)
+	r.scenario, r.up = sc, r.upstreams[key]
 	restore, err := widenPorts(sc)
 	if err != nil {
 		row = r.initRow(sc, block, pos, c, opts.Budget, mask)

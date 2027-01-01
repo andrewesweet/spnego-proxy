@@ -56,6 +56,7 @@ func main() {
 	flag.IntVar(&cfg.IdleTunnels, "idle", 0, "idle tunnel count (S5)")
 	flag.DurationVar(&hold, "hold", time.Second, "idle hold duration (S5)")
 	flag.IntVar(&cfg.ProbeSize, "probe", 0, "idle probe payload bytes (S5)")
+	flag.StringVar(&cfg.Beside, "beside", "", "host:port of the upstream, which S1bulk also asks without the proxy")
 	flag.BoolVar(&cfg.Upload, "upload", false, "direction of S3 and flow: upload instead of download")
 	flag.BoolVar(&cfg.Both, "both", false, "directions of S3 and flow: half of the connections of S3 upload, and each tunnel of flow carries both")
 	flag.IntVar(&cfg.SlowReaders, "slow-readers", 0, "slow readers beside S1 load (S6)")

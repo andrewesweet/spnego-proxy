@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"syscall"
 	"time"
 
@@ -127,7 +128,7 @@ func (r *runner) checkToken(row *Row, tokens []string) {
 
 func (r *runner) checkTokenOf(c Contestant, row *Row, tokens []string) {
 	if !c.direct() {
-		r.checkToken(row, tokens)
+		r.checkToken(row, slices.DeleteFunc(slices.Clone(tokens), load.OwnToken))
 	}
 }
 
@@ -189,7 +190,7 @@ func (r *runner) runRequests(ctx context.Context, name string, c Contestant, bud
 		cfg.QueueCap = queueFor(rate, cfg.Conns)
 	}
 	if name == "S1bulk" {
-		cfg.Mode, cfg.Tunnels = load.ModeS1bulk, bulkBeside
+		cfg.Mode, cfg.Tunnels, cfg.Beside = load.ModeS1bulk, bulkBeside, r.up.addr
 	}
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
@@ -246,6 +247,7 @@ func (r *runner) runRequests(ctx context.Context, name string, c Contestant, bud
 		row.fillLatency(gen)
 	}
 	if name == "S1bulk" {
+		row.Metrics["lab_p50_ms"], row.Metrics["lab_p99_ms"], row.Metrics["lab_p999_ms"] = gen.Beside.P50Ms, gen.Beside.P99Ms, gen.Beside.P999Ms
 		row.Metrics["bulk_gib_per_s"] = gen.BytesPerSecond / (1 << 30)
 		if gen.BulkTunnels != bulkBeside || gen.BulkErrors.Total() != 0 {
 			invalidate(&row, fmt.Sprintf("bulk tunnels %d != %d, errors=%d", gen.BulkTunnels, bulkBeside, gen.BulkErrors.Total()))
@@ -342,7 +344,7 @@ func (r *runner) runTunnels(ctx context.Context, name string, c Contestant, budg
 		row.Metrics["throughput_rps"] = gen.ThroughputRPS
 	} else {
 		row.Metrics["tunnels_per_s"] = gen.ThroughputRPS
-		if !c.direct() {
+		if row.ProxyCPUShare < proxyIsLimit && !c.direct() {
 			dropIfHelperLimited(&row, "tunnels_per_s")
 		}
 	}

@@ -70,12 +70,14 @@ type Config struct {
 	ProbeSize     int
 	Upload        bool
 	Both          bool
+	Beside        string // S1bulk: the upstream, asked without the proxy at the same time
 	SlowReaders   int
 	SlowRate      int
 	SlowBody      int
 	StepDuration  time.Duration
 	FinalDuration time.Duration
 
+	apart        int // workers from this one on are counted by themselves, 0 for none
 	preSchedule  func()
 	postSchedule func()
 	stalls       *stallTracker
@@ -213,6 +215,7 @@ type Result struct {
 	SlowBytes           int64          `json:"slow_bytes,omitempty"`
 	SlowFinished        int64          `json:"slow_finished,omitempty"`
 	SlowErrors          Errors         `json:"slow_errors,omitempty"`
+	Beside              LatencySummary `json:"beside,omitzero"`
 	BulkTunnels         int64          `json:"bulk_tunnels,omitempty"`
 	BulkErrors          Errors         `json:"bulk_errors,omitzero"`
 	Steps               []StepResult   `json:"steps,omitempty"`
@@ -562,13 +565,21 @@ func timevalSeconds(tv syscall.Timeval) float64 {
 
 var tokenCounter atomic.Uint64
 
+const ownToken = "loadgen-"
+
+// OwnToken tells the token of a request without a proxy from one that a proxy got from Kerberos.
+func OwnToken(token string) bool {
+	raw, err := base64.StdEncoding.DecodeString(token)
+	return err == nil && strings.HasPrefix(string(raw), ownToken)
+}
+
 func fakeToken() string {
 	buf := make([]byte, 12)
 	_, _ = rand.Read(buf)
 	var ctr [8]byte
 	binary.BigEndian.PutUint64(ctr[:], tokenCounter.Add(1))
 	buf = append(buf, ctr[:]...)
-	raw := append([]byte("loadgen-"), buf...)
+	raw := append([]byte(ownToken), buf...)
 	return base64.StdEncoding.EncodeToString(raw)
 }
 

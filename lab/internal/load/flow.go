@@ -144,11 +144,25 @@ func runFlow(ctx context.Context, cfg *Config, res *Result) error {
 	return nil
 }
 
+// runS1bulk also asks the upstream itself, with a quarter as many requests. Their latency is the part of the lab under the same load.
 func runS1bulk(ctx context.Context, cfg *Config, res *Result) error {
 	var f *flows
+	workers, straight := cfg.Conns, *cfg
+	if cfg.Beside != "" {
+		straight.Target, straight.DirectToken = cfg.Beside, true
+		cfg.apart = cfg.Conns
+		workers += max(1, cfg.Conns/4)
+		cfg.Rate *= float64(workers) / float64(cfg.Conns)
+	}
+	worker := func(ctx context.Context, c *Config, cs *connSet, id int, ch <-chan slot, started, completed *atomic.Int64, st *workerStat, readyDone func()) {
+		if id >= cfg.Conns {
+			c = &straight
+		}
+		s1Worker(ctx, c, cs, id, ch, started, completed, st, readyDone)
+	}
 	cfg.preSchedule = func() { f, _ = startFlows(ctx, cfg, flowDown) }
 	cfg.postSchedule = func() { f.finish() }
-	if err := executeScheduled(ctx, cfg, res, cfg.Conns, s1Worker); err != nil {
+	if err := executeScheduled(ctx, cfg, res, workers, worker); err != nil {
 		return err
 	}
 	res.BulkErrors = f.errs

@@ -19,6 +19,9 @@ func runFlowThrough(t *testing.T, mode Mode, f *fault, up, both bool, at int64) 
 	defer srv.Close()
 	cfg := baseConfig(mode, startBulkRelay(t, srv.Addr, f, up, at))
 	cfg.Upload, cfg.Both, cfg.Tunnels, cfg.Conns = up && !both, both, 2, 2
+	if mode == ModeS1bulk {
+		cfg.Beside = srv.Addr
+	}
 	cfg.Duration, cfg.Timeout, cfg.Rate = 100*time.Millisecond, 700*time.Millisecond, 200
 	res, err := Run(context.Background(), cfg)
 	if err != nil {
@@ -74,8 +77,11 @@ func TestBothDirectionsOfBodies(t *testing.T) {
 
 func TestSmallRequestsBesideFlows(t *testing.T) {
 	res, st := runFlowThrough(t, ModeS1bulk, nil, false, false, 0)
-	if res.Success != 20 || res.Latency.Count != 20 || res.Errors.Total() != 0 || res.BulkTunnels != 2 || res.BulkErrors.Total() != 0 || res.BytesReceived == 0 {
+	if res.Success != 30 || res.Latency.Count != 20 || res.Beside.Count != 10 || res.Errors.Total() != 0 || res.BulkTunnels != 2 || res.BulkErrors.Total() != 0 || res.BytesReceived == 0 {
 		t.Errorf("%+v, upstream %+v", res, st)
+	}
+	if fakes := len(st.TokenSample); fakes == 0 || !OwnToken(fakeToken()) || OwnToken("bWl4") {
+		t.Error("the lab mixes up its own tokens and those of a proxy")
 	}
 	lost, _ := runFlowThrough(t, ModeS1bulk, &bulkFaults[1], false, false, 100_000)
 	if lost.BulkTunnels > 1 && lost.Errors.Total() == 0 {

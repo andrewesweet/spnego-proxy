@@ -12,7 +12,17 @@ import (
 const (
 	dataFlows  = 16
 	bulkBeside = 4
+	// Each tunnel keeps one Go processor busy. With fewer the small requests would wait for the lab and not for the proxy.
+	besideProcs = 16
 )
+
+func upstreamFor(cpus helperCPUs, scenario string) (key, list string) {
+	_, list = cpus.split(scenario)
+	if scenario == "S1bulk" {
+		return list + " " + scenario, list
+	}
+	return list, list
+}
 
 // runData moves as much as it can for a fixed time: S3down, S3up and S3both with bodies of 1 MiB, S4down, S4up and S4both in tunnels.
 func (r *runner) runData(ctx context.Context, name string, c Contestant, opts Options, mask string, block, order int) Row {
@@ -83,7 +93,7 @@ func (r *runner) runData(ctx context.Context, name string, c Contestant, opts Op
 			row.Metrics["down_gib_per_s"] = gib(gen.BytesReceived) / gen.DurationSeconds
 			row.Metrics["up_gib_per_s"] = gib(gen.BytesSent) / gen.DurationSeconds
 		}
-		if !c.direct() {
+		if row.ProxyCPUShare < proxyIsLimit && !c.direct() {
 			dropIfHelperLimited(&row, "gib_per_s")
 		}
 	}

@@ -176,7 +176,7 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
 ```
 
 - **S2max** is S2 with 64 clients that each open the next tunnel as soon as the last one is closed. It judges `tunnels_per_s`.
-  Like S1max it drops the figure if generator or upstream use 70 % of their CPUs or more.
+  It drops the figure if generator or upstream use 70 % of their CPUs or more while the proxy still has time to spare.
   In its own network namespace the lab gives S2max, S2light, S2mid and S2high 64,000 ports instead of 28,000. Linux waits a second before it
   uses the port of a closed connection again, and it looks through one half of the ports first. So with 28,000 each new connection
   becomes expensive from 14,000 tunnels/s on, and with 64,000 from 32,000. Beyond that S2max measures the search for ports too, and with
@@ -213,10 +213,11 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
 - All six judge `gib_per_s`, both directions together, on one core and on two. S3both and S4both also show each direction.
 - **S1bulk** is S1light with 4 tunnels beside it that download as fast as they can. It judges the latency of the small requests and
   shows the data rate of the tunnels with an interval, because a proxy can buy the one with the other. On one core both share one loop.
-  Race it together with S1light, which has the same rate without the tunnels. It has no `direct`: without a proxy the tunnels
-  would have no limit but the lab.
+  Race it together with S1light, which has the same rate without the tunnels. It has no `direct`, because without a proxy the tunnels
+  would have no limit but the lab. Instead it sends a quarter as many requests straight to the upstream at the same time. Their
+  latency is the part of the lab under the same load: `lab_p50_ms`, `lab_p99_ms` and `lab_p999_ms`.
 - **Sending costs the lab most.** On its own choice of CPUs the lab gives the sending side of S4up and S4down three quarters of them.
-  As before, a rate is dropped if a helper uses 70 % of its CPUs or more.
+  A rate is dropped if a helper uses 70 % of its CPUs or more while the proxy still has time to spare.
 - **Who was the limit?** For S1max, S2max and the six scenarios above the report shows how busy the proxy, the generator and the upstream were, and
   which share of the rate of `direct` the program reached. A proxy that uses 95 % or more of its CPUs is the limit itself. One that
   uses less waited, most often for the lab, and its rate is not its ceiling. That matters most with `-budget 2`. Then give the
