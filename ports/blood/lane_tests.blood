@@ -914,6 +914,32 @@ test "an answer over TLS survives a write that failed before it was read" {
     }
 }
 
+test "a server can finish after the poller has returned the next client event" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        for _ in 0..3 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert read_wire(mut far)
+            far.rx.clear()
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            r.go_on()
+        }
+        say(mut r.client, GET_ONE)
+        assert r.woken() == 1
+        let ev = r.ready[0]
+        assert ev.readable && ev.token.raw >> SLOT_BITS == r.l.slots[0].session.client.serial
+        far.finish = true
+        assert flush(mut far)
+        r.l.on_event(r.hub, ev, 0)
+        assert !read_wire(mut far) && far.eof && far.rx.is_empty()
+        close_wire(far)
+        r.end()
+    }
+}
+
 test "a client that is quiet stays watched, and one that sends too early does not spin the loop" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let r = new_rig()?
@@ -2276,5 +2302,34 @@ test "two compact clients keep their own patterns and replies apart" {
         }
         assert p.one.runs.pairs[0].count == 1 && p.one.runs.pairs[1].count == 3
         p.end()
+    }
+}
+
+test "the dense array keeps a wake until the session takes it back" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        r.hub.config.read_timeout = Timeout.of(9 * SECOND)
+        r.hub.config.response_timeout = Timeout.of(2 * SECOND)
+        for _ in 0..3 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert read_wire(mut far)
+            far.rx.clear()
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            r.go_on()
+        }
+        assert r.l.runs.pairs[0].client >= 0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2 * SECOND.to_i64() })
+        r.l.fire_timers(r.hub, 2 * SECOND)
+        assert r.l.runs.pairs[0].queued == 9 * SECOND
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        assert r.l.runs.pairs[0].waiting && r.l.runs.pairs[0].queued == 4 * SECOND
+        r.l.resume(0)
+        assert r.l.slots[0].queued == 4 * SECOND && r.l.runs.pairs[0].client < 0
+        close_wire(far)
+        r.end()
     }
 }

@@ -2,18 +2,20 @@ namespace proxy
 
 /// A pair in this table owes either a whole request or a whole answer. The
 /// ordinary session stays at the start of the first request until we leave.
+@repr(C) @align(64)
 struct Run {
-    model: Model = Model {}
     client: i32 = -1
     server: i32 = -1
     from: u64 = 0
     back: u64 = 0
-    waiting: bool = false
     mark: u64 = 0
     count: u64 = 0
     sent: u64 = 0
     returned: u64 = 0
-    body: u64 = 0
+    queued: u64 = NEVER
+    waiting: bool = false
+    body: u16 = 0
+    model: Model = Model {}
 }
 
 struct Runs {
@@ -29,31 +31,33 @@ fn Wire.available(w: Wire) -> bool {
 
 /// Only the two patterns learned on this connection can establish a run.
 /// Their bytes stay with the owner. Each answer brings its own body.
-fn Session.run(s: Session) -> Run {
+fn Session.run(s: Session, queued: u64) -> Option<Run> {
     if !(s.phase is .Head) || s.stopping || !s.is_settled() || !s.client.available() || !s.server.available() ||
-        s.has_parked() || s.work[0].unsent != 0 || s.work[0].pattern is .None { return Run {} }
-    let .Some(kept) = s.work[0].request else { return Run {} }
-    if !(kept.view().framing is .Empty) { return Run {} }
-    let .Some(req) = s.work[0].pattern else { return Run {} }
-    let .Some(rep) = s.work[0].seen else { return Run {} }
-    if rep.view().to_head != kept.view().head.method_is("HEAD") { return Run {} }
+        s.has_parked() || s.work[0].unsent != 0 || s.work[0].pattern is .None { return .None }
+    let .Some(kept) = s.work[0].request else { return .None }
+    if !(kept.view().framing is .Empty) { return .None }
+    let .Some(req) = s.work[0].pattern else { return .None }
+    let .Some(rep) = s.work[0].seen else { return .None }
+    if rep.view().to_head != kept.view().head.method_is("HEAD") { return .None }
     let body: u64 = match rep.view().framing {
-        .Length(n) => if n == 0 || n > HEAD_READ { return Run {} } else { n },
+        .Length(n) => if n == 0 || n > HEAD_READ { return .None } else { n },
         .Empty => 0,
-        _ => return Run {},
+        _ => return .None,
     }
-    if rep.view().pattern.went.len() > HEAD_READ { return Run {} }
-    if rep.view().pattern.came.len() + body > HEAD_READ || req.view().went.len() > HEAD_READ { return Run {} }
-    Run {
+    if rep.view().pattern.went.len() > HEAD_READ { return .None }
+    if rep.view().pattern.came.len() + body > HEAD_READ || req.view().went.len() > HEAD_READ { return .None }
+    let .Some(model) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end) else { return .None }
+    .Some(Run {
         client: s.client.fd, server: s.server.fd, from: s.client.serial, back: s.server.serial, mark: s.mark
-        body, model: Model.of(req.view(), rep.view().pattern, rep.view().date_from_end)
-    }
+        body: body.to_u16(), queued, model
+    })
 }
 
 fn Lane.resume(mut l: Lane, i: u64) {
     if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return }
-    let r = std.mem.replace(mut l.runs.pairs[i], Run {})
-    l.slots[i].session.restore(r)
+    l.slots[i].queued = l.runs.pairs[i].queued
+    l.slots[i].session.restore(l.runs.pairs[i])
+    l.runs.pairs[i].client = -1
 }
 
 fn Session.restore(mut s: Session, r: Run) {
@@ -92,8 +96,8 @@ fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut o
     out.clear()
     if r.waiting {
         let head = r.model.fit(true, input.view_range(0, n), mut out)
-        if head == 0 || n != head + r.body { return .Input(n) }
-        let offset = r.model.date
+        if head == 0 || n != head + r.body.to_u64() { return .Input(n) }
+        let offset = r.model.date.to_u64()
         if offset > 0 {
             date.turn_to(std.sys.Clock.wall())
             out.copy_from_str(out.len() - offset, date.text, 0, date.text.len())

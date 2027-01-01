@@ -346,7 +346,7 @@ fn same_fit(p: HeadPattern, m: Model, reply: bool, input: [u8]) -> bool {
 fn same_model(w: Work, request: [u8], answer: [u8]) -> bool {
     let .Some(req) = w.pattern else { return true }
     let .Some(rep) = w.seen else { return true }
-    let m = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end)
+    let .Some(m) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end) else { return true }
     same_fit(req.view(), m, false, request) && same_fit(rep.view().pattern, m, true, answer)
 }
 
@@ -356,7 +356,7 @@ test "packed spans accept and rewrite the same heads at every split" {
         came: std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n"))
         went: std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nVia: b\r\n\r\n")), gaps: []
     }
-    let m = Model.of(p, answer, 0)
+    let .Some(m) = Model.of(p, answer, 0) else { assert false; return }
     for path in ["/one", "/a/long?path", "/", "bad path", "/".repeat(LAST_HEAD)] {
         let wire = "GET $path HTTP/1.1\r\nX: different\r\n\r\nbody"
         for end in 0..wire.len() + 1 {
@@ -365,4 +365,15 @@ test "packed spans accept and rewrite the same heads at every split" {
     }
     let wire = "HTTP/1.1 200 OK\r\n\r\nbody"
     for end in 0..wire.len() + 1 { assert same_fit(answer, m, true, wire[0..end]) }
+}
+
+test "the dense array leaves an oversized pattern to its session" {
+    assert std.mem.size_of<Run>() == 704
+    for extra in 0..2 {
+        let n = INLINE_BYTES / 2 + extra
+        let p = HeadPattern { came: std.bytes.Bytes.zeroed(n), went: std.bytes.Bytes.zeroed(n), gaps: [] }
+        let m = Model.of(p, p, 0)
+        if extra == 0 { assert m is .Some(row) && row.used.to_u64() == INLINE_BYTES }
+        else { assert m is .None }
+    }
 }
