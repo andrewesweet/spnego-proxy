@@ -1025,6 +1025,14 @@ fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64
     }
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
+    if l.slots[i].session.phase is .Head {
+        // Keep the read watch during setup unless the client sends more.
+        if !watch_wire(mut l.poller, i, mut l.slots[i].session.client, true, false) {
+            l.close(hub, i, true)
+            return
+        }
+        let _ = l.read_client(i)
+    }
     l.serve(hub, i, now)
 }
 

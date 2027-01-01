@@ -1697,6 +1697,22 @@ fn Pair.newcomer(mut p: Pair) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, 
     p.clients.push(wire_on(near))
 }
 
+test "admission reads a waiting prefix and leaves the rest to the next event" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(0)?
+        let (near, side) = socket_pair()
+        p.clients.push(wire_on(near))
+        say(mut p.clients[0], "CON")
+        let _ = p.hub.active.fetch_add(1, .SeqCst)
+        p.one.admit(p.hub, side, loopback(0), 0, Place { queued: false })
+        assert p.one.slots[0].session.client.rx.len() == 3 && p.one.slots[0].session.client.watched == READ
+        say(mut p.clients[0], "NECT ")
+        p.go_on()
+        assert p.one.slots[0].session.client.rx.len() == 8
+        p.end()
+    }
+}
+
 test "a slot takes no new client before the round is over" {
     provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for moves in [false, true] {

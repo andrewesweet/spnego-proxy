@@ -2519,3 +2519,19 @@ visits every other ready event. The test with a listening socket and
 busy tunnels failed with the old rule. With this one it takes eight
 of ten waiting clients, or all four if only four wait. Watch for
 uneven shares on two workers and longer waits beside a burst.
+
+## 1 January 2027, read at admission in a busy loop
+
+Start with wave. When an admitted client can send a head, watch
+for more input and try one ordinary non-blocking read straight
+away. The watch can stay through setup if the client sends nothing
+more. Keep the normal path for a partial head, a failed read or a
+client that has nothing ready. There is no change to the listener
+or to the point where a silent client's clock starts.
+
+A test sends the first three bytes before admission and another
+five later. It failed on wave with zero bytes read at admission.
+Here the worker has three bytes before the next wait and eight
+afterwards. Compare with wave. Reading at once may save a turn or
+spend a call on an empty socket. It also brings the cost of the
+first head into the loop that takes a group of new clients.
