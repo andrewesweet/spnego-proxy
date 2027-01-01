@@ -358,6 +358,12 @@ below Goose's count. The effect on throughput needs the race. A trace of Blood a
 1,543 changes to the poller for 13,336 requests, mostly at startup. The loop already leaves
 the client watch in place until the client sends early.
 
+At 512 connections the simulated read misses were 55.3 for Blood, 33.6 for Goose, 53.1 for
+direct and 30.4 for hot. The rest were write misses. Direct cut the instruction count to
+about Goose's but still read almost as many cold lines as Blood. Comparing direct with hot
+at 64 and 512 clients should help separate the effect of this extra traffic from the cost of
+the code itself. The simulation alone cannot explain Goose's lead in S7.
+
 ### Designs for the next comparison, in order
 
 | Design | Question for the race | Evidence and risk |
@@ -381,8 +387,18 @@ Active uses hot and waits only for replies on those connections. On sending a re
 allow twice the recent mean reply time from the start of the batch, up to 50 µs. Stop
 at the next timer or after 96 empty polls. A mean above 100 µs turns the wait off.
 Exclude time in empty polls from the estimate of spare capacity used when moving tunnels.
-The first two one-second idle checks per build after traffic found zero CPU ticks for both
-active and hot. Measure again over a longer idle period on the laptop.
+
+To check that the proxy rests, send 120 requests over eight connections, open 64 tunnels,
+and measure the next 30 seconds from one second after the generator starts opening them.
+Check that all 64 are open before measuring, and that each answers a probe afterwards.
+All six runs passed. Sum the first column of schedstat over all threads of the proxy at
+both ends of this interval. Each row is one sample per build with the closing profile.
+The differences are too small to rank. None kept a worker polling throughout the hold.
+
+| CPU in 30 idle seconds, ms | Blood | hot | active |
+| --- | ---: | ---: | ---: |
+| One worker | 0.95 | 1.31 | 1.12 |
+| Two workers | 1.98 | 1.46 | 1.21 |
 
 In tunnel, keep admission, authentication and the decision to enter the tunnel in the normal
 loop. When the request itself started a plain upstream dial, take a writable result immediately
@@ -416,3 +432,33 @@ counted skipped events too. The table uses elapsed time and batch size, which we
 At light load there is usually nobody ahead in the batch. At saturation the worker spends almost
 half the wait serving earlier events. Changing the order alone can move that delay between clients.
 A faster turn can shorten it for everyone.
+
+### Scouting builds
+
+Each proxy has a branch named `compete/blood-ceiling-` followed by its name below.
+Build from this directory in that checkout, with `out` an absolute directory and
+`name` the name in the first column.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --pgo use=proxy.profdata -o "$out/$name"
+```
+
+| Proxy | Commit | Blood tests | KDC tests |
+| --- | --- | ---: | ---: |
+| hot | `195c7c34` | 328 | 9 |
+| active | `26050ef3` | 329 | 9 |
+| direct | `c398fb43` | 327 | 9 |
+| tunnel | `e5dcb5b4` | 327 | 9 |
+
+The nine KDC tests run separately. Each branch passed check and lint. All four passed the
+245 wire requirements with one worker using the closing profile. Hot and active passed them
+with two workers as well. The 21 native requirements are outside this check. These are
+experiments. Full checks on the final builds come later.
+
+Each profile covers S1max, 512 connections, changing fields, S2, S3 and S4. The last three
+training jobs shared one booking of the lab. For those jobs the profile script used the
+same prebuilt lab program in a fresh private network for each load. Each proxy built twice
+with no stale functions. The two binaries of each were identical. With each trained binary
+on one and two workers, the generator completed 1,000 requests, 75 new tunnels and a 16 MiB
+transfer each way across four tunnels. No arrival was missed. These short runs check the
+builds only.
