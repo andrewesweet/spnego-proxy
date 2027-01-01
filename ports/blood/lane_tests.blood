@@ -2477,3 +2477,32 @@ test "a short read of a long answer still leaves its next bytes in a pipe" {
         }
     }
 }
+
+test "the dense array keeps a wake until the session takes it back" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        r.hub.config.read_timeout = Timeout.of(9 * SECOND)
+        r.hub.config.response_timeout = Timeout.of(2 * SECOND)
+        for _ in 0..3 {
+            say(mut r.client, GET_ONE)
+            r.go_on()
+            assert read_wire(mut far)
+            far.rx.clear()
+            say(mut far, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            r.go_on()
+        }
+        assert r.l.runs.pairs[0].client >= 0
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 2 * SECOND.to_i64() })
+        r.l.fire_timers(r.hub, 2 * SECOND)
+        assert r.l.runs.pairs[0].queued == 9 * SECOND
+        say(mut r.client, GET_ONE)
+        r.go_on()
+        assert r.l.runs.pairs[0].waiting && r.l.runs.pairs[0].queued == 4 * SECOND
+        r.l.resume(0)
+        assert r.l.slots[0].queued == 4 * SECOND && r.l.runs.pairs[0].client < 0
+        close_wire(far)
+        r.end()
+    }
+}

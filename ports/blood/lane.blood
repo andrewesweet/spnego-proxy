@@ -1212,11 +1212,13 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
     if l.watch(i) {
-        if l.runs.pairs.len() <= i {
-            l.runs.pairs.reserve(i + 1 - l.runs.pairs.len())
-            while l.runs.pairs.len() <= i { l.runs.pairs.push(Run {}) }
+        if l.slots[i].session.run(l.slots[i].queued) is .Some(row) {
+            if l.runs.pairs.len() <= i {
+                l.runs.pairs.reserve(i + 1 - l.runs.pairs.len())
+                while l.runs.pairs.len() <= i { l.runs.pairs.push(Run {}) }
+            }
+            l.runs.pairs[i] = row
         }
-        l.runs.pairs[i] = l.slots[i].session.run()
         l.arm(hub, i)
     } else { l.close(hub, i, true) }
 }
@@ -1559,8 +1561,13 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
 
 fn Lane.arm(mut l: Lane, hub: Hub, i: u64) {
     let due = l.due_of(hub, i)
-    if due >= l.slots[i].queued { return }
-    l.slots[i].queued = due
+    if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
+        if due >= l.runs.pairs[i].queued { return }
+        l.runs.pairs[i].queued = due
+    } else {
+        if due >= l.slots[i].queued { return }
+        l.slots[i].queued = due
+    }
     l.timers.push(std.Reverse { value: Due { at: due, slot: i } })
 }
 
@@ -1582,8 +1589,13 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
     while l.timers.peek_cloned() is .Some(top) && top.value.at <= now {
         let _ = l.timers.pop()
         let i = top.value.slot
-        if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
-        l.slots[i].queued = NEVER
+        if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
+            if l.runs.pairs[i].queued != top.value.at { continue }
+            l.runs.pairs[i].queued = NEVER
+        } else {
+            if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
+            l.slots[i].queued = NEVER
+        }
         if l.due_of(hub, i) > now {
             l.arm(hub, i)
             continue

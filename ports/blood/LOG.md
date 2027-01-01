@@ -2512,3 +2512,19 @@ Build as for whole with a fresh profile of all six loads.
 ```sh
 BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/blend"
 ```
+
+### A dense array of active requests
+
+`dense` starts with models. In each worker, a slot number indexes
+one 704-byte row. Grow the array only when a repeated exchange can
+use it. Keep the two serials, descriptors, counters and timer in
+the first line. The rest holds the direction, body length, layout
+of the two patterns and up to 544 bytes. A larger pair stays in
+the session. The matching rules and the check on reuse stay the same.
+
+While the row is active it owns the queued time. Copy it back on
+leaving. An earlier timeout can still replace the wake. Check the
+active row before the session when taking a timer from the heap.
+The new tests cover both sides of the size limit and a wake that
+comes due while waiting for a request, moves earlier on the request
+and goes back to the session before the answer.

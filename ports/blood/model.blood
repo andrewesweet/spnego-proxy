@@ -1,70 +1,79 @@
 namespace proxy
 
-/// Between gaps, compare the whole input span. Its common prefix with
-/// the output can go straight from this read to the outgoing head.
-@derive(Copy)
+/// Longer patterns stay in the ordinary session. Each direction has
+/// at most four gaps and ends with a fixed piece.
+const INLINE_BYTES: u64 = 544
+
+@repr(C) @derive(Copy)
 struct Piece {
-    start: u32
-    fixed: u32
-    common: u32
-    extra: u32
-    path: bool
+    fixed: u16 = 0
+    common: u16 = 0
+    extra: u16 = 0
+    path: bool = false
 }
 
-/// Both directions of one run, owned by that connection. Each direction
-/// ends in a fixed piece, even if its length is zero.
+@repr(C)
 struct Model {
-    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
-    pieces: Vec<Piece> = []
-    split: u64 = 0
-    date: u64 = 0
+    date: u16 = 0
+    split: u8 = 0
+    count: u8 = 0
+    reply_at: u16 = 0
+    used: u16 = 0
+    pieces: [Piece; 10] = [Piece {}; 10]
+    bytes: [u8; 544] = [0; 544]
 }
 
-fn Model.of(req: HeadPattern, rep: HeadPattern, date: u64) -> Model {
-    let m = Model {
-        date, pieces: Vec.with_capacity(req.gaps.len() + rep.gaps.len() + 2)
-        bytes: std.bytes.Bytes.with_capacity(req.came.len() + req.went.len() + rep.came.len() + rep.went.len())
-    }
-    m.add(req)
-    m.split = m.pieces.len()
-    m.add(rep)
-    m
+fn Model.of(req: HeadPattern, rep: HeadPattern, date: u64) -> Option<Model> {
+    if date > HEAD_READ { return .None }
+    let m = Model { date: date.to_u16() }
+    if !m.add(req) { return .None }
+    m.split = m.count
+    m.reply_at = m.used
+    if !m.add(rep) { return .None }
+    .Some(m)
 }
 
-fn Model.add(mut m: Model, p: HeadPattern) {
+fn Model.add(mut m: Model, p: HeadPattern) -> bool {
     let (from, sent): (u64, u64) = (0, 0)
     for g in p.gaps {
-        m.keep(p.came.view_range(from, g.from), p.went.view_range(sent, g.sent), g.path)
+        if !m.keep(p.came.view_range(from, g.from), p.went.view_range(sent, g.sent), g.path) { return false }
         from = g.to
         sent = g.sent + g.to - g.from
     }
     m.keep(p.came.view_range(from, p.came.len()), p.went.view_range(sent, p.went.len()), false)
 }
 
-fn Model.keep(mut m: Model, came: [u8], went: [u8], path: bool) {
+fn Model.keep(mut m: Model, came: [u8], went: [u8], path: bool) -> bool {
     let common = std.bytes.common_prefix_len(came, went)
-    m.pieces.push(Piece {
-        start: m.bytes.len().to_u32(), fixed: came.len.to_u32(), common: common.to_u32()
-        extra: (went.len - common).to_u32(), path
-    })
-    m.bytes.push_bytes(came)
-    m.bytes.push_bytes(went[common..went.len])
+    let extra = went.len - common
+    let start = m.used.to_u64()
+    let after = start + came.len
+    if after + extra > INLINE_BYTES || m.count >= 10 { return false }
+    m.pieces[m.count.to_u64()] = Piece {
+        fixed: came.len.to_u16(), common: common.to_u16(), extra: extra.to_u16(), path
+    }
+    let _ = std.slice.copy_from(mut m.bytes[start..after], came)
+    let _ = std.slice.copy_from(mut m.bytes[after..after + extra], went[common..went.len])
+    m.used = (after + extra).to_u16()
+    m.count += 1
+    true
 }
 
 /// The caller discards the scratch output on a miss.
 fn Model.fit(m: Model, reply: bool, input: [u8], mut out: std.bytes.Bytes) -> u64 {
-    let first = if reply { m.split } else { 0 }
-    let limit = if reply { m.pieces.len() } else { m.split }
+    let first = if reply { m.split.to_u64() } else { 0 }
+    let limit = if reply { m.count.to_u64() } else { m.split.to_u64() }
+    let start = if reply { m.reply_at.to_u64() } else { 0 }
     let at: u64 = 0
     for i in first..limit {
         let p = m.pieces[i]
         let end = at + p.fixed.to_u64()
         if end > LAST_HEAD || end > input.len { return 0 }
-        let start = p.start.to_u64()
         let after = start + p.fixed.to_u64()
-        if !std.bytes.eq(input[at..end], m.bytes.view_range(start, after)) { return 0 }
+        if !std.bytes.eq(input[at..end], m.bytes[start..after]) { return 0 }
         if p.common > 0 { out.push_bytes(input[at..at + p.common.to_u64()]) }
-        if p.extra > 0 { out.push_bytes(m.bytes.view_range(after, after + p.extra.to_u64())) }
+        start = after + p.extra.to_u64()
+        if p.extra > 0 { out.push_bytes(m.bytes[after..start]) }
         at = end
         if i + 1 < limit {
             let next = value_end(input, at, p.path)
