@@ -2733,3 +2733,16 @@ Either event can bring a batch of first reads. Clients after
 that work use their own check or join the next group. With
 the old rule the test found a quiet mark beyond the listener.
 It now checks both kinds of event.
+
+## 1 January 2027, post the group before local work
+
+On a shared listener the first read could start many local
+requests before the other worker got its group. Leave the
+local sockets on their read watches until the next turn.
+The receiver can read straight away. A worker alone still
+reads at the accept. This needs no list of clients to resume.
+
+With the previous rule the test found three bytes on the
+accepting worker before the next turn. It now finds none.
+Both workers have all eight bytes after the second write.
+A separate test keeps the early read on a sole worker.

@@ -1060,7 +1060,8 @@ fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move 
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
-    l.start_serving(hub, i, now)
+    // Do not make the other worker wait for local requests before it gets its share.
+    if hub.lanes == 1 { l.start_serving(hub, i, now) } else { l.serve(hub, i, now) }
 }
 
 fn Lane.start_serving(mut l: Lane, hub: Hub, i: u64, now: u64)
