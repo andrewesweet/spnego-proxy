@@ -1,0 +1,71 @@
+namespace proxy
+
+/// A loopback endpoint for comparing CONNECT with and without a relay.
+/// It never dials out. Run only with trusted clients in a private network.
+pub fn echo_main() -> u8 needs { std.sys.Host, Sockets } {
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: BACKLOG }) else { return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
+    prepare_listener(listener, 0)
+    if (try std.sys.Net.set_nonblocking(listener, true)).is_err() { return 1 }
+    let .Ok(port) = try std.sys.Net.local_port(listener) else { return 1 }
+    let .Ok(poller) = try std.sys.Poll.open() else { return 1 }
+    let fd = listener.borrow().raw_fd()
+    let done = try serve_echo(fd, port, mut poller)
+    std.sys.Poll.close(mut poller) ?? ()
+    if done.is_ok() { 0 } else { 1 }
+}
+
+struct Echo {
+    fd: i32
+    open: bool = false
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn serve_echo(listener: i32, port: u16, mut poller: std.sys.Poller) needs { std.sys.Host, Sockets } fails { std.sys.IoError } {
+    let watch = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register(mut poller, listener, std.sys.Token { raw: LISTENER }, watch)?
+    std.sys.Stdio.write_out("127.0.0.1:$port\n")?
+    let ready: Vec<std.sys.PollEvent> = []
+    let slots: Vec<Echo> = []
+    let spare: Vec<u64> = []
+    let data = std.bytes.Bytes.zeroed(READ_SIZE)
+    let backoff = Backoff {}
+    loop {
+        std.sys.Poll.wait(mut poller, mut ready, .None)?
+        let accept = false
+        for ev in ready {
+            if ev.token.raw == LISTENER { accept = true; continue }
+            let i = ev.token.raw - 1
+            if ev.error || !slots[i].answer(mut data) {
+                close_raw(slots[i].fd)
+                slots[i] = Echo { fd: -1 }
+                spare.push(i)
+            }
+        }
+        if accept && backoff.accept(listener, 0, std.sys.Clock.now()) is .Client { fd, .. } {
+            let i = (try spare.pop()).ok() ?? slots.len()
+            if i == slots.len() { slots.push(Echo { fd }) } else { slots[i] = Echo { fd } }
+            std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: i + 1 }, watch)?
+        }
+    }
+}
+
+fn Echo.answer(mut e: Echo, mut data: std.bytes.Bytes) -> bool needs { Sockets } {
+    let got = Sockets.read(e.fd, mut data.slice_mut(0, READ_SIZE)) ?? -1
+    if got <= 0 { return false }
+    let n = got.to_u64()
+    let start: u64 = 0
+    if !e.open {
+        let before = e.head.len()
+        e.head.push_bytes(data.view_range(0, n))
+        let .Some(end) = head_end(e.head.view_of(), before) else { return e.head.len() <= MAX_HEAD }
+        if !e.head.view_of().starts_with("CONNECT ") { return false }
+        let reply = "HTTP/1.1 200 Connection Established\r\n\r\n"
+        if (Sockets.send(e.fd, reply, 0) ?? -1) != reply.len().to_i64() { return false }
+        e.open = true
+        e.head = std.bytes.Bytes.new()
+        start = end - before
+    }
+    start == n || (Sockets.send(e.fd, data.view_range(start, n), 0) ?? -1) == (n - start).to_i64()
+}

@@ -1,0 +1,5 @@
+namespace proxy.floor.echo
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    provide { proxy.Sockets } { proxy.echo_main() }
+}

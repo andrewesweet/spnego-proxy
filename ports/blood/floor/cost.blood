@@ -1,0 +1,5 @@
+namespace proxy.floor.cost
+
+pub fn main() -> u8 needs { std.sys.Host, std.os.Libc } {
+    provide { proxy.Sockets } { proxy.cost_main() }
+}

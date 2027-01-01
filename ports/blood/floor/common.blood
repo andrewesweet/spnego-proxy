@@ -3,7 +3,9 @@
 namespace proxy
 
 @derive(Copy, Eq)
-pub enum Transport { Copy, Splice, Edge, Peek, Ring }
+pub enum Transport { Copy, Splice, Edge, Peek, Ring, Paced, Group, Delay, Deferred, Recycle, Quiet, Burst }
+
+const TCP_DEFER_ACCEPT: i32 = 9
 
 pub fn floor_main(mode: Transport) -> u8
     needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
@@ -33,6 +35,12 @@ fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport) -> u8
     }
     announce(opts, config)
     let hub = Hub.new(move config, move listener, move boxes, move guard)
+    if mode == .Quiet {
+        let _ = Sockets.set_int(hub.listener, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+    }
+    if mode == .Deferred {
+        let _ = Sockets.set_int(hub.listener, IPPROTO_TCP, TCP_DEFER_ACCEPT, IntOption { value: 1 }, 4)
+    }
     let principal = "${opts.user}@${opts.realm}"
     let spn = service_name(opts)
     scope {
