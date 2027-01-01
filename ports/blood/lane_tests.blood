@@ -2145,3 +2145,35 @@ test "a dial that nobody answers is refused" {
         r.end()
     }
 }
+
+test "repeated exchanges keep each new path and body and resume on a split answer" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        let far = r.without_tls()
+        r.go_back(.Head)
+        r.hub.config.read_timeout = Timeout.of(9 * SECOND)
+        r.hub.config.response_timeout = Timeout.of(2 * SECOND)
+        for i in 0..6 {
+            let path = "/page/$i"
+            say(mut r.client, "GET http://a.example$path HTTP/1.1\r\nHost: a.example\r\n\r\n")
+            r.go_on()
+            let _ = read_wire(mut far)
+            assert (far.rx.to_str() ?? "").starts_with("GET http://a.example$path HTTP/1.1\r\n")
+            far.rx.clear()
+            assert r.l.due_of(r.hub, 0) == 2 * SECOND
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n"
+            if i == 5 {
+                say(mut far, "${head}v")
+                r.go_on()
+                say(mut far, "=$i")
+            } else { say(mut far, "${head}v=$i") }
+            r.go_on()
+            let _ = read_wire(mut r.client)
+            assert (r.client.rx.to_str() ?? "").ends_with("\r\n\r\nv=$i")
+            r.client.rx.clear()
+            assert r.l.due_of(r.hub, 0) == 9 * SECOND
+        }
+        close_wire(far)
+        r.end()
+    }
+}

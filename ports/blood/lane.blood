@@ -1036,6 +1036,63 @@ fn Lane.next_serial(mut l: Lane) -> u64 {
     l.serial
 }
 
+/// Both watches can stay as they are for a complete exchange that fits in one
+/// read and one write. Any bytes left over belong to the usual state machine.
+fn Lane.forward_known(mut l: Lane, hub: Hub, i: u64, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock, Sockets, OpenSsl, Log } {
+    if !l.slots[i].session.ready_pair() || l.stopping || hub.stopping.load(.SeqCst) { return false }
+    if l.slots[i].session.phase is .Head {
+        if l.slots[i].session.client.rx.is_empty() || !l.slots[i].session.server.rx.is_empty() { return false }
+        l.spares.lend(mut l.slots[i].session.server.tx)
+        if !l.slots[i].session.fits() { return false }
+        let idle = still_idle(mut l.slots[i].session.server)
+        let _ = l.slots[i].session.reuse(idle, hub.config, now)
+        if !idle || !l.slots[i].session.is_settled() { return false }
+        let _ = flush(mut l.slots[i].session.server)
+        if l.slots[i].session.server.write_failed {
+            l.slots[i].session.server.last_words(0)
+            l.slots[i].session.server_write_failed()
+            return false
+        }
+        if l.slots[i].session.server.waiting() > 0 { return false }
+        l.spares.take_back(mut l.slots[i].session.client.rx)
+        l.spares.take_back(mut l.slots[i].session.server.tx)
+    } else {
+        if !l.slots[i].session.awaits_head() || !l.slots[i].session.client.rx.is_empty() || l.slots[i].session.server.rx.is_empty() { return false }
+        l.spares.lend(mut l.slots[i].session.client.tx)
+        if !l.slots[i].session.answers_as_before(false) { return false }
+        let exact = match l.slots[i].session.work[0].download.framing {
+            .Length(n) => n > 0 && n == l.slots[i].session.server.rx.len(),
+            .Empty => l.slots[i].session.server.rx.is_empty(),
+            _ => false,
+        }
+        if !exact { return false }
+        let _ = l.slots[i].session.relay_body(hub.config, now)
+        if !(l.slots[i].session.phase is .Head) { return false }
+        let _ = flush(mut l.slots[i].session.client)
+        if l.slots[i].session.client.write_failed {
+            l.slots[i].session.client.last_words(0)
+            return false
+        }
+        if l.slots[i].session.client.waiting() > 0 { return false }
+        l.spares.take_back(mut l.slots[i].session.server.rx)
+        l.spares.take_back(mut l.slots[i].session.client.tx)
+    }
+    l.arm(hub, i)
+    true
+}
+
+fn Session.ready_pair(s: Session) -> bool {
+    (s.phase is .Head || s.awaits_head()) && s.setup == NEVER && !s.stopping &&
+        s.client.ready_plain() && s.server.ready_plain() && s.retired.is_empty() && !s.has_parked() &&
+        !s.server.held && s.work[0].unsent == 0
+}
+
+fn Wire.ready_plain(w: Wire) -> bool {
+    w.watched == READ && w.tls == 0 && !w.eof && !w.broken && !w.finish && !w.write_failed &&
+        !w.nagged && w.waiting() == 0 && w.pipe is .None
+}
+
 fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
@@ -1063,7 +1120,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
         if !l.slots[i].session.has_parked() || l.slots[i].session.work[0].parked[0].serial != serial { return }
         if !still_idle(mut l.slots[i].session.work[0].parked[0]) { l.slots[i].session.retire_parked() }
     }
-    l.serve(hub, i, now)
+    if !l.forward_known(hub, i, now) { l.serve(hub, i, now) }
 }
 
 fn Lane.read_client(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, OpenSsl } {

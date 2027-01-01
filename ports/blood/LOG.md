@@ -2377,3 +2377,13 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## Ceiling experiment, 1 January 2027, direct exchanges
+
+Keep the session as the only record. After a read, try a complete repeated request or a whole
+answer before the general loop. Use the same matcher, check of the idle server, state changes,
+body reader and writer. If anything is left, the general loop has the bytes and the state it
+needs. Leave both watches in place for a completed transfer and arm the new deadline.
+
+This is a scouting build. Compare throughput, latency and spread at 64 and 512 connections.
+The split-answer test changes paths and bodies and checks the deadline on each side.
