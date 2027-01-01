@@ -1105,8 +1105,11 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let stopping = l.stopping || hub.stopping.load(.SeqCst)
         let need = l.slots[i].session.drive(hub.config, stopping, now)
         let asked = !(need is .Nothing)
+        let repeat = need is .Probe && l.slots[i].session.work[0].fitted > 0
         l.meet(hub, i, move need, now)
         if !l.slots[i].is_live() { return }
+        // After a successful probe a complete bodyless request needs no second turn.
+        if repeat && l.slots[i].session.phase is .Exchange && l.slots[i].session.is_settled() { asked = false }
         l.close_retired(i)
         if l.slots[i].session.phase is .Cut && l.slots[i].session.check_at == NEVER {
             l.slots[i].session.start_drain()
@@ -1624,8 +1627,8 @@ fn still_idle(mut w: Wire) -> bool needs { std.sys.Net, Sockets, OpenSsl } {
     if w.eof || w.broken || !w.rx.is_empty() { return false }
     if w.tls == 0 {
         // std would ask for the descriptor mode after peek; one octet shows silence.
-        let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
-        let seen = try Sockets.peek(w.fd, mut one.slice_mut(0, 1), PEEK_FLAGS)
+        let one: [u8; 1] = [0]
+        let seen = try Sockets.peek(w.fd, mut one, PEEK_FLAGS)
         return seen is .Err(e) && e.code == EAGAIN
     }
     let _ = read_wire(mut w)
