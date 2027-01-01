@@ -654,6 +654,7 @@ struct Load {
 }
 
 struct Lane {
+    runs: Runs = Runs {}
     id: u64
     poller: std.sys.Poller
     slots: Vec<Slot>
@@ -840,6 +841,7 @@ fn Lane.lift(mut l: Lane, i: u64) -> Parcel needs { std.sys.Net, std.sys.Poll, S
 }
 
 fn Lane.vacate(mut l: Lane, i: u64) -> Slot {
+    l.resume(i)
     l.closed.push(i)
     l.live -= 1
     std.mem.replace(mut l.slots[i], Slot { place: .None, session: Session.ended(), queued: NEVER })
@@ -1040,6 +1042,7 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
     let serial = ev.token.raw >> SLOT_BITS
+    if l.try_run(hub, i, serial, ev, now) { return }
     if i >= l.slots.len() || !l.slots[i].is_live() { return }
     let can_read = ev.readable || ev.hangup || ev.error
     l.slots[i].session.touch(now)
@@ -1095,6 +1098,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.sys.Net, Sockets, O
 
 fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    l.resume(i)
     l.spares.lend(mut l.slots[i].session.client.tx)
     l.spares.lend(mut l.slots[i].session.server.tx)
     loop {
@@ -1157,7 +1161,14 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     }
     l.pipes.take_back(mut l.slots[i].session.client)
     l.pipes.take_back(mut l.slots[i].session.server)
-    if l.watch(i) { l.arm(hub, i) } else { l.close(hub, i, true) }
+    if l.watch(i) {
+        if l.runs.pairs.len() <= i {
+            l.runs.pairs.reserve(i + 1 - l.runs.pairs.len())
+            while l.runs.pairs.len() <= i { l.runs.pairs.push(Run {}) }
+        }
+        l.runs.pairs[i] = l.slots[i].session.run()
+        l.arm(hub, i)
+    } else { l.close(hub, i, true) }
 }
 
 fn Lane.meet(mut l: Lane, hub: Hub, i: u64, move need: Need, now: u64)
@@ -1509,6 +1520,10 @@ fn Lane.arm(mut l: Lane, hub: Hub, i: u64) {
 }
 
 fn Lane.due_of(l: Lane, hub: Hub, i: u64) -> u64 {
+    if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
+        let timeout = if l.runs.pairs[i].waiting { hub.config.response_timeout } else { hub.config.read_timeout }
+        return timeout.after(l.runs.pairs[i].mark)
+    }
     if l.slots[i].session.phase is .Dial { return std.num.min(l.slots[i].session.work[0].dialing[0].attempt_due, l.slots[i].session.setup) }
     l.slots[i].session.deadline(hub.config) ?? NEVER
 }
@@ -1528,6 +1543,7 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
             l.arm(hub, i)
             continue
         }
+        l.resume(i)
         l.overdue(hub, i, now)
     }
 }
