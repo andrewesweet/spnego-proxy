@@ -14,6 +14,7 @@ struct Run {
     returned: u64 = 0
     queued: u64 = NEVER
     waiting: bool = false
+    quiet: bool = false
     body: u16 = 0
     model: Model = Model {}
 }
@@ -105,8 +106,10 @@ fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut o
         out.push_bytes(input.view_range(head, n))
     } else {
         if r.model.fit(false, input.view_range(0, n), mut out) != n { return .Input(n) }
-        let one = Polled { fd: r.server, wants: POLLIN | POLLPRI | POLLRDHUP }
-        if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { return .Input(n) }
+        if !std.mem.replace(mut r.quiet, false) {
+            let one = Polled { fd: r.server, wants: POLLIN | POLLPRI | POLLRDHUP }
+            if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { return .Input(n) }
+        }
     }
     let result = try Sockets.send(if r.waiting { r.client } else { r.server }, out.view_of(), 0)
     if r.waiting {
@@ -175,4 +178,27 @@ fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) ne
         w.give_up()
         w.last_words(0)
     } else { w.tx.push_bytes(out.view_range(sent, out.len())) }
+}
+
+/// Only mark pairs which are idle before the group starts. A reply
+/// followed by a request in the same group still needs its own check.
+fn Runs.check_idle(mut runs: Runs, ready: Vec<std.sys.PollEvent>, first: u64) needs { Sockets } {
+    let last = std.num.min(first + 16, ready.len())
+    let batch = std.os.poll_batch(-1, 0)
+    let slots = [0u64; 16]
+    let n: u64 = 0
+    for k in first..last {
+        let ev = ready[k]
+        let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
+        if i >= runs.pairs.len() || runs.pairs[i].client < 0 || runs.pairs[i].waiting ||
+            ev.token.raw >> SLOT_BITS != runs.pairs[i].from || !ev.readable || ev.writable || ev.error || ev.hangup { continue }
+        slots[n] = i
+        batch.items[n] = std.os.PollFd { fd: runs.pairs[i].server, events: POLLIN | POLLPRI | POLLRDHUP, revents: 0 }
+        n += 1
+    }
+    if n < 2 { return }
+    if (Sockets.poll_group(mut batch, n, 0) ?? -1) < 0 { return }
+    for k in 0..n {
+        runs.pairs[slots[k]].quiet = batch.items[k].revents == 0
+    }
 }

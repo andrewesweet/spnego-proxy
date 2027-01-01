@@ -2537,3 +2537,42 @@ test "the dense array keeps a wake until the session takes it back" {
         r.end()
     }
 }
+
+test "the idle check sees a close after the wait and before the first send" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(17)?
+        for i in 0..17 {
+            p.one.slots[i].session.direct = false
+            p.one.slots[i].session.work = [Work.new("127.0.0.1")]
+            p.one.slots[i].session.phase = .Head
+            p.one.serve(p.hub, i, 0)
+        }
+        for _ in 0..3 {
+            for i in 0..17 { say(mut p.clients[i], GET_ONE) }
+            p.go_on()
+            for i in 0..17 {
+                assert read_wire(mut p.servers[i])
+                p.servers[i].rx.clear()
+                say(mut p.servers[i], "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx")
+            }
+            p.go_on()
+        }
+        for i in 0..17 { say(mut p.clients[i], GET_ONE) }
+        assert (std.sys.Poll.wait(mut p.one.poller, mut p.ready, .Some(0)) ?? 0) == 17
+        let closed = p.ready[7].token.raw & ((1 << SLOT_BITS) - 1)
+        let last = p.ready[16].token.raw & ((1 << SLOT_BITS) - 1)
+        p.servers[closed].finish = true
+        assert flush(mut p.servers[closed])
+        p.one.runs.check_idle(p.ready, 0)
+        for i in 0..17 {
+            assert p.one.runs.pairs[i].quiet == (i != closed && i != last)
+        }
+        for ev in p.ready { p.one.on_event(p.hub, ev, 0) }
+        for i in 0..17 {
+            let _ = read_wire(mut p.servers[i])
+            assert p.servers[i].rx.is_empty() == (i == closed)
+            if i != closed { assert p.one.runs.pairs[i].waiting && !p.one.runs.pairs[i].quiet }
+        }
+        p.end()
+    }
+}
