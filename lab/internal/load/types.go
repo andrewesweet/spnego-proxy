@@ -33,6 +33,8 @@ const (
 	ModeS5burst Mode = "S5burst"
 	ModeS6      Mode = "S6"
 	ModeS7      Mode = "S7"
+	ModeFlow    Mode = "flow"
+	ModeS1bulk  Mode = "S1bulk"
 )
 
 type Config struct {
@@ -67,6 +69,7 @@ type Config struct {
 	Hold          time.Duration
 	ProbeSize     int
 	Upload        bool
+	Both          bool
 	SlowReaders   int
 	SlowRate      int
 	SlowBody      int
@@ -210,6 +213,8 @@ type Result struct {
 	SlowBytes           int64          `json:"slow_bytes,omitempty"`
 	SlowFinished        int64          `json:"slow_finished,omitempty"`
 	SlowErrors          Errors         `json:"slow_errors,omitempty"`
+	BulkTunnels         int64          `json:"bulk_tunnels,omitempty"`
+	BulkErrors          Errors         `json:"bulk_errors,omitzero"`
 	Steps               []StepResult   `json:"steps,omitempty"`
 	Recovered           bool           `json:"recovered,omitempty"`
 	RecoveryMs          float64        `json:"recovery_ms,omitempty"`
@@ -253,6 +258,14 @@ func (c *Config) normalize() error {
 		}
 		if c.Rate < 0 || c.Duration <= 0 {
 			return errors.New("load: S1 needs Duration, and Rate or 0 to saturate")
+		}
+	case ModeFlow:
+		if c.Tunnels <= 0 || c.Duration <= 0 {
+			return errors.New("load: flow needs Tunnels and Duration")
+		}
+	case ModeS1bulk:
+		if c.Conns <= 0 || c.Tunnels <= 0 || c.Rate <= 0 || c.Duration <= 0 {
+			return errors.New("load: S1bulk needs Conns, Tunnels, Rate and Duration")
 		}
 	case ModeS2:
 		if c.Workers <= 0 {
@@ -390,6 +403,10 @@ func Run(ctx context.Context, cfg Config) (*Result, error) {
 		err = runS1(ctx, &cfg, res)
 	case ModeS2:
 		err = runS2(ctx, &cfg, res)
+	case ModeFlow:
+		err = runFlow(ctx, &cfg, res)
+	case ModeS1bulk:
+		err = runS1bulk(ctx, &cfg, res)
 	case ModeS4:
 		err = runS4(ctx, &cfg, res)
 	case ModeS5:

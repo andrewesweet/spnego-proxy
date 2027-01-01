@@ -127,7 +127,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 	chans := make([]chan slot, workers)
 	stats := make([]workerStat, workers)
 	stalls := newStallTracker()
-	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 {
+	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 || cfg.Mode == ModeS1bulk {
 		cfg.stalls = stalls
 	}
 	cs := newConnSet()
@@ -186,7 +186,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
-	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 {
+	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 || cfg.Mode == ModeS1bulk {
 		endTarget := base.Add(cfg.Duration)
 		if cfg.Rate > 0 && scheduled > 0 {
 			endTarget = base.Add(time.Duration(float64(scheduled-1) * float64(time.Second) / cfg.Rate))
@@ -232,7 +232,7 @@ func executeScheduled(ctx context.Context, cfg *Config, res *Result, workers int
 			Success: st.Success,
 		})
 	}
-	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 {
+	if cfg.Mode == ModeS1 || cfg.Mode == ModeS2 || cfg.Mode == ModeS1bulk {
 		res.StallsOver100ms = stalls.total()
 	} else {
 		res.StallsOver100ms = workerStalls

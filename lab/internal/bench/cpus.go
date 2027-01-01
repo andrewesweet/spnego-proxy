@@ -7,8 +7,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"github.com/andrewesweet/spnego-proxy/lab/internal/load"
 )
 
 type helperCPUs struct {
@@ -16,11 +14,15 @@ type helperCPUs struct {
 	bulkGenerator, bulkUpstream string
 }
 
-func (h helperCPUs) of(mode load.Mode) string {
-	if mode == load.ModeS4 {
-		return h.bulkGenerator
+// split gives the side that sends most of the bytes most of the CPUs.
+func (h helperCPUs) split(scenario string) (generator, upstream string) {
+	switch {
+	case scenario == "S4" || scenario == "S4up":
+		return h.bulkGenerator, h.bulkUpstream
+	case scenario == "S4down" && h.bulkGenerator != h.generator:
+		return h.bulkUpstream, h.bulkGenerator
 	}
-	return h.generator
+	return h.generator, h.upstream
 }
 
 func findHelperCPUs() (helperCPUs, error) {

@@ -50,7 +50,7 @@ func TestWorkloadChanging(t *testing.T) {
 	for mode, want := range map[load.Mode]bool{load.ModeS1: true, load.ModeS6: true, load.ModeS7: true, load.ModeS2: false, load.ModeS3: false, load.ModeS4: false} {
 		cfg := load.Config{Mode: mode}
 		w.apply(&cfg)
-		if got := slices.Contains(loadgenArgs(cfg), "-changing"); got != want {
+		if got := slices.Contains(loadgenArgs(cfg, 4), "-changing"); got != want {
 			t.Errorf("%s: the generator is told is %v, want %v", mode, got, want)
 		}
 	}

@@ -42,3 +42,18 @@ func TestChooseHelperCPUs(t *testing.T) {
 		}
 	}
 }
+
+func TestTheSendingSideGetsMostCPUs(t *testing.T) {
+	free, named := helperCPUs{"8-11", "4-7", "6-11", "4-5"}, helperCPUs{"9-11", "4-7", "9-11", "4-7"}
+	for scenario, want := range map[string][2]string{
+		"S1": {"8-11", "4-7"}, "S3down": {"8-11", "4-7"}, "S4both": {"8-11", "4-7"},
+		"S4": {"6-11", "4-5"}, "S4up": {"6-11", "4-5"}, "S4down": {"4-5", "6-11"},
+	} {
+		if gen, up := free.split(scenario); gen != want[0] || up != want[1] {
+			t.Errorf("%s: generator %s, upstream %s, want %v", scenario, gen, up, want)
+		}
+		if gen, up := named.split(scenario); gen != "9-11" || up != "4-7" {
+			t.Errorf("%s: generator %s, upstream %s, and the user named 9-11 and 4-7", scenario, gen, up)
+		}
+	}
+}

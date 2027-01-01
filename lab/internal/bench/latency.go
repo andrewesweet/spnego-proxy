@@ -17,7 +17,8 @@ func Direct() Contestant { return Contestant{Name: DirectName} }
 
 func (c Contestant) direct() bool { return c.Name == DirectName }
 
-var directScenarios = []string{"S1", "S1max", "S2", "S2max", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high"}
+var directScenarios = []string{"S1", "S1max", "S2", "S2max", "S1light", "S1mid", "S1high", "S2light", "S2mid", "S2high",
+	"S3down", "S3up", "S3both", "S4down", "S4up", "S4both"}
 
 func (o *Options) proxies() []Contestant {
 	return slices.DeleteFunc(slices.Clone(o.Contestants), Contestant.direct)
@@ -37,7 +38,7 @@ type loadLevel struct {
 
 var loadLevels = map[string]loadLevel{
 	"S1light": {"S1", 0}, "S1mid": {"S1", 1}, "S1high": {"S1", 2},
-	"S2light": {"S2", 0}, "S2mid": {"S2", 1}, "S2high": {"S2", 2},
+	"S1bulk": {"S1", 0}, "S2light": {"S2", 0}, "S2mid": {"S2", 1}, "S2high": {"S2", 2},
 }
 
 func isLoadLevel(scenario string) bool { return loadLevels[scenario].of != "" }
@@ -207,7 +208,8 @@ func renderLatency(b *strings.Builder, sc string, opts Options, rows []Row) {
 
 // renderCeiling shows how near each program comes to what generator and upstream reach alone.
 func renderCeiling(b *strings.Builder, sc string, opts Options, rows []Row) {
-	metric := map[string]string{"S1max": "throughput_rps", "S2max": "tunnels_per_s"}[sc]
+	metric := map[string]string{"S1max": "throughput_rps", "S2max": "tunnels_per_s", "S3down": "gib_per_s", "S3up": "gib_per_s", "S3both": "gib_per_s",
+		"S4down": "gib_per_s", "S4up": "gib_per_s", "S4both": "gib_per_s"}[sc]
 	rates := map[string][]float64{}
 	for _, row := range rows {
 		if v, ok := row.Metrics[metric]; ok && row.Scenario == sc && row.Valid && !row.Discarded {
@@ -218,7 +220,7 @@ func renderCeiling(b *strings.Builder, sc string, opts Options, rows []Row) {
 		return
 	}
 	lab, _, _ := medianValues(rates[DirectName])
-	fmt.Fprintf(b, "### %s, as a share of the lab's own limit\n\nWithout a proxy, generator and upstream reach %.0f/s together. A program near that is held back by the lab.\n\n| Program | Share |\n|---|---:|\n", sc, lab)
+	fmt.Fprintf(b, "### %s, as a share of the lab's own limit\n\nWithout a proxy, generator and upstream reach %.4g %s together. A program near that is held back by the lab.\n\n| Program | Share |\n|---|---:|\n", sc, lab, metric)
 	for _, c := range opts.proxies() {
 		if v, _, _ := medianValues(rates[c.Name]); len(rates[c.Name]) > 0 {
 			fmt.Fprintf(b, "| %s | %.0f%% |\n", c.Name, 100*v/lab)

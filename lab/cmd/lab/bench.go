@@ -35,7 +35,7 @@ func runBench(args []string) int {
 	rateS2 := fs.Float64("rate-s2", 0, "S2 tunnels per second; 0 finds half the slowest capacity")
 	loadsS1 := fs.String("loads-s1", "", "light, middle and high rate of S1light, S1mid and S1high in requests per second, e.g. 16000,80000,130000")
 	loadsS2 := fs.String("loads-s2", "", "light, middle and high rate of S2light, S2mid and S2high in tunnels per second, e.g. 600,3000,5000")
-	direct := fs.Bool("direct", false, "add an entry without a proxy, called direct, to S1max, S2max and the scenarios with a fixed rate of S1 or S2")
+	direct := fs.Bool("direct", false, "add an entry without a proxy, called direct, to the scenarios of saturation and to those with a fixed rate of S1 or S2")
 	rtt := fs.Duration("rtt", 0, "emulated round trip between every pair of processes, e.g. 500us for a LAN")
 	workload := fs.String("workload", "", "JSON file that reshapes the scenarios (held-out variants)")
 	between := fs.String("between", "", "make this file before each block and wait until somebody has removed it, so that upkeep of the machine runs between measurements")
@@ -89,7 +89,7 @@ func runBench(args []string) int {
 			fmt.Fprintf(os.Stderr, "bench: duplicate scenario %q\n", sc)
 			return 2
 		}
-		if _, ok := map[string]bool{"S1light": true, "S1mid": true, "S1high": true, "S2light": true, "S2mid": true, "S2high": true, "S2max": true,
+		if _, ok := map[string]bool{"S1bulk": true, "S3down": true, "S3up": true, "S3both": true, "S4down": true, "S4up": true, "S4both": true, "S1light": true, "S1mid": true, "S1high": true, "S2light": true, "S2mid": true, "S2high": true, "S2max": true,
 			"S1": true, "S1max": true, "S1wrk": true, "S2": true, "S3": true, "S4": true, "S5": true, "S5burst": true, "S6": true, "S7": true, "S8": true}[sc]; !ok {
 			fmt.Fprintf(os.Stderr, "bench: unknown scenario %q\n", sc)
 			return 2

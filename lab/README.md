@@ -191,7 +191,29 @@ lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -bloc
   That is a difference of two percentiles, and not the percentile of a difference. For S1max and S2max it shows
   how near each program comes to what generator and upstream reach alone. `direct` takes no part in
   the comparisons, unless `-pairs` names it, and it does not run in the other scenarios.
-- One run takes about 7 s with its start, so 16 blocks take about two minutes for each program and scenario.
+- One run takes about 7 s with its start, so 8 blocks take about one minute for each program and scenario.
+
+### What users get: data at saturation, and small requests beside it
+
+```sh
+lab bench -bins old=blood:/path/a,new=blood:/path/b -direct -pairs new/old -blocks 8 -budget 2 \
+  -scenarios S1max,S3down,S3up,S3both,S4down,S4up,S4both,S1light,S1bulk -loads-s1 16000,80000,130000
+```
+
+- **S3down, S3up, S3both** move bodies of 1 MiB over 16 connections for 5 s, as fast as the proxy takes them. In S3both 8 connections
+  download and 8 upload. Both sides check each byte, as in S3.
+- **S4down, S4up, S4both** do the same with 16 tunnels. In S4both each tunnel carries data both ways at once. Every MiB starts with
+  a tag that names its flow and its place, and a last tag gives the length. The receiver checks the tags, and the kernel drops the bytes
+  between them without a copy. So a lost, repeated or moved byte is found, and a changed one between two tags is not. S4 still checks each byte.
+  The clock stops when the last tag has arrived, so data in buffers does not count as moved.
+- All six judge `gib_per_s`, both directions together, on one core and on two. S3both and S4both also show each direction.
+- **S1bulk** is S1light with 4 tunnels beside it that download as fast as they can. It judges the latency of the small requests and
+  shows the data rate of the tunnels with an interval, because a proxy can buy the one with the other. On one core both share one loop.
+  Race it together with S1light, which has the same rate without the tunnels. It has no `direct`: without a proxy the tunnels
+  would have no limit but the lab.
+- **Sending costs the lab most.** On its own choice of CPUs the lab gives the sending side of S4up and S4down three quarters of them.
+  A rate is dropped if a helper uses 70 % of its CPUs or more. `-direct` shows what the lab reaches alone.
+  Both checks are needed: helpers that share CPUs can be the limit at less than 70 %.
 
 `-workload FILE` reshapes the scenarios: connections, body sizes, tunnels and extra request headers,
 as in `internal/bench/workload.go`. The orchestrator keeps variants outside the repository for the

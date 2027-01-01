@@ -359,7 +359,8 @@ type runner struct {
 	genPID       int
 	cpus         helperCPUs
 	up           *upstreamProc
-	upBulk       *upstreamProc
+	upstreams    map[string]*upstreamProc
+	scenario     string
 	genCPUList   string
 	upCPUList    string
 	loadgenBin   string
@@ -391,9 +392,9 @@ func (r *runner) progressf(format string, args ...any) {
 	r.opts.Progress(fmt.Sprintf(format, args...))
 }
 
-func loadgenArgs(cfg load.Config) []string {
-	procs := "4"
-	if cfg.Mode == load.ModeS4 {
+func loadgenArgs(cfg load.Config, cpus int) []string {
+	procs := strconv.Itoa(max(4, cpus))
+	if cfg.Mode == load.ModeS4 || cfg.Mode == load.ModeFlow {
 		procs = "0"
 	}
 	args := []string{
@@ -435,6 +436,9 @@ func loadgenArgs(cfg load.Config) []string {
 	if cfg.DirectToken {
 		args = append(args, "-direct-token")
 	}
+	if cfg.Both {
+		args = append(args, "-both")
+	}
 	if cfg.Upload {
 		args = append(args, "-upload")
 	}
@@ -456,7 +460,12 @@ func (r *runner) runLoadgen(ctx context.Context, cfg load.Config, onEvent func(l
 	}
 	lctx, cancel := context.WithTimeout(ctx, maxDur)
 	defer cancel()
-	args := append([]string{"-c", r.cpus.of(cfg.Mode), r.loadgenBin}, loadgenArgs(cfg)...)
+	cpus, _ := r.cpus.split(r.scenario)
+	list, err := parseCPUs(cpus)
+	if err != nil {
+		return nil, err
+	}
+	args := append([]string{"-c", cpus, r.loadgenBin}, loadgenArgs(cfg, len(list))...)
 	cmd := exec.CommandContext(lctx, "taskset", args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

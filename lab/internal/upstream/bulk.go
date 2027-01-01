@@ -3,10 +3,13 @@ package upstream
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -159,4 +162,32 @@ func splice(when func(func(uintptr) bool) error, call func(fd int) (int64, error
 		err = io.EOF
 	}
 	return n, err
+}
+
+// tunnelFlow sends until the client ends its own flow, which for flow-down is empty.
+func (s *Server) tunnelFlow(c net.Conn, br *bufio.Reader, host string) {
+	tc, ok := c.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	if host != "flow-up" {
+		wg.Go(func() {
+			_ = bulk.SendFlow(c, bulk.FlowSeed(s.secret^(s.seq.Add(1)*0x9E3779B97F4A7C15)), &stop, &s.bytesOut)
+		})
+	}
+	early, _ := br.Peek(br.Buffered())
+	if err := bulk.ReceiveFlow(tc, early, &s.bytesIn); err != nil {
+		if errors.Is(err, bulk.ErrFlow) {
+			s.vBody.Add(1)
+		}
+		_ = c.Close()
+		return
+	}
+	stop.Store(true)
+	if host == "flow-up" {
+		_ = bulk.EndFlow(c, 0)
+	}
 }

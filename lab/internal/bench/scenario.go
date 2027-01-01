@@ -188,6 +188,9 @@ func (r *runner) runRequests(ctx context.Context, name string, c Contestant, bud
 	if isLoadLevel(name) {
 		cfg.QueueCap = queueFor(rate, cfg.Conns)
 	}
+	if name == "S1bulk" {
+		cfg.Mode, cfg.Tunnels = load.ModeS1bulk, bulkBeside
+	}
 	m, err := r.measure(ctx, c, budget, mask, measureOpts{cfg: cfg, warmup: 20})
 	if m == nil || m.gen == nil {
 		if err != nil {
@@ -241,6 +244,12 @@ func (r *runner) runRequests(ctx context.Context, name string, c Contestant, bud
 	}
 	if isLoadLevel(name) {
 		row.fillLatency(gen)
+	}
+	if name == "S1bulk" {
+		row.Metrics["bulk_gib_per_s"] = gen.BytesPerSecond / (1 << 30)
+		if gen.BulkTunnels != bulkBeside || gen.BulkErrors.Total() != 0 {
+			invalidate(&row, fmt.Sprintf("bulk tunnels %d != %d, errors=%d", gen.BulkTunnels, bulkBeside, gen.BulkErrors.Total()))
+		}
 	}
 	r.checkTokenOf(c, &row, m.upAfter.Tokens)
 	return row

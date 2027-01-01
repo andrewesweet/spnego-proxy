@@ -98,13 +98,15 @@ func s3Worker(ctx context.Context, cfg *Config, cs *connSet, id int, ch <-chan s
 		return true
 	}
 
+	upload := cfg.Upload || cfg.Both && id%2 == 1
+
 	do := func(seq int64, count bool) string {
 		setDeadline(conn, cfg.Timeout)
 		useToken := ""
 		if cfg.DirectToken && firstOnConn {
 			useToken = token
 		}
-		if !cfg.Upload {
+		if !upload {
 			seed := seedFor(cfg.Seed, seq)
 			req := buildGET(wbuf, "/block/", cfg.Host, cfg.BodySize, seed, useToken)
 			if err := writeAll(conn, req); err != nil {
