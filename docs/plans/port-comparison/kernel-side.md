@@ -317,4 +317,4 @@ In order of size for `blend2`, in thousand cycles for a tunnel. These are from r
 - **Disturbed runs are left out.** Other work ran on Bravo. A run counts only if the proxy's core was at least 78 % busy, whatever its cycles were. That leaves 7 of 16 runs for `blend2` and 9 to 11 for the
   others, and 7 of 8 for `floor+`.
 - **The spread** of the cycles between runs is 1 to 6 %.
-- **Context switches** are those on the proxy's core. Wakes of other threads were not split by target.
+- **Context switches** are those of the proxy. Wakes of other threads were not split by target.
