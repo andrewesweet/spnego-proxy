@@ -57,6 +57,7 @@ lab binaries -out /path/final go=go:cf11a86c rust=rust:b71e1fae goose=goose:0ea0
 
 The contestant's file of that commit names the compiler and the build command, and this lab's `toolchains.json` has to have that compiler. It
 writes a `SHA256` beside the binaries and prints the `-bins` argument for `lab bench`, such as `blood=blood@0.0.28:...,ceiling=blood@0.0.30:...`.
+The bytes of Rust and Goose also depend on the machine or the place of the checkout. To race the very programs of an earlier race, keep its binaries.
 
 Blood takes the clang that `BLOOD_CC` names, or else the newest `clang-NN` on PATH. So every lab command that
 builds or checks Blood refuses to if that clang has another major version than `lab/toolchains.json` names.

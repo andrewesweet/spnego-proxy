@@ -110,17 +110,20 @@ func buildSources(ctx context.Context, root, out string, sources []source) ([]st
 }
 
 func buildSource(ctx context.Context, root, path string, s source) (c env.Contestant, err error) {
-	tmp, err := os.MkdirTemp("", "spnego-lab-binaries-")
+	cache, err := os.UserCacheDir()
 	if err != nil {
 		return c, err
 	}
-	defer func() { err = errors.Join(err, os.RemoveAll(tmp)) }()
-	tree := filepath.Join(tmp, "tree")
+	// The bytes of the Rust program depend on the path of its checkout, so the path stays the same.
+	tree := filepath.Join(cache, "spnego-lab", "binaries", filepath.Base(s.contestant))
 	git := func(args ...string) error {
 		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
 			return fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
 		}
 		return nil
+	}
+	if err := errors.Join(os.RemoveAll(tree), git("worktree", "prune")); err != nil {
+		return c, err
 	}
 	if err := git("worktree", "add", "--detach", tree, s.revision+"^{commit}"); err != nil {
 		return c, err

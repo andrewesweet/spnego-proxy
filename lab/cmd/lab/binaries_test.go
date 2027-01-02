@@ -31,7 +31,7 @@ func TestEachBinaryComesFromItsOwnCommitAndCompiler(t *testing.T) {
 	}
 	commit := func(version, source string) string {
 		write(filepath.Join(root, "lab/contestants/blood.json"),
-			`{"name":"blood","dir":"port","toolchain":"`+version+`","build":{"release":"(blood --version; cat source) > $OUT"}}`, 0o644)
+			`{"name":"blood","dir":"port","toolchain":"`+version+`","build":{"release":"(blood --version; cat source; pwd) > $OUT"}}`, 0o644)
 		write(filepath.Join(root, "port/source"), source, 0o644)
 		git("add", "-A")
 		git("commit", "-qm", version)
@@ -41,10 +41,13 @@ func TestEachBinaryComesFromItsOwnCommitAndCompiler(t *testing.T) {
 		return `{"name":"blood","version":"` + v + `","env":{"BLOOD_TOOLCHAIN":"` + v + `"},"run":"blood --version","want":"` + want + `"}`
 	}
 	git("init", "-q")
-	older, newer, unknown := commit("0.0.28", "old"), commit("0.0.30", "new"), commit("0.0.31", "next")
+	older, newer, unknown := commit("0.0.28", "old\n"), commit("0.0.30", "new\n"), commit("0.0.31", "next\n")
 	write(filepath.Join(root, "lab/toolchains.json"), "["+pin("0.0.28", "blood 0.0.28")+","+pin("0.0.30", "blood 0.0.30")+"]", 0o644)
 	write(filepath.Join(bin, "blood"), "#!/bin/sh\necho blood $BLOOD_TOOLCHAIN\n", 0o755)
 	t.Setenv("LAB_ROOT", root)
+	cache := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cache)
+	write(filepath.Join(cache, "spnego-lab/binaries/blood/left"), "by a build that was killed", 0o644)
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
 
 	sources, err := parseSources([]string{"now=blood:" + older, "next=blood:" + newer})
@@ -58,7 +61,8 @@ func TestEachBinaryComesFromItsOwnCommitAndCompiler(t *testing.T) {
 	if got, want := strings.Join(bins, ","), "now=blood@0.0.28:"+out+"/now,next=blood@0.0.30:"+out+"/next"; got != want {
 		t.Errorf("bins are %s, want %s", got, want)
 	}
-	for name, want := range map[string]string{"now": "blood 0.0.28\nold", "next": "blood 0.0.30\nnew"} {
+	for name, want := range map[string]string{"now": "blood 0.0.28\nold\n", "next": "blood 0.0.30\nnew\n"} {
+		want += filepath.Join(cache, "spnego-lab/binaries/blood/port") + "\n"
 		if got, err := os.ReadFile(filepath.Join(out, name)); err != nil || string(got) != want {
 			t.Errorf("%s has %q, %v, want %q", name, got, err, want)
 		}
