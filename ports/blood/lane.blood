@@ -485,7 +485,7 @@ struct Slot {
     queued: u64
 }
 
-/// A new client or a tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
+/// A tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
 linear struct Parcel { place: Option<Place>, session: Session }
 
 fn Parcel.pack(move s: Slot, mut poller: std.sys.Poller, mut pipes: Pipes) -> Parcel needs { std.os.Libc, std.sys.Net, std.sys.Poll, Sockets } {
@@ -686,6 +686,7 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
 }
 
 const ACCEPT_LIMIT: u64 = 64
+const SHARED_ACCEPT_LIMIT: u64 = 8
 
 pub fn run_lane(hub: Hub, id: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -928,7 +929,7 @@ fn Lane.wake(mut l: Lane, hub: Hub, now: u64)
             .Arrivals { parcels } => {
                 let arrived = std.sys.Clock.now()
                 for i in l.settle(hub, parcels) {
-                    if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.start_serving(hub, i, arrived) }
+                    if l.due_of(hub, i) <= arrived { l.overdue(hub, i, arrived) } else { l.serve(hub, i, arrived) }
                 }
             },
         }
@@ -941,31 +942,15 @@ fn Lane.is_waiting(l: Lane, slot: u64, serial: u64, phase: Phase) -> bool {
 
 const SO_SOON: u64 = MILLISECOND / 10
 
-/// Register the delivery before the receiver can leave. Only one group of new clients
-/// may be on its way to a worker that has yet to read its mail.
-fn Hub.offer_group(h: Hub, to: u64) -> bool {
-    h.notices.with { mut notices =>
-        if notices[to].open && notices[to].coming == 0 {
-            notices[to].coming += 1
-            true
-        } else { false }
-    }
-}
-
 fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
-    let group: Vec<Parcel> = []
-    let next = if l.id + 1 == hub.lanes { 0 } else { l.id + 1 }
-    for n in 0..ACCEPT_LIMIT {
-        let to = if n & 1 == 1 { next } else { l.id }
-        if !l.take_one(hub, now, to, n > 0, mut group) { break }
-    }
-    if move group.into_empty() is .Err(parcels) {
-        hub.boxes[next].post(.Arrivals { parcels })
+    let limit = if hub.lanes == 1 { ACCEPT_LIMIT } else { SHARED_ACCEPT_LIMIT }
+    for n in 0..limit {
+        if !l.take_one(hub, now, n > 0) { break }
     }
 }
 
-fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, mut group: Vec<Parcel>) -> bool
+fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, started: bool) -> bool
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return false }
     let max = hub.config.max_conns
@@ -979,11 +964,7 @@ fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, mut gr
     let outcome = l.next_client(hub, now, started)
     if outcome is .Client { fd, peer } {
         let session = l.new_client(hub, fd, peer, now, place)
-        if to != l.id && session.phase is .Head && (!group.is_empty() || hub.offer_group(to)) {
-            group.push(Parcel { place: .Some(place), session })
-        } else {
-            l.admit_here(hub, session, now, place)
-        }
+        l.admit_here(hub, session, now, place)
         return true
     }
     hub.give_back(place)
@@ -1060,12 +1041,6 @@ fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move 
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
-    // Do not make the other worker wait for local requests before it gets its share.
-    if hub.lanes == 1 { l.start_serving(hub, i, now) } else { l.serve(hub, i, now) }
-}
-
-fn Lane.start_serving(mut l: Lane, hub: Hub, i: u64, now: u64)
-    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.slots[i].session.phase is .Head && !l.stopping && !hub.stopping.load(.SeqCst) {
         // Keep the read watch during setup unless the client sends more.
         if !watch_wire(mut l.poller, i, mut l.slots[i].session.client, true, false) {

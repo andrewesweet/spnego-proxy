@@ -1207,7 +1207,7 @@ fn waiting_clients(n: u64) -> (i32, Vec<Wire>) needs { std.os.Libc, std.sys.Net 
     (door, waiting)
 }
 
-test "shutdown accounts for clients sent to a worker before its first read" {
+test "a shared listener keeps the local places until shutdown or poller failure" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         for why in ["stop", "poller failure", "already left"] {
             let (door, waiting) = waiting_clients(8)?
@@ -1217,44 +1217,33 @@ test "shutdown accounts for clients sent to a worker before its first read" {
             if why == "already left" { p.two.leave_listener(p.hub) }
             assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
             assert p.hub.active.load(.SeqCst) == 8
-            if why == "already left" {
-                assert p.one.live == 8 && !p.hub.expects_arrivals(1)
-            } else {
-                assert p.one.live == 4 && p.hub.expects_arrivals(1)
-                assert !p.hub.offer_group(1)
-                if why == "stop" {
-                    p.hub.stop()
-                    p.two.wake(p.hub, 0)
-                } else { p.two.abandon(p.hub) }
-                assert !p.hub.expects_arrivals(1) && p.two.live == 0 && p.hub.active.load(.SeqCst) == 4
+            assert p.one.live == 8 && !p.hub.expects_arrivals(1)
+            if why == "poller failure" { p.one.abandon(p.hub) } else {
+                p.hub.stop()
+                p.one.wake(p.hub, 0)
             }
+            assert p.one.live == 0 && p.hub.active.load(.SeqCst) == 0
             waiting.drain_with { move w => close_wire(move w) }
             p.end()
         }
     }
 }
 
-test "places in transit count against the limit and outlive a stop" {
+test "a stop between accepts releases both active and queued places" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (door, waiting) = waiting_clients(5)?
         let p = new_pair(0)?
         p.hub.listener = door
         p.hub.config.max_conns = 2
         p.one.watch_listener(p.hub, true)
-        let group: Vec<Parcel> = []
-        assert p.one.take_one(p.hub, 0, 0, false, mut group)
-        assert p.one.take_one(p.hub, 0, 1, true, mut group)
-        assert p.one.take_one(p.hub, 0, 0, true, mut group)
-        assert p.one.take_one(p.hub, 0, 1, true, mut group)
-        assert p.one.live == 3 && group.len() == 1
+        assert p.one.take_one(p.hub, 0, false)
+        for _ in 0..3 { assert p.one.take_one(p.hub, 0, true) }
+        assert p.one.live == 4 && !p.hub.expects_arrivals(1)
         assert p.hub.active.load(.SeqCst) == 2 && p.hub.extra.load(.SeqCst) == 2
         p.hub.stop()
-        assert !p.one.take_one(p.hub, 0, 0, true, mut group)
+        assert !p.one.take_one(p.hub, 0, true)
         p.two.wake(p.hub, 0)
-        assert p.two.stopping && p.two.is_needed(p.hub)
-        p.hub.boxes[1].post(.Arrivals { parcels: group })
-        p.two.wake(p.hub, 0)
-        assert !p.two.is_needed(p.hub) && p.hub.active.load(.SeqCst) == 1
+        assert !p.two.is_needed(p.hub) && p.hub.active.load(.SeqCst) == 2
         p.one.wake(p.hub, 0)
         assert p.hub.active.load(.SeqCst) == 0 && p.hub.extra.load(.SeqCst) == 0
         waiting.drain_with { move w => close_wire(move w) }
@@ -1284,7 +1273,7 @@ test "one worker stops at the turn limit and then at the queue limit" {
 test "a shared listener leaves part of a burst to another worker" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let tunnels = 8u64
-        let cases: Vec<(u64, u64)> = [(0, 16), (tunnels, 16), (0, 3), (0, 64)]
+        let cases: Vec<(u64, u64)> = [(0, 9), (0, 16), (tunnels, 16), (0, 3), (0, 64)]
         for (ready, pending) in cases {
             let (door, waiting) = waiting_clients(pending)?
             let p = new_pair(tunnels)?
@@ -1300,7 +1289,7 @@ test "a shared listener leaves part of a burst to another worker" {
             let other = p.two.live
             waiting.drain_with { move w => close_wire(move w) }
             p.end()
-            assert turned.is_ok() && taken == (pending + 1) / 2 && taken + other == pending
+            assert turned.is_ok() && taken == std.num.min(pending, 8) && taken + other == std.num.min(pending, 16)
         }
     }
 }
@@ -2601,7 +2590,7 @@ test "the idle check sees a close after the wait and before the first send" {
     }
 }
 
-test "a shared listener posts the group before reading its own clients" {
+test "a shared listener reads both local prefixes and watches for the rest" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
         let (door, waiting) = waiting_clients(2)?
         let p = new_pair(0)?
@@ -2610,13 +2599,12 @@ test "a shared listener posts the group before reading its own clients" {
         for i in 0..2 { say(mut waiting[i], "CON") }
         p.one.accept(p.hub, 0)
         p.two.wake(p.hub, 0)
-        assert p.one.live == 1 && p.two.live == 1
-        assert p.one.slots[0].session.client.rx.is_empty() && p.one.slots[0].session.client.watched == READ
-        assert p.two.slots[0].session.client.rx.len() == 3 && p.two.slots[0].session.client.watched == READ
+        assert p.one.live == 2 && p.two.live == 0
+        for i in 0..2 { assert p.one.slots[i].session.client.rx.len() == 3 && p.one.slots[i].session.client.watched == READ }
         for i in 0..2 { say(mut waiting[i], "NECT ") }
         p.go_on()
         assert p.one.slots[0].session.client.rx.len() == 8
-        assert p.two.slots[0].session.client.rx.len() == 8
+        assert p.one.slots[1].session.client.rx.len() == 8
         waiting.drain_with { move w => close_wire(move w) }
         p.end()
     }
