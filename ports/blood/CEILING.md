@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Held](#holding-the-server-buffer-at-a-floor) · [Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Function order](#one-trial-of-tunnel-function-order) · [Held](#holding-the-server-buffer-at-a-floor) · [Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -3753,3 +3753,70 @@ Two blocks on the shared machine cannot settle the cost.
 Race all three on the laptop, including delayed downloads
 and S6. Check whether Flow buys enough rate to pay for
 the extra memory.
+
+## One trial of tunnel function order
+
+Take the candidate, its six-load profile and full LTO with
+Blood 0.0.30 and clang 20. Use a private compiler driver to
+ask lld 20 for a link map. The binary matched the candidate.
+A list of every named function moved unnamed sections too.
+Instead stop at the first such gap. The original order of
+the first 443 symbols reproduced the candidate byte for
+byte with the order option set.
+
+Run one worker under Callgrind. After warming up, subtract
+one second at 150 tunnels/s from four seconds at the same
+rate. Use 64 clients and 64 bytes each way. Count only the
+proxy executable. Pick functions with at least half an
+instruction per tunnel in that difference. Of the 140
+frequent addresses, 130 were in the first group. They
+accounted for 99.4 % of instructions in the executable.
+
+Move these to the front of the list. Keep the relative
+order within each part. Leave every other symbol in its
+old order. Both links warned about references to undefined
+symbols during LTO. Check the final maps. All 443 names
+landed in the requested order. All 1,983 named symbols in
+the text section kept their sizes. The rest of the text
+moved by 192 bytes.
+
+Model a 32 KiB instruction cache with eight ways and
+64-byte lines. Count lines and pages reached by at least
+half an instruction per completion. Repeat for requests
+at 400/s with a 1 KiB body. All runs completed the offered
+load without errors.
+
+| Load and order | Instructions | Instruction misses | Lines | 4 KiB pages |
+| --- | ---: | ---: | ---: | ---: |
+| S2 original | 35,847 | 1,469 | 1,302 | 59 |
+| S2 tunnels first | 35,195 | 1,448 | 1,297 | 51 |
+| S1 original | 4,412 | 0.73 | 211 | 18 |
+| S1 tunnels first | 3,880 | 3.25 | 218 | 22 |
+
+The model reached fewer pages on tunnels. The drop in
+misses was smaller than the change in instructions. The
+number of turns in the loop can vary under tracing.
+
+Count S2 at saturation on one core. Discard a first set
+of eight pairs. Asking for six hardware counters together
+gave implausible readings, including three instructions
+for an entire run. Repeat with four events in eight pairs,
+reversing the order each time. All 597,759 tunnels finished
+without errors. Divide each count by the completions in
+that run. The ratio is the median of the eight trial to
+control ratios.
+
+| Per tunnel | Original median | Tunnels first median | Ratio | Lower in pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Program instructions | 55,247 | 55,207 | .999 | 5 |
+| Program cycles waiting for code | 8,196 | 8,604 | 1.013 | 4 |
+| Program cycles | 24,349 | 24,876 | 1.013 | 3 |
+| Kernel cycles | 193,333 | 216,363 | 1.116 | 2 |
+| Total cycles | 217,745 | 241,605 | 1.103 | 2 |
+
+Stop here. The modelled misses fell by 1.4 %, short of
+the 5 % chosen for this trial. The machine spent less
+time waiting for code in only four pairs. Total cycle
+ratios ranged from .88 to 1.32. The shared cores cannot
+put a price on the change. There is no case for carrying
+a build-specific order file to the laptop.
