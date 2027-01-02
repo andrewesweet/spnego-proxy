@@ -10,7 +10,7 @@ headers and libraries. From this directory run `blood build proxy.main -o proxy`
 then `./proxy -help`. Run the port tests with `blood test`. The lab runs
 additional process checks with Python 3 and a disposable MIT KDC.
 
-### Release build with a profile
+## Release build with a profile
 
 The lab builds the [worker](design.md) with full link-time optimisation.
 Use the same settings to reproduce the [comparison](CEILING.md).
