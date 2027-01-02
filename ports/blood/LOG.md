@@ -2753,3 +2753,23 @@ inside the group. In a separate trace of the test the turn
 used one poll of 16 sockets. Removing the call in dispatch
 removed this poll. The individual checks still let the
 functional test pass.
+
+## 2 January 2027, short local admission
+
+On a shared listener keep the new client and try one read
+after installing its watch. Accept at most eight at a time.
+The listener is level triggered. If the backlog is still
+non-empty either worker can take the next batch. A worker
+alone keeps the limit of 64. The test with a waiting prefix
+on both clients found one local client on the old worker.
+The test for the end of a burst found two local clients
+instead of three. Both passed with local admission.
+
+Check the shared limits before every accept. A stop
+prevents the next accept even in the middle of a batch.
+A queued client must still get an active place before its
+first read. Check the first read on eight clients and the
+ninth on the other worker. Check that the first worker
+can take another eight on a later turn. Stop while both
+workers hold active and queued places. They return all of
+them. The tests for moving an open tunnel are unchanged.
