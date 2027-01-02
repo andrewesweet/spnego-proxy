@@ -1605,6 +1605,26 @@ const SO_RCVBUF: i32 = 8
 
 fn is_held(fd: i32) -> bool needs { Sockets } { option_of(fd, SOL_SOCKET, SO_BUF_LOCK) == SOCK_RCVBUF_LOCK.to_u64() }
 
+test "holding a server raises a small buffer and leaves a larger one alone" {
+    provide { std.os.Libc, std.sys.Net.Live, Sockets } {
+        let fd = Sockets.socket(AF_INET, SOCKET_KIND, 0)?
+        for request in [147_456i32, 262_144] {
+            assert Sockets.set_int(fd, SOL_SOCKET, SO_RCVBUF, IntOption { value: request }, 4) == 0
+            let expected = option_of(fd, SOL_SOCKET, SO_RCVBUF)
+            if request == 147_456 {
+                assert Sockets.set_int(fd, SOL_SOCKET, SO_RCVBUF, IntOption { value: 16_384 }, 4) == 0
+            }
+            hold_room(fd, false)
+            assert !is_held(fd)
+            hold_room(fd, true)
+            assert is_held(fd) && option_of(fd, SOL_SOCKET, SO_RCVBUF) == expected
+            hold_room(fd, false)
+            assert !is_held(fd) && option_of(fd, SOL_SOCKET, SO_RCVBUF) == expected
+        }
+        close_raw(fd)
+    }
+}
+
 fn Rig.soon(mut r: Rig)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if (std.sys.Poll.wait(mut r.l.poller, mut r.ready, .Some(MS)) ?? 0) > 0 {

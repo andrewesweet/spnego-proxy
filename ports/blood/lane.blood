@@ -30,6 +30,7 @@ struct TimeSpec { seconds: i64, nanos: i64 }
 pub shareable extern service Sockets {
     fn outq(fd: i32, request: u64, mut count: IntOption) -> i32 = "ioctl";
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
+    fn get_int(fd: i32, level: i32, name: i32, mut value: IntOption, mut len: AddrLen) -> i32 = "getsockopt";
     fn get_bytes(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: AddrLen) -> i32 = "getsockopt";
     fn socket(family: i32, kind: i32, protocol: i32) -> i32 fails { std.os.Errno } = "socket";
     fn connect(fd: i32, to: std.os.SockAddrIn, len: u32) -> i32 fails { std.os.Errno } = "connect";
@@ -1780,9 +1781,19 @@ fn limit_unsent(fd: i32, most: u32) needs { Sockets } {
     let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, IntOption { value: most.to_i32() }, 4)
 }
 
-/// Keeps the receive buffer at its present size, or lets the kernel fit it again.
+const HELD_ROOM: i32 = 288 * 1024
+
+/// Leave room for TCP to resume growth once the client limit lifts.
+/// Only set a buffer size on kernels that let us unlock it again.
 fn hold_room(fd: i32, on: bool) needs { Sockets } {
-    let _ = Sockets.set_int(fd, SOL_SOCKET, SO_BUF_LOCK, IntOption { value: if on { SOCK_RCVBUF_LOCK } else { 0 } }, 4)
+    let lock = IntOption { value: if on { SOCK_RCVBUF_LOCK } else { 0 } }
+    if Sockets.set_int(fd, SOL_SOCKET, SO_BUF_LOCK, lock, 4) != 0 || !on { return }
+    let size = IntOption { value: 0 }
+    let len = AddrLen { value: 4 }
+    if Sockets.get_int(fd, SOL_SOCKET, std.os.SO_RCVBUF, mut size, mut len) != 0 { return }
+    if len.value != 4 || size.value >= HELD_ROOM { return }
+    // Linux doubles the requested size.
+    let _ = Sockets.set_int(fd, SOL_SOCKET, std.os.SO_RCVBUF, IntOption { value: HELD_ROOM / 2 }, 4)
 }
 
 fn Wire.give_up(mut w: Wire) {
