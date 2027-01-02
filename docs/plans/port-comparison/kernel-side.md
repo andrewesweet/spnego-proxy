@@ -4,6 +4,8 @@ The search for [Blood's ceiling](blood-ceiling.md) found that a third of the pro
 more instructions gains more, most of all with 512 connections. This page looks at the kernel's side of six programs, with the method of the
 [cycle counts](cycle-counts.md), on Bravo.
 
+A later count asks [how far a tunnel is from the kernel's minimum](#how-far-is-a-tunnel-from-the-kernels-minimum). It uses other programs.
+
 | Program | What it is | Revision |
 | --- | --- | --- |
 | Blood | the final proxy of the closing round | `d9168012` |
@@ -232,3 +234,87 @@ little, except in the paired comparisons above.
 - **Builds** with Blood 0.0.28, `BLOOD_CC=clang-20` and `BLOOD_CPU=x86-64-v2`, on the VPS, because the compiler needs AVX2. All but `splice` used their profile. The compiler called four or five functions of it stale.
   Goose was built on Bravo.
 - **Recording disturbs.** `perf record` raises the misses in the last level, so the page takes only cycles from it.
+
+## How far is a tunnel from the kernel's minimum?
+
+**Blood's combined proxy, `blend2`, needs 26 to 29 % more cycles than the smallest tunnel that could be measured.** About 79 % of its cycles are that minimum. A program that
+adds nothing to the minimum would open at most about 1.27 times as many tunnels/s on Bravo. A bit more than half of what is left is in the program, the rest in the kernel.
+
+| Program | What it is |
+| --- | --- |
+| `closing` | Blood's final proxy of the closing round |
+| `greedy`, `spring`, `blend2` | later prototypes of Blood. `blend2` combines the steps |
+| Go | the proxy at `cf11a86c`, built with `CGO_ENABLED=0 GOAMD64=v2 go build -trimpath -ldflags '-s -w'` |
+| `splice` | the plain relay in Blood from above |
+| `floor` | a bare relay in C, made for this count. It is no proxy and checks nothing. It carries a tunnel in 18 system calls |
+| `floor+` | `floor` with `TCP_QUICKACK` 0 on the upstream connection, as Blood sets it |
+
+A tunnel in `floor`: accept, receive the head, open a socket, connect, send the `CONNECT` with a token, two `epoll_ctl`, receive and send the 200, receive and send twice, receive the end, `shutdown`, receive
+the end, close twice.
+
+This section is not part of the pool of the closing round either.
+
+### The counts of a tunnel
+
+S2max, 64 clients, one core.
+
+| | `blend2` | `spring` | `greedy` | `closing` | Go | `splice` | `floor` | `floor+` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cycles, together | 538,600 | 548,900 | 583,300 | 596,000 | 547,100 | 502,500 | 426,500 | 424,500 |
+| Cycles, program | 68,100 | 69,400 | 90,900 | 97,800 | 68,800 | 50,900 | 5,420 | 5,620 |
+| Cycles, kernel | 470,400 | 479,500 | 492,400 | 498,200 | 478,200 | 451,600 | 421,100 | 418,900 |
+| Instructions, program | 59,800 | 59,900 | 79,500 | 80,600 | 48,300 | 43,300 | 1,170 | 1,190 |
+| Instructions, kernel | 271,300 | 270,700 | 274,300 | 274,500 | 274,200 | 264,800 | 265,400 | 255,200 |
+| Code misses in L2, program | 1,265 | 1,233 | 1,649 | 1,963 | 1,131 | 1,122 | 137 | 126 |
+| Code misses in L2, kernel | 6,789 | 6,848 | 7,320 | 8,854 | 6,602 | 7,242 | 4,954 | 5,148 |
+| Data misses in L2, program | 670 | 668 | 803 | 847 | 531 | 496 | 56 | not counted |
+| Data misses in L2, kernel | 2,952 | 2,947 | 3,257 | 3,434 | 2,856 | 2,919 | 2,376 | not counted |
+| Cycles lost waiting for code, program | 46,600 | 47,500 | 62,300 | 70,600 | 47,200 | 34,800 | 4,050 | 4,230 |
+| Cycles lost waiting for code, kernel | 307,200 | 314,200 | 318,200 | 342,200 | 308,000 | 311,400 | 274,800 | 272,200 |
+| System calls | 26.7 | 26.5 | 30.6 | 31.5 | 34.1 | 24.3 | 17.9 | 19, by design |
+| Context switches | 0.04 | 0.07 | 0.05 | 0.02 | 0.09 | 0.04 | 0.08 | 0.12 |
+| TCP segments, of these pure ACKs | 20, 4 | 20, 4 | 20, 4 | 20, 4 | 20, 4 | 20, 4 | 22, 5 | 20, 4 |
+
+| Difference in cycles, paired runs | Mean | 95 % interval |
+| --- | ---: | ---: |
+| `blend2` - `floor` | +111,100 | 105,400 to 116,900 |
+| `blend2` - `floor+` | +123,300 | 110,700 to 135,800 |
+| `blend2` - `splice` | +34,900 | 31,900 to 37,800 |
+| `blend2` - Go | -7,400 | -13,500 to -1,300 |
+| `blend2` - `closing` | -56,900 | -66,200 to -47,500 |
+
+`floor+` was compared in a series of its own, where `blend2` needed 547,800 cycles. So its difference is not the difference of the two columns.
+
+### Where the cycles go
+
+In order of size for `blend2`, in thousand cycles for a tunnel. These are from recordings, which make a tunnel of `blend2` about 3 % dearer.
+
+| | `blend2` | `splice` | `floor+` | `blend2` - `floor+` |
+| --- | ---: | ---: | ---: | ---: |
+| Send | 168 | 164 | 153 | +15 |
+| Close | 94 | 84 | 93 | +1 |
+| Connect | 84 | 84 | 80 | +4 |
+| **The program** | **70** | **51** | **6** | **+64** |
+| Receive | 32 | 27 | 29 | +4 |
+| Shutdown | 31 | 31 | 31 | 0 |
+| Open a socket | 17 | 16 | 13 | +4 |
+| Socket options | 14 | 6 | 4 | +11 |
+| `epoll_ctl` | 14 | 18 | 11 | +3 |
+| Wait for events, random numbers | 14 | 12 | 6 | +8 |
+| Accept | 12 | 14 | 10 | +2 |
+| Poll | 3 | 0 | 0 | +3 |
+
+- **The program:** 42,000 cycles are in Blood's own code, 13,500 in the Kerberos library and 12,000 in libc. Two thirds of the program's cycles are lost waiting for code. The
+  Kerberos library makes the token, which `floor` leaves out and a real proxy needs.
+- **Calls that the minimum does not make:** four more socket options, two calls for random numbers and one `poll`, which checks the upstream connection before its use.
+- **Send, connect and receive** make the same calls in both, yet cost 23,000 cycles more in `blend2`. Colder caches are a likely cause. These counts do not prove it.
+- **Bravo's own part:** 77,000 cycles of a tunnel of `blend2` and 70,000 of `floor+` are in the firewall and the tracking of connections, and 19,000 and 13,000 in AppArmor. Another machine may not have them, so the shares
+  do not carry over directly.
+
+### How this was counted
+
+- **Runs** on 1 and 2 January 2027, 1.5 seconds each, four rounds for each group of counters. Method and machine as in [How counted](#how-counted).
+- **Disturbed runs are left out.** Other work ran on Bravo. A run counts only if the proxy's core was at least 78 % busy, whatever its cycles were. That leaves 7 of 16 runs for `blend2` and 9 to 11 for the
+  others, and 7 of 8 for `floor+`.
+- **The spread** of the cycles between runs is 1 to 6 %.
+- **Context switches** are those on the proxy's core. Wakes of other threads were not split by target.
