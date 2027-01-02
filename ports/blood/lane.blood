@@ -28,6 +28,9 @@ struct AddrLen { value: u32 }
 struct TimeSpec { seconds: i64, nanos: i64 }
 
 pub shareable extern service Sockets {
+    // LLVM takes a pointer for both a Run and the first byte of a slice.
+    fn fetch_row(row: Run, write: i32, locality: i32, cache: i32) = "llvm.prefetch.p0";
+    fn fetch_head(@ptr bytes: [u8], write: i32, locality: i32, cache: i32) = "llvm.prefetch.p0";
     fn outq(fd: i32, request: u64, mut count: IntOption) -> i32 = "ioctl";
     fn set_int(fd: i32, level: i32, name: i32, value: IntOption, len: u32) -> i32 = "setsockopt";
     fn get_bytes(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: AddrLen) -> i32 = "getsockopt";
@@ -727,6 +730,13 @@ fn Lane.turn(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>)
 fn Lane.dispatch(mut l: Lane, hub: Hub, mut ready: Vec<std.sys.PollEvent>, now: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     for k in 0..ready.len() {
+        if k + 1 < ready.len() {
+            let index = ready[k + 1].token.raw & ((1 << SLOT_BITS) - 1)
+            if index < l.runs.pairs.len() {
+                Sockets.fetch_row(l.runs.pairs[index], 0, 3, 1)
+                Sockets.fetch_head(l.runs.pairs[index].model.bytes[0..INLINE_BYTES], 0, 3, 1)
+            }
+        }
         if k % 16 == 0 && !l.runs.pairs.is_empty() && k + 1 < ready.len() { l.runs.check_idle(ready, k) }
         let ev = ready[k]
         match ev.token.raw {
