@@ -1,6 +1,6 @@
 # Running log of the Blood port
 
-Blood 0.0.28 since 30 December, 0.0.25 before. Newest entries last. The final report compares this log with the ones for Go and Rust.
+Blood 0.0.30 for the latest trials, 0.0.28 from 30 December and 0.0.25 before. Newest entries last. The final report compares this log with the ones for Go and Rust.
 
 ## C and FFI
 
@@ -2827,3 +2827,62 @@ tunnel timestamp between the fixed parts of their lines.
 The receive path, probes, prefetch and write changes each
 have a separate count against the candidate in CEILING.md
 on the comparison branch.
+
+## 2 January 2027, the combined worker for judging
+
+Use Blood 0.0.30. The entries for Rest and Cache above
+describe their separate trials. Here a worker with no
+clients sleeps. Keep one wait score per worker. Drop
+the prediction for each short exchange and the prefetch
+of the next row. Keep recv, the later upstream probes
+and the spare write buffer.
+
+### Giving the other worker a share
+
+Use the notice already kept for moving a busy tunnel.
+Look once at the start of a batch. If a delivery is
+outstanding or the next worker was busy in the last
+30 ms, take at most eight clients and try their first
+reads here. A worker records activity after spending at
+least a quarter of the sample on work, excluding active
+polls. Reserving it for a tunnel also marks it busy.
+
+Otherwise take up to 64 and offer every other new client
+to that worker before trying local reads. A lightly
+loaded peer can still get a delivery. A single worker
+keeps the previous limit of 64 and reads straight away.
+Each client still needs a place before the accept. A
+delivery keeps its places until the receiver takes over.
+
+The busy test checks the first eight reads and the return
+to sharing when the notice expires. A second test leaves
+one client in the post. With the check on outstanding
+deliveries removed it found 16 more local clients instead
+of eight. Both tests pass with the check in place.
+
+### A large answer on a connection that stays open
+
+A client that reads slowly must leave space for other
+clients. Start at 64 KiB. While holding the upstream
+receive buffer, raise it to 288 KiB if smaller. A lock
+that the kernel refuses leaves the buffer alone. Release
+the lock as before. This leaves TCP room to grow again.
+The socket test found 32 KiB before the change. It also
+checks release and a buffer already larger than the floor.
+
+The last part of a fast answer can still be on its way
+when the worker finishes the answer. Save the unfinished
+step size with the existing byte mark and time. Clear the
+active limit as before. At the start of the next large
+answer use the ordinary check on the client's send queue.
+Allow the step to finish only if the byte mark has been
+reached within 100 ms. A short answer in between, an
+exemption from pacing or a late sample loses that chance.
+No extra queue check is needed. The upper bound stays
+at 512 KiB. Do not advance on an ended answer for which
+the worker did not sample the queue.
+
+The test for late acknowledgements used to get 64 KiB
+for a client that had already taken enough for 128 KiB.
+It now gets 128 KiB. It still gets 64 KiB when the bytes
+are queued or the sample is old.

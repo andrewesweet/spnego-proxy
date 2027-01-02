@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Function order](#one-trial-of-tunnel-function-order) · [Held](#holding-the-server-buffer-at-a-floor) · [Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Final worker](#the-combined-worker-for-judging) · [Cache](#the-release-build-of-cache) · [Function order](#one-trial-of-tunnel-function-order) · [Held](#holding-the-server-buffer-at-a-floor) · [Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -3982,3 +3982,264 @@ connections first. Include 16 connections and delayed
 tunnels to check the cost away from the busiest cases.
 Check bulk in both directions. Count the program and
 kernel cycles together on the same loads.
+
+## The combined worker for judging
+
+### What the laptop settled on 2 January
+
+Eight blocks. The candidate reached 1.10 times closing
+Blood's rate for requests and 1.36 for tunnels on one
+core. Its median latencies at the middle rates were
+0.75 and 0.80 of closing Blood's. The corresponding
+p99 ratios were 0.82 and 0.90.
+
+Rest used 0.83 of the candidate's CPU on light tunnels
+on one core, with the same median and p99. On two cores
+at the middle rate it used 0.91, with a median of 0.94.
+Keep Rest. Drop the second wait score. Keep recv, the
+later probes and the spare buffers from Cache. Leave
+out prefetch pending a gain of its own.
+
+Flow took four times the candidate's peak memory on S6.
+It bought no gain in either download rate without delay.
+Short's two-core tunnel rate was 1.02 of the candidate's
+with an interval of 0.98 to 1.10. That cannot pay for
+leaving a burst of long connections on one worker.
+
+### Sharing a burst with a quiet worker
+
+Use the existing notice for tunnel handover. Take at most
+eight and read straight away if the next worker has mail
+on its way or was marked busy in the last 30 ms. Otherwise
+offer it half as the candidate did. The notice estimates
+activity. The peer may have fallen asleep since the sample.
+
+Repeat [the burst check](#how-a-burst-divides) on the
+release builds in both orders. Each cell gives the number
+of even splits out of 24. Neither build put a whole burst
+on one worker. The one uneven split was 29 and 35.
+
+| Clients | Candidate at 16 | Combined at 16 | Candidate at 64 | Combined at 64 |
+| --- | ---: | ---: | ---: | ---: |
+| Silent | 24 | 24 | 24 | 24 |
+| Tunnels | 24 | 24 | 23 | 24 |
+| HTTP ready | 24 | 24 | 24 | 24 |
+| HTTP after 50 ms | 24 | 24 | 24 | 24 |
+
+### Why a delayed HTTP download slowed down
+
+On the laptop use one core and 500 µs round trip delay.
+Each cell is the median of eight ratios to closing Blood
+in the same block. Tunnels held their rate. The change
+in plain HTTP began with Blend.
+
+| Worker | S3 down rate | CPU per GiB |
+| --- | ---: | ---: |
+| Greedy | 1.00 | 1.00 |
+| Wave | 1.00 | 0.99 |
+| Spring | 1.00 | 0.99 |
+| Blend | 0.94 | 1.18 |
+| Blend2 | 0.90 | 1.23 |
+| Candidate | 0.94 | 1.18 |
+| Held | 0.84 | 1.32 |
+
+Count in the worker in private builds with full LTO and
+no profile. Set the MTU to 1,500 in a private network
+and add 250 µs each way. Use one worker and 16 persistent
+connections. Each asks for 1 MiB at a time for two seconds
+after one warm-up apiece. Include the warm-ups in the byte
+and call counts. Check the upstream bytes against completed
+answers. Reverse the order on alternate runs. The tables
+give medians over four blocks on the shared VPS.
+
+First compare the closing code on Blood 0.0.30 at
+`09a36028`, the candidate at `29f36fb7` and the change to
+pacing at `580347fc`. This last build includes Rest and
+Held, with one score. The receive and splice sizes are
+means in KiB from the upstream socket. The counts are
+per MiB. A queue check asks how many client bytes still
+lack an acknowledgement.
+
+| Worker | Receive KiB | Splice KiB | Receives | Splices | Queue checks | CPU µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Closing | 17.1 | 306 | 1.05 | 3.28 | 0 | 215 |
+| Candidate | 16.2 | 174 | 1.02 | 5.85 | 6.26 | 236 |
+| Revised pacing | 16.7 | 309 | 1.04 | 3.26 | 0.02 | 213 |
+
+The extra calls were mostly splices of at least 64 KiB.
+The count in that group went from 2.54 to 5.30 and back
+to 2.54. Below 16 KiB it stayed under 0.03. The ordinary
+receive usually took the head and the start of the body.
+
+| Worker | Ordinary waits | Zero-time polls | Empty | Ready at once | Ready later | Active µs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Closing | 1.00 | 0 | 0 | 0 | 0 | 0 |
+| Candidate | 0.18 | 8.03 | 7.21 | 0.85 | 0.02 | 0.78 |
+| Revised pacing | 0.20 | 23.85 | 23.06 | 0.72 | 0.08 | 2.54 |
+
+An ordinary wait may return at once. The worker first
+tries a zero-time poll when the score allows it. A ready
+event ends the search. After a miss it checks the clock
+between polls for up to 60 µs, stopping sooner for a
+timer or a long gap. The active column sums these spans.
+It excludes immediate hits and long interruptions. CPU
+above is the sum of scheduled time over the proxy threads.
+The extra polls after the pacing change cost less here
+than repeatedly using a small pipe allowance.
+
+### Switch off one change at a time
+
+Repeat with counters for both directions of the pipe,
+the receive buffer and entry to the compact row. Start
+each experiment from the candidate. In the pipe trial
+go back to needing a full ordinary read before the first
+splice. Take blocked bytes back from the pipe as before
+Blend. In the trial without the hold omit the socket
+options but still pace the answer. In the trial without
+pacing use the ordinary 512 KiB limit throughout. The
+last two rows are the separate Held and combined builds.
+
+| Worker | Receive KiB | Splice KiB | Splices per MiB | Ordinary waits per MiB | Empty polls per MiB | Holds per GiB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Candidate | 16.1 | 164 | 6.14 | 0.15 | 5.31 | 470 |
+| No active wait | 16.3 | 131 | 7.68 | 1.42 | 0 | 583 |
+| Old pipe rule | 16.9 | 148 | 7.00 | 0.12 | 11.28 | 507 |
+| No compact row | 16.2 | 110 | 9.25 | 0.11 | 6.06 | 788 |
+| No socket hold | 16.4 | 141 | 7.26 | 0.10 | 9.55 | 0 |
+| No pacing | 17.3 | 287 | 3.51 | 0.39 | 35.93 | 0 |
+| Held | 16.2 | 136 | 7.43 | 0.09 | 5.50 | 600 |
+| Combined | 16.8 | 309 | 3.26 | 0.17 | 25.18 | 3.6 |
+
+Count calls to set the hold. Each had a matching release.
+With the socket calls omitted there were still 526
+attempts per GiB. A separate system call trace of Held
+found just 16 requests to raise the buffer, one per
+connection. Subsequent holds can find it large enough.
+
+The compact row had zero entries even when enabled.
+A 1 MiB answer cannot fit it. The variation in that
+control shows how sensitive the count is to the time
+at which the worker processes an event. Neither sleeping
+nor going back to the old pipe rule restored the larger
+transfers. Removing pacing did. The combined build keeps
+pacing and makes the extra work rare.
+
+On the way out, count successful pipe drains and ordinary
+writes per flush. A flush can make several send calls.
+The candidate moved 163 KiB per drain and 16.2 KiB per
+ordinary write. Held moved 135 and 16.3. The combined
+build moved 309 and 17.1. Queue checks per MiB were
+7.17, 10.08 and 0.025 respectively.
+
+### What happens at the end of the answer
+
+In another four blocks, count the allowance at the end
+of each answer and how often the last step had already
+gone to TCP. The latter counts only steps still short
+of the full allowance. TCP taking the bytes does not
+mean that the client has acknowledged them.
+
+| Worker | End at 512 KiB | Below 512 KiB with enough sent for the next step | Holds per GiB | Splices per MiB |
+| --- | ---: | ---: | ---: | ---: |
+| Candidate | 29.0 % | 58.6 % | 730 | 8.36 |
+| Held | 58.8 % | 33.6 % | 425 | 6.34 |
+| Combined | 99.9 % | 0.1 % | 3.1 | 3.42 |
+| Combined without active wait | 99.8 % | 0.2 % | 3.5 | 3.20 |
+| Combined without the buffer floor | 99.8 % | 0.1 % | 2.6 | 3.22 |
+
+This time Held and the candidate changed places. The VPS
+shows repeated holds on a fast connection in both builds.
+It does not pin the extra laptop loss on the larger buffer
+or on cache misses. The number of resets varies with the
+timing of reads, writes and acknowledgements. In a separate
+control, turn off all download pipes on the candidate. A
+copy took 60 KiB on average. It took 17 receives per MiB
+and 379 µs of CPU against 243 µs for the candidate.
+
+The candidate forgets an unfinished step at each answer.
+Until one answer reaches 512 KiB, the next starts again
+at 64 KiB. That can mean another hold even though the
+client soon acknowledges all the bytes. Keep the size,
+byte mark and time of the unfinished step. At the first
+queue check for the next large answer on that connection,
+finish the step if enough bytes were acknowledged within
+100 ms. Otherwise start again at 64 KiB. Keep the same
+growth test, slow reader limit and escape for uploads.
+The combined build made 29 to 32 holds in a whole run
+of 8,782 to 12,221 answers on 16 connections.
+
+### Release build
+
+Use `compete/blood-ceiling-final`. In `ports/blood` run
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/final"
+```
+
+All six training loads wrote counts. The build had zero
+stale functions. A rebuild with the checked-in profile
+matched byte for byte. Compiler checks, lint and the lab
+checks passed. All 363 ordinary tests ran without cached
+verdicts. They and the nine KDC tests passed. All 19
+available native checks passed. FEAT-RULE-67 did not
+apply and P2 FEAT-AUTH-10 still has no native check.
+
+Both one and two workers passed 245 wire demands covering
+691 cases each. FEAT-RULE-31 passed 50 more times with
+one worker, covering 450 cases.
+The trace judge accepted all 860 scenarios on seeds 1
+and 2 with no known differences allowed.
+All ten live checks passed in a separate run, including
+`early`.
+
+Run the full unchanged `early` check in 20 matched pairs
+under the host buffer limits. Each pair ran in separate
+private networks. Run five pairs at once and alternate
+worker counts. Check the socket queues every 600 ms.
+
+| Workers | Closing passed | Combined passed |
+| --- | ---: | ---: |
+| 1 | 7 of 10 | 9 of 10 |
+| 2 | 8 of 10 | 10 of 10 |
+
+Fourteen pairs passed on both. Only closing timed out in
+five, once during shutdown. Only the combined build timed
+out in one, before shutdown. All 20 combined runs showed
+the 288 KiB floor. In the timeout the receive buffer had
+grown to 2.98 MB and the send queue held 2.62 MB. Raising
+the floor helps TCP resume growth. It cannot guarantee
+every answer will fit.
+
+On the shared VPS run four full S3 blocks with one worker
+and 500 µs round trip delay. The lab discarded a further
+block for CPU load. All counted runs were valid with no
+errors or missed arrivals. These are medians of ratios
+to closing Blood in the same block.
+
+| Build | Down rate | Down CPU per GiB | Up rate | Up CPU per GiB |
+| --- | ---: | ---: | ---: | ---: |
+| Candidate | 0.906 | 1.129 | 1.006 | 1.018 |
+| Combined | 0.966 | 1.053 | 1.057 | 0.959 |
+
+The combined download rate ranged from 0.776 to 1.013 of
+closing Blood. The VPS cannot settle the remaining gap.
+
+Use the same S6 check as for Held. Each of four blocks
+completed 150,000 small requests with no errors or misses.
+With the lab TCP limits the peaks were 26.63 and 28.31 MiB.
+With the host limits they were 29.38 and 26.92 MiB. Process
+PSS stayed between 3.78 and 3.83 MiB.
+
+| Change to judge | Evidence so far | Risk |
+| --- | --- | --- |
+| Finish a recent step across answers | Splices per MiB back near closing Blood | Medium. Check the first slow answer after a quick one |
+| Keep the 288 KiB floor with that step | Fewer timeouts than closing Blood in the matched pairs | Medium. Delayed downloads still need the laptop comparison |
+| Offer half to a quiet peer | 192 even splits in 192 bursts | Medium. The activity sample can be old |
+| Rest with one score | Lower CPU for light tunnels in the separate Rest trial | Low. Check the first request after a pause |
+| Socket reads, later probes and spare writes | Fewer instructions in the separate trials | Low. Check delayed tunnels and a light load on two workers |
+
+Race the combined worker against closing Blood first at
+S3 down with 500 µs round trip delay. Does it recover
+both rate and CPU per GiB with the floor in place? Check
+S6 and the two-core spread as well as the usual rates
+and tails before choosing the final set.
