@@ -319,8 +319,8 @@ fn Pump.drain(mut p: Pump, i: u64) -> bool needs { Sockets } {
     true
 }
 
-/// Only a fully closed socket can go back into the single spare place.
-/// Disconnect it before the next handshake. The two TCP connections never overlap.
+/// The previous connection must have finished its closing handshake.
+/// Otherwise the trial would also measure a change in TCP shutdown.
 fn Pump.retrieve(mut p: Pump, i: u64) needs { Sockets, std.sys.Poll } {
     let fd = p.legs[i].fd
     let state: [u8; 1] = [0]

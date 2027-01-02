@@ -1,7 +1,7 @@
 namespace proxy
 
-/// Longer patterns stay in the ordinary session. Each direction has
-/// at most four gaps and ends with a fixed piece.
+/// The two patterns share a fixed budget so a long head cannot enlarge
+/// every row. The ordinary session can still serve larger exchanges.
 const INLINE_BYTES: u64 = 544
 
 @repr(C) @derive(Copy)

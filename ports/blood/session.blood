@@ -71,18 +71,18 @@ pub struct Wire {
     pub read_waits: u8 = 0
     pub write_waits: u8 = 0
     pub bulky: bool = false
-    /// The receive buffer in the kernel stays as it is.
+    /// TCP may resume automatic buffer growth when this hold ends.
     held: bool = false
     /// The proxy waited for this server, so its buffer may grow until the client is slow again.
     let_go: bool = false
-    /// Bytes in the kernel that go out after `tx`. Nothing may be added to `tx`
-    /// before they are gone. Only a tunnel keeps some from one event to the next.
+    /// A tunnel or a paced download may keep pipe bytes across turns.
+    /// New bytes in `tx` would overtake them.
     pub piped: u64 = 0
     pub pipe: Option<Pipe> = .None
     stuck_since: u64 = NEVER
 }
 
-/// Carries bytes from one socket to another inside the kernel.
+/// The order of these descriptors is part of the pipe2 ABI.
 @repr(C) @derive(Copy)
 pub struct Pipe { pub out: i32, pub into: i32 }
 
@@ -378,8 +378,8 @@ fn Session.client_may_send(s: Session) -> bool {
     s.client.nagged || !s.client.rx.is_empty() || !s.work[0].upload.done
 }
 
-/// Leave only the middle of a committed download in the pipe. A new
-/// request or the end of pacing returns it before more bytes can follow.
+/// Until the first response byte goes out, the proxy may have to replace
+/// the answer. At the end, new output must stay behind any unsent bytes.
 fn Session.keeps_pipe(s: Session) -> bool {
     s.client.piped > 0 && s.client.tx.is_empty() && s.is_paced() &&
         s.client.passed > s.work[0].final_start && s.plain_down() > 0
@@ -412,8 +412,8 @@ pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
     .Some(s.work[0].unsent)
 }
 
-/// Whether the kernel may give the server more room to send than it has. A client that takes little
-/// would fill that room for nothing.
+/// A slow reader can fill every extra byte TCP grants the server.
+/// The first pacing step gives us time to measure the reader.
 fn Session.holds_server(s: Session) -> bool {
     s.is_paced() && s.work[0].room == FIRST_ROOM && s.server.is_open() &&
         (!s.server.let_go || !s.client_has_room())
@@ -430,7 +430,7 @@ pub fn Session.new_hold(mut s: Session) -> Option<bool> {
     .Some(holds)
 }
 
-/// A server that lets the proxy wait is far away or slow, and needs all the room it can get.
+/// A slow upstream may need a larger window to fill the path.
 pub fn Session.server_sent(mut s: Session, now: u64) {
     if !s.server.held { return }
     if s.work[0].waits_from != NEVER && now - s.work[0].waits_from >= LONG_WAIT { s.server.let_go = true }

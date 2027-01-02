@@ -13,9 +13,9 @@ fn Lane.try_open(mut l: Lane, hub: Hub, i: u64, now: u64)
     }
 }
 
-/// A worker shares one buffer across all its plain tunnels. As soon as a
-/// write blocks the recipient takes ownership of the unsent tail. A full
-/// read sends the next turn to the pipe engine.
+/// Another tunnel can borrow the buffer on the very next event. Any unsent
+/// bytes must belong to the destination by then. Otherwise back pressure
+/// on one connection could corrupt another.
 fn Lane.stream(mut l: Lane, hub: Hub, i: u64, serial: u64, now: u64) -> bool
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if !l.slots[i].session.client.free_stream() || !l.slots[i].session.server.free_stream() { return false }

@@ -486,7 +486,7 @@ struct Slot {
     queued: u64
 }
 
-/// A new client or a tunnel on its way to another loop. It holds no pipe, because pipes belong to one loop.
+/// Pipes belong to one worker and cannot travel with a connection.
 linear struct Parcel { place: Option<Place>, session: Session }
 
 fn Parcel.pack(move s: Slot, mut poller: std.sys.Poller, mut pipes: Pipes) -> Parcel needs { std.os.Libc, std.sys.Net, std.sys.Poll, Sockets } {
@@ -562,7 +562,7 @@ fn Spares.strip(mut p: Spares, mut w: Wire) {
 }
 
 const PIPES: u64 = 64
-/// Linux gives all pipes of one user 64 MiB together and makes new ones tiny after.
+/// Large pipes share a per-user page budget with other processes.
 const LARGE_PIPES: u64 = 48
 const LARGE_PIPES_EACH: u64 = 32
 const WORTH_A_PIPE: u64 = 16384
@@ -1076,7 +1076,7 @@ fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move 
 fn Lane.start_serving(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.slots[i].session.phase is .Head && !l.stopping && !hub.stopping.load(.SeqCst) {
-        // Keep the read watch during setup unless the client sends more.
+        // A partial head still needs a wake when the next bytes arrive.
         if !watch_wire(mut l.poller, i, mut l.slots[i].session.client, true, false) {
             l.close(hub, i, true)
             return
@@ -1146,8 +1146,8 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
     l.serve(hub, i, now)
 }
 
-/// A level watch reports EOF again. Let the other end finish in this batch
-/// before paying to change the watch. The next report must put it to sleep.
+/// Both ends often finish in one batch. Deferring a watch change can save
+/// a system call, but repeated EOF must never keep the worker awake.
 fn Wire.repeat_end(mut w: Wire) -> bool {
     if !w.eof || w.tls != 0 || w.broken || w.waiting() != 0 || w.finish { return false }
     if w.watched == ERRORS { return true }
@@ -1178,7 +1178,7 @@ fn Lane.read_server(mut l: Lane, i: u64) -> bool needs { std.os.Libc, std.sys.Ne
             l.slots[i].session.piped_down(n)
             if n > 0 { return true }
             if l.slots[i].session.server.eof || l.slots[i].session.server.broken || !l.slots[i].session.is_paced() { return false }
-            // Try the ordinary read before another splice under memory pressure.
+            // A shortage of pipe pages need not prevent a socket read.
         }
     }
     l.spares.lend_to_read(mut l.slots[i].session.server.rx)
