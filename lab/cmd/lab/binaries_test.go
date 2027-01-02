@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,16 +63,19 @@ func TestEachBinaryComesFromItsOwnCommitAndCompiler(t *testing.T) {
 	if got, want := strings.Join(bins, ","), "now=blood@0.0.28:"+out+"/now,next=blood@0.0.30:"+out+"/next"; got != want {
 		t.Errorf("bins are %s, want %s", got, want)
 	}
-	for name, want := range map[string]string{"now": "blood 0.0.28\nold\n", "next": "blood 0.0.30\nnew\n"} {
-		want += filepath.Join(cache, "spnego-lab/binaries/blood/port") + "\n"
+	var sums string
+	for _, p := range [][2]string{{"now", "blood 0.0.28\nold\n"}, {"next", "blood 0.0.30\nnew\n"}} {
+		name, want := p[0], p[1]+filepath.Join(cache, "spnego-lab/binaries/blood/port")+"\n"
 		if got, err := os.ReadFile(filepath.Join(out, name)); err != nil || string(got) != want {
 			t.Errorf("%s has %q, %v, want %q", name, got, err, want)
 		}
+		sums += fmt.Sprintf("%x  %s\n", sha256.Sum256([]byte(want)), name)
 	}
-	check := exec.Command("sha256sum", "-c", "SHA256")
-	check.Dir = out
-	if msg, err := check.CombinedOutput(); err != nil {
-		t.Errorf("SHA256: %v: %s", err, msg)
+	if got, err := os.ReadFile(filepath.Join(out, "SHA256")); err != nil || string(got) != sums {
+		t.Errorf("SHA256 has %q, %v, want %q", got, err, sums)
+	}
+	if _, err := buildSources(t.Context(), root, filepath.Join(out, "a,b"), sources); err == nil {
+		t.Error("a directory that -bins cannot name was accepted")
 	}
 
 	refused := func(why, revision string) {
@@ -89,7 +94,7 @@ func TestEachBinaryComesFromItsOwnCommitAndCompiler(t *testing.T) {
 }
 
 func TestSourcesNeedANameAContestantAndARevision(t *testing.T) {
-	for _, bad := range [][]string{nil, {"a"}, {"a=blood"}, {"a=blood:"}, {"=blood:x"}, {"../a=blood:x"}, {"a,b=blood:x"}, {"a=blood:x", "a=go:y"}, {"SHA256=go:y"}} {
+	for _, bad := range [][]string{nil, {"a"}, {"a=blood"}, {"a=blood:"}, {"=blood:x"}, {"../a=blood:x"}, {"a,b=blood:x"}, {"..=blood:x"}, {".=blood:x"}, {"a=..:x"}, {"a=.:x"}, {"a=/blood:x"}, {"a=blood@../..:x"}, {"a=blood:x", "a=go:y"}, {"SHA256=go:y"}} {
 		if got, err := parseSources(bad); err == nil {
 			t.Errorf("%q was accepted as %v", bad, got)
 		}

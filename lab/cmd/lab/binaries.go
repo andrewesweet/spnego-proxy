@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/andrewesweet/spnego-proxy/lab/internal/env"
@@ -17,6 +18,9 @@ import (
 func init() {
 	register("binaries", runBinaries)
 }
+
+// fileName keeps a name from the command line inside the directory that it is joined to.
+var fileName = regexp.MustCompile(`^\w[\w.@-]*$`)
 
 type source struct{ name, contestant, revision string }
 
@@ -66,7 +70,7 @@ func parseSources(args []string) ([]source, error) {
 	for _, arg := range args {
 		name, rest, _ := strings.Cut(arg, "=")
 		contestant, revision, _ := strings.Cut(rest, ":")
-		if name == "" || contestant == "" || revision == "" || name != filepath.Base(name) || strings.ContainsAny(arg, ", ") {
+		if !fileName.MatchString(name) || !fileName.MatchString(contestant) || revision == "" {
 			return nil, fmt.Errorf("%q is not name=contestant:revision", arg)
 		}
 		if seen[name] || name == "SHA256" {
@@ -83,6 +87,9 @@ func buildSources(ctx context.Context, root, out string, sources []source) ([]st
 	out, err := filepath.Abs(out)
 	if err != nil {
 		return nil, err
+	}
+	if strings.ContainsAny(out, ", ") {
+		return nil, fmt.Errorf("-bins cannot name a path with a comma or a space: %s", out)
 	}
 	if err := os.MkdirAll(out, 0o755); err != nil {
 		return nil, err
@@ -115,7 +122,7 @@ func buildSource(ctx context.Context, root, path string, s source) (c env.Contes
 		return c, err
 	}
 	// The bytes of the Rust program depend on the path of its checkout, so the path stays the same.
-	tree := filepath.Join(cache, "spnego-lab", "binaries", filepath.Base(s.contestant))
+	tree := filepath.Join(cache, "spnego-lab", "binaries", s.contestant)
 	git := func(args ...string) error {
 		if out, err := exec.CommandContext(ctx, "git", append([]string{"-C", root}, args...)...).CombinedOutput(); err != nil {
 			return fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
