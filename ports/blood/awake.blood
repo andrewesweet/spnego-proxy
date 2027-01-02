@@ -46,7 +46,7 @@ fn Lane.wait_ready(mut l: Lane, mut ready: Vec<std.sys.PollEvent>)
     let start = std.sys.Clock.now()
     let timeout = l.next_timeout(start)
     let room = std.num.min(timeout ?? NEVER, AWAKE_WINDOW)
-    if !ready.is_empty() && !l.stopping && room > 0 && l.awake.opens(start) {
+    if l.live > 0 && !ready.is_empty() && !l.stopping && room > 0 && l.awake.opens(start) {
         let last = start
         for k in 0..POLL_LIMIT {
             let count = std.sys.Poll.wait(mut l.poller, mut ready, .Some(0))?
