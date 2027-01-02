@@ -4,7 +4,7 @@ The search for [Blood's ceiling](blood-ceiling.md) found that a third of the pro
 more instructions gains more, most of all with 512 connections. This page looks at the kernel's side of six programs, with the method of the
 [cycle counts](cycle-counts.md), on Bravo.
 
-A later count asks [how far a tunnel is from the kernel's minimum](#how-far-is-a-tunnel-from-the-kernels-minimum). It uses other programs.
+A later count asks [how far a tunnel is from the kernel's minimum](#how-far-is-a-tunnel-from-the-kernels-minimum). It uses other programs. The last section asks [which data and code miss the cache](#which-data-and-code-miss-the-cache-in-the-combined-proxy).
 
 | Program | What it is | Revision |
 | --- | --- | --- |
@@ -318,3 +318,105 @@ In order of size for `blend2`, in thousand cycles for a tunnel. These are from r
   others, and 7 of 8 for `floor+`.
 - **The spread** of the cycles between runs is 1 to 6 %.
 - **Context switches** are those of the proxy. Wakes of other threads were not split by target.
+
+## Which data and code miss the cache in the combined proxy?
+
+**Most waiting for data is for the kernel's own structures, and for code the kernel alone is larger than the L2 cache.** The proxy can influence about 4 % of a tunnel and 2 % of a request with 512
+connections by the changes below. With 16 connections we found nothing that is proven to gain.
+
+- **Data:** with 512 connections 93 % of the cycles that wait for a load are in the kernel. The socket alone is 30 % of them all.
+- **Code:** one tunnel of `blend2` visits 88 KiB of code in the program and 299 KiB in the kernel. Bravo's L2 cache has 256 KiB. `splice` visits 49 and 289 KiB.
+
+This section is not part of the pool of the closing round either.
+
+### Data, by what is read
+
+Cycles without work while a load is open, for a request or a tunnel. The counters give the sum for program and kernel. The samples divide it by weighted latency, so the rows are estimates.
+
+| | S1max, 512 connections, `blend2` | the same, `splice` | S1max, 16 connections, `blend2` | the same, `splice` | S2max, `blend2` | the same, `splice` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **The program** | 2,500 | 2,800 | 1,400 | 2,600 | 20,200 | 12,600 |
+| The socket itself | 11,100 | 10,000 | 4,000 | 4,100 | 35,100 | 21,800 |
+| The packets: header, shared part, data | 6,800 | 6,300 | 5,400 | 5,000 | 16,100 | 10,300 |
+| Connection tracking and firewall | 3,400 | 3,300 | 1,600 | 1,800 | 14,700 | 14,600 |
+| File, descriptor table, wait queue of the socket | 3,800 | 3,200 | 1,700 | 1,300 | 12,900 | 9,200 |
+| Kernel stack | 2,700 | 2,100 | 1,100 | 1,200 | 16,200 | 14,000 |
+| `epoll` entries | 1,400 | 1,100 | 800 | 720 | 6,400 | 3,800 |
+| Allocator, page descriptors, memory accounting | 1,100 | 1,100 | 830 | 1,000 | 15,000 | 13,900 |
+| AppArmor | 840 | 400 | 380 | 300 | 5,500 | 4,800 |
+| Inode, dentry, ports, routes | 170 | 250 | 80 | 140 | 10,800 | 13,200 |
+| Locks whose owner is not resolved | 270 | 280 | 200 | 150 | 5,800 | 3,600 |
+| Fixed kernel data, data of the CPU | 840 | 730 | 1,300 | 1,100 | 9,600 | 9,600 |
+| The program's memory, read by the kernel | 230 | 200 | 400 | 200 | 940 | 710 |
+| Not resolved | 1,500 | 1,300 | 1,000 | 1,800 | 13,000 | 14,500 |
+| **Together** | 36,700 | 33,200 | 20,300 | 21,500 | 182,400 | 146,700 |
+
+- **The program with 512 connections:** 73 % of its latency is on the heap, mostly in the connection's row and the stored head. The comparison of a request's head with the stored one has 33 %, the loop that
+  hands out the events 22 %.
+- **The kernel's functions that wait most with 512 connections:** `tcp_poll`, `__nf_conntrack_find_get`, `tcp_rcv_established`, `tcp_clean_rtx_queue`, `ep_poll_callback` and the copying of data. Each request touches two sockets,
+  and 1,024 of them are far too many for the L2 cache.
+- **S2max:** the sockets cost `blend2` 13,300 cycles more than `splice`. In the tunnel counts `blend2` had 114 sockets open on average and `splice` 54, so its sockets may be colder. This is not proven.
+
+### Code, for a tunnel
+
+| The program | Code visited, lines of 64 bytes | Misses in L2 | Cycles | `splice`: lines | `splice`: misses | `splice`: cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| The proxy's states, heads and relay | 697 | 427 | 29,900 | 191 | 207 | 12,700 |
+| libc: memory, copies, wrappers of calls | 128 | 144 | 14,700 | 94 | 133 | 10,900 |
+| Token, in the Kerberos library | 167 | 98 | 14,100 | 165 | 88 | 13,000 |
+| Buffers and strings | 122 | 112 | 7,500 | 62 | 56 | 3,700 |
+| Token, own code | 181 | 32 | 4,000 | 129 | 46 | 3,800 |
+| Blood's runtime around system calls | 71 | 25 | 3,300 | 137 | 135 | 6,600 |
+| Log line, date, clock | 49 | 21 | 2,200 | 5 | 11 | 600 |
+
+- **The functions of the program that miss most:** `Lane.serve` 106, `Lane.dispatch` 91, `Session.drive` 57, `buf_free_sized` 20, `buf_regrow_u8_val` 15, `Lane.meet` 15 and `str_push_grow` 14.
+- **The kernel has no single large one.** 1,134 functions miss. The first ten have 10 % of the misses and the first fifty 33 %: `__nf_conntrack_find_get` 60, `_raw_spin_lock` 58, `__tcp_transmit_skb` 51, `tcp_ack` 48,
+  `tcp_recvmsg_locked` 47, `tcp_clean_rtx_queue` 47, `__inet_lookup_established` 45, `nft_do_chain` 44, `enqueue_to_backlog` 42 and `__memcg_slab_post_alloc_hook` 41.
+- **More in `blend2` than in `splice`:** `sk_setsockopt` +13, `vfs_read` +11, `fdget_pos` +11, `apparmor_file_permission` +6 and `do_sys_poll` +5.
+
+### Five changes the samples speak for
+
+"Measured" means that a small library changed this one thing in `blend2`, in pairs with the unchanged program. The brackets are 95 % intervals.
+
+| Change | Cycles | Basis |
+| --- | --- | --- |
+| **1. Set keep-alive only for a tunnel that lives longer than some seconds.** The first probe comes after 30 idle seconds, so a short tunnel never needs the three options | -8,300 for a tunnel (-14,100 to -2,400) | measured, without the three options |
+| **2. Make the tunnel's own path smaller and keep it together.** It visits 697 lines of code, `splice` 191. Reuse buffers between tunnels too | -5,000 to -10,000 for a tunnel | estimate, a quarter to a half of the difference to `splice` in the first and fourth row |
+| **3. Receive with `recv`, not with `read`.** `read` takes a longer way through the file layer and one more check of AppArmor | -4,400 for a tunnel (-8,500 to -200), -770 for a request with 512 connections (-1,000 to -550). With 16 connections no proven gain | measured |
+| **4. Fetch the random bytes for many tunnels at once.** A tunnel makes two calls. Only the one with 36 bytes is the proxy's own, the other is inside the Kerberos library | about -2,400 for a tunnel, not proven | half of what both calls cost: -4,900 (-12,100 to +2,400) |
+| **5. Prefetch the row and the stored head of the next connections** while the proxy works through the events of one wait | -700 to -1,300 for a request with 512 connections, nothing with 16 | estimate, from the 1,800 cycles in which the program waits for its heap |
+
+- **The check of the upstream connection by `poll`** costs 610 cycles for a request with 512 connections (460 to 760), on top of change 3. In a tunnel it has no proven cost. It has a reason, so it is a question for the contract.
+- **Keep `TCP_QUICKACK` 0.** Without it a tunnel costs 9,900 cycles more (2,500 to 17,200).
+- **Random bytes are key material.** A store of them must be used once and wiped.
+
+### What the proxy cannot influence
+
+- **Socket, packets, connection tracking, files and `epoll` entries.** The kernel reads them for every program that receives and sends. `splice` has the same rows with nearly the same size in S1max.
+- **The kernel's code.** `splice` visits 289 KiB of it for a tunnel and `blend2` 299.
+- **The Kerberos library's share of a token.** `splice` pays the same.
+
+### What may not carry over to another machine
+
+- **The code misses.** Bravo's L2 cache has 256 KiB and a tunnel visits 387 KiB of code. With an L2 cache of 1 MiB or more, most of it may stay there, and changes 2 and 3 gain less.
+- **AppArmor and the firewall** are Bravo's own. A part of change 3 is the check of AppArmor.
+- **The price of a system call** differs. Where it is higher, changes 1, 3 and 4 and the `poll` weigh differently.
+
+### How the cache was sampled
+
+- **Events:** loads with `mem-loads` from 30 cycles on, code with `l2_rqsts.code_rd_miss`, visited code from the branch records of the processor. Two to four recordings of 1.5 seconds each.
+- **What was read** follows from the instruction, the layout of the kernel's structures and the other samples on the same page. Ubuntu's package has the kernel's code. 4 to 7 % of the waiting could not be resolved for `blend2`.
+- **Limits of the latency:** loads overlap, and 16 to 28 % of it is on loads that hit the L1 cache and waited for something else. Take the rows as an order, not as exact sums.
+- **Limits of the code samples:** they show about 70 % of the kernel's misses and 67 % of the program's that the counters see in S2max.
+- **The single causes** ran in 12 pairs for S2max, 6 for `TCP_QUICKACK` and `poll` there, and 16 to 22 for S1max.
+
+Sampling slows the programs. Requests or tunnels for a second, undisturbed runs without sampling and the range of the recordings:
+
+| | Without | Loads | Code |
+| --- | ---: | ---: | ---: |
+| `blend2`, S1max, 512 connections | 39,800 | 32,900 to 37,100 | 32,800 to 36,500 |
+| `splice`, S1max, 512 connections | 40,400 | 34,500 to 36,800 | 35,600 to 35,800 |
+| `blend2`, S1max, 16 connections | 44,900 | 39,900 to 40,800 | 39,300 to 39,700 |
+| `splice`, S1max, 16 connections | 44,300 | 27,200 to 40,100 | 36,300 to 39,200 |
+| `blend2`, S2max | 6,330 | 5,200 to 6,100 | 5,200 to 6,000 |
+| `splice`, S2max | 7,230 | 6,800 to 6,900 | 5,700 to 6,700 |
