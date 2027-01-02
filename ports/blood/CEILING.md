@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -1300,7 +1300,9 @@ need not add up. Try reducing the working set first.
 
 ### An orderly close between requests
 
-Keep the check after reading the next head. In Goose,
+At this stage Blood checked after reading the next head. See
+[the later comparison](#three-ways-to-check-the-idle-server)
+for the rule used in the candidate. In Goose,
 [the worker](../goose/src/events.goose) advances its turn after a wait
 and steps each connection as it visits its event. After a short plain
 read, [doubt](../goose/src/net.goose) asks again in the same turn.
@@ -2842,3 +2844,457 @@ The rule passed alone and the full one-worker run then passed
 245 on the same binary. Five further runs of the case on
 gaps and five on blend2 all passed. The first failure remains
 unexplained. Live checks and judgement remain for the finalists.
+
+## Night race on one core
+
+The first four parts on the laptop had eight blocks and 955
+valid rows. Each entry is a ratio to closing Blood in the same
+part. For a percentile take the median of the percentiles in
+250 ms pieces. Lower times and CPU are better. The two sets of
+tunnel rates had different opponents.
+
+| Measure | Go | Goose | Awake | Blend | Blend2 | Checks | Wave | Spring |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| S2max, tunnel set | 1.34 | 1.08 | | | 1.35 | | 1.33 | 1.36 |
+| S2max, mixed set | | 1.08 | 1.11 | 1.35 | 1.36 | 1.34 | | |
+| S1max, 16 connections | | 1.06 | 1.06 | 1.08 | 1.09 | 1.11 | | |
+| S1max, 512 connections | | 1.18 | | 1.14 | 1.19 | 1.25 | | |
+| S1 light median / p99 | | .98 / .97 | .83 / .95 | .83 / .93 | .83 / .93 | .83 / .93 | | |
+| S1 middle median / p99 | | 1.01 / 1.00 | .75 / .83 | .75 / .82 | .76 / .83 | .75 / .82 | | |
+| S1 high median / p99 | | .66 / .54 | .44 / .46 | .46 / .43 | .45 / .43 | .45 / .31 | | |
+| S2 light median / CPU | | .95 / .88 | .91 / 1.76 | .90 / 1.75 | .91 / 1.75 | .90 / 1.75 | | |
+| S2 middle median / p99 / CPU | .95 / 1.00 / 1.01 | .90 / .95 / .97 | .84 / .92 / 1.25 | .86 / .94 / 1.22 | .85 / .94 / 1.25 | .86 / .92 / 1.22 | .92 / .94 / .98 | .91 / .96 / .99 |
+
+* Keep checks. Against blend2 its rate at 512 connections was
+  1.043 with a 95 % interval of 1.03 to 1.07. At 16 it was
+  1.02 with an interval of 0.98 to 1.07. The earlier relay at
+  1.28 against 1.25 here suggests about 2.4 % left at 512.
+  At 16 both reached 1.11, about 182,000 requests/s. These
+  relay comparisons cross races.
+* Without a proxy the S1 light and middle medians were 149 and
+  136 µs. Blend2 took 1.31 times as long at both rates, about
+  46 and 42 µs extra. Goose took 1.52 and 1.76 times as long.
+* Spring against Go at S2max was 1.02 with an interval of 0.99
+  to 1.04. A lead remains unproved. Closing Blood did about
+  13,300 tunnels/s. Spring did about 18,100. Matching the
+  19,500/s single relay would take another 7.8 %. Blend2
+  would need about 8.6 % in the tunnel set.
+* In the ink controls the relay kept 94.6 % of its rate with
+  TCP keep-alive, 93.9 % with names and counts, 92.5 % after
+  formatting the line and 74.0 % with one write per tunnel.
+  Writing each line separately cost 18.5 percentage points.
+  Retain the grouped writes. Dash could not be separated from
+  greedy. Leave it out.
+* At light load the median fell by 17 % on requests and 10 %
+  on tunnels. CPU rose by 24 % and 75 %. This is the first
+  place to look for less work.
+* The same sources on Blood 0.0.28 and 0.0.30 gave no
+  separable difference on closing Blood or whole. The lab
+  switched new builds to 0.0.30 after this comparison.
+
+## The combined candidate
+
+The profile on `compete/blood-ceiling-candidate` is in `e0e23bf3`. Build
+from its Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/candidate"
+```
+
+The profile takes one run from each of the six training loads.
+Two S2 profiles arrived and only the first went into the merge.
+The compiler reported zero stale functions. The second build
+from the saved profile matched byte for byte.
+
+Start with blend2. Keep the two sockets on one worker. Hold a
+place from acceptance through any handover until close. Take at
+most 64 clients per visit to the listener. Offer alternate
+eligible clients to the next worker as a group. When the
+listener is shared, put the local sockets on the poller and
+post the group before starting local reads. A worker alone
+and a worker receiving the group can read once straight away
+after registering the watch. Check the deadline on delivery.
+No new queue or flag is needed. A test of the first version
+found that the accepting worker had already read its client
+before the next turn. With a full group it could have served
+32 local requests before posting.
+
+Keep short repeated HTTP exchanges in a compact row per
+connection. Reuse the two head patterns only on a full match.
+Keep the body from this answer. Give the ordinary session the
+timers, counters, bytes and any pending reply back on a miss.
+Use [checks](#three-ways-to-check-the-idle-server) to poll up
+to 16 idle servers together. Stop the group before a listener
+or worker wake so that the result never spans a batch of new
+clients. The test found a mark beyond the listener before this
+change. A single check still covers a client without a mark.
+
+Keep the bounded [wait](#waiting-for-a-quick-answer) with two
+scores. A vote lasts from the complete write to the response
+or the end of the run. Keep the pause on delayed CONNECT
+answers. Limit how far the sender can get ahead of a slow
+reader. Lend pipes to busy streams. Return unused pipes when
+the worker loses its last client. Write the completed tunnel
+records together before the next wait and on exit.
+
+### The earlier failure of FEAT-RULE-31
+
+The failure on gaps was in the longest wait case. It lasted
+7.446 s. A request during the pause got 500 instead of 503.
+The same subcase passed 50 times on closing Blood with one
+worker.
+
+The guard has to distinguish a value it still cannot use
+from a new one subject to the pause. Without a ticket it
+returns 500 if the file is unavailable and 503 if the new
+value can be read but the pause still holds. The reader
+discards an answer that takes 250 ms or longer. The guard
+and reader are unchanged from closing Blood.
+
+Run that subcase in a private network with a controlled file
+delay. At 10 ms both closing Blood and gaps passed. At 310 ms
+both gave the original 500 at the same check. The case took
+7.312 s on closing Blood and 7.354 s on gaps. No delay was
+added in the ordinary suites. This reproduces the symptom
+on the old binary and explains the status. There was no
+file timing in the original run to establish its cause.
+Keep the limit and the two responses.
+
+Repeat the whole rule 50 times with one worker on each
+release binary. Use five separate networks at once per
+build. All 450 cases passed on the candidate and all 450
+on closing Blood. The longest wait case ranged from 7.026
+to 7.252 s on the candidate and 7.039 to 7.274 s on closing
+Blood. Its medians were 7.107 and 7.105 s.
+
+### Checks on the release
+
+The lab check passed, with zero lint findings. All 359
+ordinary tests and nine KDC tests passed. The wire suites
+passed 245 demands each with one and two workers, 691 cases
+each. All 19 available native checks passed. FEAT-RULE-67
+did not apply. P2 FEAT-AUTH-10 still has no native check.
+
+On the first run all ten [live process checks](tools/process_checks.py)
+passed on the release binary, including slow uploads,
+timeouts under load, TLS 1.3 and forced shutdown. A further
+test change at `1e350495` exercised a group of ready clients
+through the worker and put a wake in the middle of a group.
+All 359 tests passed again without the verdict cache. The
+release binary stayed identical.
+
+Run the release under `lab trace` with `-known none` and
+seeds 1, 2, 3, 17 and 42. Each seed gave 314 tunnel and 116
+breaker scenarios. The judge accepted all 2,150 with no
+undecided cases or tool errors.
+
+### Idle closes with the combined worker
+
+Repeat the [random close comparison](#random-idle-closes-on-loopback)
+with the candidate. At saturation the first two seeds gave
+282 lost answers for the candidate and 148 for closing Blood
+in a million requests each. Add six pairs and include all
+eight in the count. The extra seeds were 423, 811, 1051,
+3749, 8003 and 9391. Start four pairs with each build.
+
+At the fixed rate use the original two seeds. Repeat with
+another 400 requests/s on new connections. All 10,000 extra
+requests on each build succeeded. The server counts matched
+the 200s throughout. Clients reported no other errors.
+
+| Load | Requests on 64 persistent connections per build | Idle closes, closing / candidate | 502s, closing / candidate | Candidate / closing |
+| --- | ---: | ---: | ---: | ---: |
+| Saturated | 4,000,000 | 74,552 / 75,018 | 705 / 927 | 1.31 |
+| 40,000/s | 1,000,000 | 18,606 / 18,576 | 75 / 40 | 0.53 |
+| 40,000/s with new clients | 1,000,000 | 18,642 / 18,733 | 65 / 61 | 0.94 |
+
+Two half-million pairs exceeded twice the closing count
+at saturation, 152 against 56 and 146 against 67. The
+pooled count was 232 per million against 176. It meets
+the agreed limit of twice the pooled closing count. These
+are artificial closes on loopback. Neither the absolute
+count nor the direction of the change at a fixed rate
+should be assumed on another network.
+
+### Night race with two cores
+
+Eight laptop blocks. Each entry is the median ratio to
+closing Blood in the same block.
+
+| Rate | Go | Goose | Wave | Spring | Blend | Blend2 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S1max | .93 | 1.09 | 1.04 | 1.05 | 1.22 | 1.25 |
+| S2max | 1.25 | 1.08 | 1.20 | 1.24 | 1.17 | 1.19 |
+
+For requests the intervals were 1.15 to 1.29 for blend and
+0.93 to 1.35 for blend2. Against Goose, blend2 reached
+1.14 with an interval of 0.90 to 1.15. Its light median,
+p99 and CPU were 0.86, 0.97 and 1.40 of closing Blood.
+
+For tunnels blend2 reached 0.947 of Go with an interval of
+0.91 to 0.98. Spring reached 0.983 with an interval of
+0.97 to 1.02. CPU per tunnel was 1.08 and 1.05 times Go
+respectively. At the middle rate the median, p99 and CPU
+of blend2 were 0.87, 0.91 and 1.29 of closing Blood.
+
+### Where two workers spend their time
+
+Run four sets of S2max on the VPS. Give the proxy one or
+two cores. Pin the upstream, generator and log reader to
+other cores. Use 64 clients, 64 bytes each way and a pipe
+for the log. Alternate the order. Count the proxy threads
+with perf stat from before the generator starts to its
+exit. Divide each count by completed tunnels. Each cell
+is the median of the four counts per tunnel. U and K are
+the program and kernel. The last column sums the time
+runnable threads waited for CPU across the process.
+
+| Cores | Build | Tunnels | Instructions U / K, thousands | Cycles U / K, thousands | Cache misses | Switches | CPU µs | Run queue µs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | Go | 111,040 | 39.6 / 203.5 | 35.4 / 220.8 | 2,465 | .078 | 66.7 | 5.36 |
+| 1 | Spring | 124,028 | 56.3 / 198.8 | 27.4 / 210.2 | 2,414 | .021 | 60.7 | 1.50 |
+| 1 | Blend2 | 118,857 | 56.4 / 199.4 | 27.9 / 207.9 | 2,595 | .021 | 61.2 | 1.39 |
+| 1 | Candidate | 121,712 | 55.5 / 199.0 | 27.5 / 221.1 | 2,313 | .022 | 63.4 | 1.65 |
+| 2 | Go | 144,011 | 41.0 / 205.7 | 52.1 / 270.3 | 3,140 | .122 | 84.9 | 22.32 |
+| 2 | Spring | 172,392 | 58.1 / 203.8 | 36.0 / 244.9 | 3,289 | .195 | 76.4 | 7.35 |
+| 2 | Blend2 | 162,321 | 59.6 / 206.7 | 40.6 / 266.6 | 3,613 | .233 | 81.6 | 7.83 |
+| 2 | Candidate | 168,058 | 58.3 / 205.8 | 39.8 / 231.2 | 3,459 | .228 | 75.3 | 9.17 |
+
+Treat these as counts from the virtual machine. Other work
+on the shared host can alter the clocks. The laptop lead
+of Go did not repeat here. Go spent more time runnable than
+either Blood worker design. The two Blood builds within a
+percent of each other in instructions on one core separate
+on two. Blend2 took 4,400 more instructions and about
+26,000 more cycles per tunnel than spring. Most of the
+extra cycles were in the kernel.
+
+Count the work of blend2 separately on 0.0.30. Add counters
+to each worker and print them at exit. Use the same profile.
+The compiler dropped ten stale functions. Use these runs
+to count events, not to compare rates.
+
+| Count | One worker | Two workers |
+| --- | ---: | ---: |
+| Completed tunnels in four runs | 144,372 | 216,679 |
+| Events per turn | 58.82 | 7.57 |
+| Turns per tunnel | .125 | 1.142 |
+| Listener events per tunnel | .082 | .356 |
+| Missed first attempts at the accept lock per tunnel | 0 | .033 |
+| New clients sent to another worker | 0 | 66,346 |
+| Groups posted | 0 | 31,228 |
+| Token requests sent to the guard task | 256 | 16,380 |
+| Batches of log lines per tunnel | .092 | .369 |
+| Time actively polling per tunnel, ns | 3 | 54 |
+
+A two-worker group carried only 2.12 clients on average.
+The receiving worker has to wake and take the group even
+when the listener has already woken it. About 7.6 % of
+requests also used the guard task. The first 64 requests
+per run account for all such calls on a sole worker.
+The recorded time after an empty poll is below 0.1 % of
+the CPU time at saturation. This counter omits immediate
+returns and interruptions. Check the effect of turning
+off polling as well as that of keeping clients local.
+
+### Isolating the work of admission
+
+Take five private builds of the same worker on 0.0.30.
+Use the same counters in all five, full LTO and no profile.
+Use the two-core S2max above, alternating the order over six
+sets. With local admission keep each accepted client on the
+accepting worker. With blocking waits bypass the active wait.
+The shorter local batch changes only the limit from 64 to
+eight. The two workers still watch the same listener.
+
+| Admission | Wait | Limit | Tunnels | Instructions per tunnel | Cache misses | Turns per tunnel | Groups posted per tunnel | CPU µs |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Split | Adaptive | 64 | 313,082 | 264,285 | 3,196 | .353 | .110 | 69.5 |
+| Local | Adaptive | 64 | 328,273 | 266,611 | 3,024 | .622 | 0 | 68.7 |
+| Split | Blocking | 64 | 298,513 | 265,171 | 3,441 | .410 | .110 | 73.5 |
+| Local | Blocking | 64 | 346,104 | 266,552 | 2,824 | .644 | 0 | 63.8 |
+| Local | Adaptive | 8 | 346,331 | 267,011 | 2,913 | .677 | 0 | 64.6 |
+
+Use paired ratios within each set. With blocking waits,
+keeping clients local gave 16 % more tunnels, 19 % fewer
+cache misses and 14 % fewer cycles. It won all six pairs
+despite doing about the same number of instructions. With
+adaptive waits, keeping clients local at the same limit
+gave 1.6 % more tunnels, 4.5 % fewer misses and much the
+same cycles. Blocking alone on the split worker lost 5 %.
+The wait changes the timing of the handover even where it
+spends little time polling.
+
+The local limit of eight against the adaptive split worker
+gave 7.7 % more tunnels, 7 % fewer cache misses and 9.9 %
+fewer cycles. It won five of six pairs. The busiest worker
+issued a median 55 % of the tokens, against 54 % on the
+split worker. This points to the work of moving new clients
+between workers and the size of the burst. Neither the
+number of turns nor the rate of calls to the guard explains
+the ordering. The local worker with a limit of eight used
+more of both. The VPS cannot establish that the same cost
+accounts for exactly five points on the laptop.
+
+The next comparison I would make is local admission with
+a short batch and the first read, like spring, on a shared
+listener only. Keep the candidate's single-worker path.
+Check the split of long-lived connections too. At the
+measured gap the opportunity is about 5 % of two-core
+tunnel rate. The risk is an uneven split after a burst.
+
+### When the last client leaves
+
+Gaps separates quick replies on repeated requests. A new
+tunnel never casts a vote. On a fast path a worker can catch
+several events during setup and transfer. They keep its
+score high even after the last socket closes.
+
+Compare two private builds with full LTO, counters and no
+profile. In the second one sleep straight away when the
+worker has no clients. Give each a single core. Run four
+times at each rate on the VPS for two seconds each. Reverse
+the order in each pair. The two builds completed all 57,600
+tunnels with 64 bytes in each direction and matching logs.
+There were no missed arrivals.
+
+Count windows opened with no clients. A hit needs at least
+one empty poll first. A miss uses all 60 µs. Do not count
+immediate events or interrupted or shortened windows. The
+CPU figures are medians of four runs in µs per tunnel.
+
+| Tunnels/s | Hits | Misses | Miss time per tunnel, µs | CPU as built | CPU sleeping |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 600 | 0 | 4,551 | 57.0 | 323.7 | 258.5 |
+| 3,000 | 430 | 18,673 | 46.8 | 190.9 | 151.3 |
+
+Record the delay in the last two runs at each rate. These
+are whole runs on the shared machine. The laptop measures
+the steady percentiles separately.
+
+| Tunnels/s | Median ms as built | Median ms sleeping | p99 ms as built | p99 ms sleeping |
+| ---: | ---: | ---: | ---: | ---: |
+| 600 | .370 / .386 | .388 / .353 | 1.038 / 1.014 | 1.241 / 1.585 |
+| 3,000 | .241 / .205 | .230 / .234 | 3.645 / 3.269 | 3.891 / 2.433 |
+
+Sleeping saved about a fifth of the CPU at both rates here.
+The p99 at 600/s rose in both orders. The worker may also
+share its core with another task. A count of missed windows
+does not measure the cost of waking. Leave this change out
+of the candidate.
+
+### Rest as a separate variant
+
+Use `compete/blood-ceiling-rest` at `8180cef3`. Build from
+its Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/rest"
+```
+
+With no clients the worker blocks on the poller until an
+event or the next deadline. It keeps both scores. Skipping
+an empty window also removes a possible miss from the score.
+Count this feedback in the private runs above. When at least
+one client remained, the candidate had 20,296 hits and
+2,566 misses at 600/s. Rest had 20,810 and 2,692. At 3,000/s
+the counts were 95,890 and 3,026 against 104,279 and 3,309.
+The fraction of hits stayed near 89 % and 97 % respectively.
+The absolute number of waits grew.
+
+Compare the release builds with one client that opens the
+next tunnel straight away. Reverse the order for the second
+run. The table gives raw milliseconds from two seconds per
+build. All tunnels completed and the logs matched.
+
+| Cores | Candidate median | Rest median | Candidate p99 | Rest p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | .140 / .109 | .114 / .136 | .441 / .351 | .355 / .476 |
+| 2 | .123 / .127 | .113 / .124 | .404 / .398 | .347 / .413 |
+
+There is no clear winner here. Race the pair on both core
+counts with irregular arrivals, the usual 600 and 3,000 per
+second, an intermediate rate and a single serial client.
+Measure the median, p99 and their difference before CPU.
+Keep the candidate if sleeping costs latency.
+
+The profile again uses one run from each load. There were
+no stale functions and the second build matched. Rest passed
+359 ordinary tests, nine KDC tests, the lab check, 19 native
+checks and 245 wire demands on each worker count. It passed
+ten extra runs of FEAT-LIMITS-7 on two workers. On the first
+two seeds of the idle close check it gave 100 lost answers
+at 40,000/s and 229 at saturation per million requests.
+Closing Blood gave 75 and 148 in the corresponding runs.
+
+### A limit in the live checks
+
+Rest passed eight of the ten process checks on its first
+run. The clock test needs a busy core. It got 51 % while
+other checks ran. It passed alone at 101 %. The second
+failure was a timeout in `early`. It repeated alone.
+
+Run the whole unmodified `early` check seven more times on
+each binary. Use the default worker count three times, one
+and two workers once each and observe TCP queues twice.
+Closing Blood passed six times, the candidate three and
+Rest two. All failures were in the large reply part of the
+check, including two during shutdown. The other parts of
+the check up to that point passed.
+
+Isolate the ordinary large reply with one worker. Keep the
+same 6 MiB. In nine runs closing Blood timed out once,
+the candidate five times and Rest three. In a separate
+control with no proxy the same exchange timed out in all
+three runs. [HTTP-20](../../lab/spec/rules/http.md#http-20-do-not-hang-with-a-client-that-reads-late)
+leaves this last case undecided. The check covers more than
+the wire rule. Keep it unchanged.
+
+On the candidate the pacing limit lifted on time. The
+send queue grew from about 104 kB to 2.6 MB. The application
+holds at most 512 KiB in that direction. In a stalled
+exchange both receive buffers stayed at 128 KiB and the
+server send buffer at 64 KiB. Together they could not take
+the answer. In a successful exchange the receive buffer
+facing the server grew to 6 MiB. The timing of the limit
+on that growth matters.
+
+Compare three private changes to when the worker holds
+the server receive buffer at its present size. Repeat the
+isolated check another 12 times. For the memory column run
+four short S6 blocks with 64 slow readers and 3,000 small
+requests/s. Give the range of peaks. These are VPS samples.
+
+| Rule | Timeouts in 12 | S6 peak, MiB |
+| --- | ---: | ---: |
+| Closing Blood | | 22 to 23 |
+| Candidate | 4 | 20 to 22 |
+| Wait for 64 KiB or a full client allowance | 2 | 40 to 56 |
+| Wait for a full client allowance | 0 | 66 to 71 |
+| Leave growth to Linux | 0 | 65 to 70 |
+
+Both changes with no timeouts also passed four runs each
+of the full `early` check. Neither guarantees room for every
+answer. Both spent about 48 MiB more in the short S6.
+The race uses a longer run. I would try leaving growth to
+Linux first if there is room under the 128 MiB limit.
+Neither change is in the candidate or Rest. Use both builds
+only for scouting until this check is settled.
+
+### What I would still try
+
+| Order | Change | Estimate | Risk |
+| ---: | --- | --- | --- |
+| 1 | Keep a short batch of clients on the accepting worker and read straight away | About 5 % more tunnels on two cores. No change on one. | Medium. Check the split of long connections and the tail after a burst. |
+| 2 | Rest when the last client leaves | 10 to 20 % less CPU at 600 tunnels/s. Little rate gain at saturation. | Low for correctness. Check the tail on sparse and irregular arrivals. |
+| 3 | Stop counting a quick reply after a whole empty window | 0 to 5 % less CPU on mixed slow and fast replies and little on either load alone. | Medium. Expiring votes together needs care when they end. |
+| 4 | Parse the configured numeric address once | Under 0.5 % on tunnel rate. About 828 instructions per tunnel. | Low. Check errors and timeouts. |
+| 5 | Overlap a warm token and a dial | 0 to 2 % off the local median. The overlap cannot save more than the shorter step. | High. Keep the original refusal and deadline rules. |
+| 6 | Issue concurrently from a shared warm ticket | Under 2 % on two cores. Little on one. | High. Only 7.6 % of tunnels called the guard on two cores and those calls did not track the rate. |
+
+Race Rest alongside the candidate. Leave share open until
+the bulk result comes in. I would spend one more round on
+two-core admission and the slow-reader trade. I would
+defer the other ideas unless the mixed or delayed loads
+point to one of them. Check overload, memory and the live
+results before asking another language to adopt the design.
