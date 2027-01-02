@@ -2721,7 +2721,34 @@ test "the first upstream write borrows a spare buffer" {
         assert r.l.spares.held.is_empty()
         assert r.l.slots[0].session.server.tx.cap() >= 4096
         assert std.bytes.starts_with(r.l.slots[0].session.server.tx.view_of(), "CONNECT ")
+        r.l.serve(r.hub, 0, 0)
+        assert r.l.spares.held.len() == 1 && r.l.spares.held[0].is_empty() && r.l.spares.held[0].cap() >= 4096
         close_wire(far)
         r.end()
+    }
+}
+
+test "a worker starts upstream probes before handing over a tunnel with no idle limit" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let p = new_pair(2)?
+        p.hub.config.keepalive = 30 * SECOND
+        p.hub.config.idle_timeout = Timeout {}
+        let (far, near) = tcp_pair() catch { std.sys.IoError { .. } => (Wire.new(), Wire.new()) }
+        let fd = near.fd
+        close_wire(std.mem.replace(mut p.servers[0], far))
+        close_wire(std.mem.replace(mut p.one.slots[0].session.server, near))
+        p.one.slots[0].session.server.serial = p.one.next_serial()
+        p.one.slots[0].session.direct = false
+        p.one.share(p.hub, 100 * LOOK, 99 * LOOK)
+        for i in 0..2 {
+            p.one.load.flows.push(Flow { slot: i, serial: p.one.slots[i].session.client.serial, bytes: WORTH_A_MOVE })
+        }
+        assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 0
+        p.one.share(p.hub, 101 * LOOK, 100 * LOOK)
+        assert !p.one.slots[0].is_live() && p.hub.expects_arrivals(1)
+        p.two.wake(p.hub, 0)
+        assert p.two.live == 1 && p.two.slots[0].session.server.fd == fd
+        assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 1 && option_of(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 30
+        p.end()
     }
 }
