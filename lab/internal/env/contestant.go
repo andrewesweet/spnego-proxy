@@ -46,16 +46,33 @@ type NativeCheck struct {
 // LoadContestant takes the name of a file in lab/contestants. With name@version
 // the contestant has another toolchain than its file says.
 func LoadContestant(name string) (Contestant, error) {
+	root, err := repoRoot()
+	if err != nil {
+		return Contestant{}, err
+	}
+	return loadContestant(root, root, name)
+}
+
+// LoadContestantFrom takes the contestant of another checkout. The compilers are still those that this lab pins.
+func LoadContestantFrom(tree, name string) (Contestant, error) {
+	root, err := repoRoot()
+	if err != nil {
+		return Contestant{}, err
+	}
+	c, err := loadContestant(tree, root, name)
+	if err == nil && !filepath.IsAbs(c.Dir) {
+		c.Dir = filepath.Join(tree, c.Dir)
+	}
+	return c, err
+}
+
+func loadContestant(tree, pins, name string) (Contestant, error) {
 	var c Contestant
 	port, version, chosen := strings.Cut(name, "@")
 	if chosen && version == "" {
 		return c, fmt.Errorf("contestant %s: no version after the @", name)
 	}
-	root, err := repoRoot()
-	if err != nil {
-		return c, err
-	}
-	data, err := os.ReadFile(filepath.Join(root, "lab", "contestants", port+".json"))
+	data, err := os.ReadFile(filepath.Join(tree, "lab", "contestants", port+".json"))
 	if err != nil {
 		return c, err
 	}
@@ -75,7 +92,7 @@ func LoadContestant(name string) (Contestant, error) {
 	if len(c.Build) == 0 {
 		return c, fmt.Errorf("contestant %s: no build profiles", name)
 	}
-	pin, _, err := PinnedToolchain(filepath.Join(root, "lab", "toolchains.json"), port, c.Toolchain)
+	pin, _, err := PinnedToolchain(filepath.Join(pins, "lab", "toolchains.json"), port, c.Toolchain)
 	if err != nil {
 		return c, err
 	}
