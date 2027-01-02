@@ -191,6 +191,7 @@ pub struct Work {
     pending: u64 = 0
     generation: u64 = 0
     room: u64 = 0
+    previous_room: u64 = 0
     paced_at: u64 = NEVER
     paced_from: u64 = 0
     unsent: u32 = 0
@@ -439,12 +440,20 @@ pub fn Session.server_sent(mut s: Session, now: u64) {
 fn Session.pace(mut s: Session, now: u64, unacked: u64) {
     if s.server.held && s.work[0].waits_from == NEVER && s.reads_server() { s.work[0].waits_from = now }
     if !(s.phase is .Exchange) || !s.answered || s.work[0].unbound || s.client_may_send() { return }
+    if s.work[0].download.done { return }
     let taken = s.client.passed - std.num.min(s.client.passed, unacked)
-    if s.work[0].paced_at == NEVER {
-        if s.work[0].room == 0 {
-            if !s.starts_paced() { return }
+    if s.work[0].room == 0 {
+        if !s.starts_paced() { return }
+        // The last bytes can still be in flight when an answer ends.
+        let previous = s.work[0].previous_room
+        if previous > 0 && now < s.work[0].paced_at + TENTH && taken >= s.work[0].paced_from + previous {
+            s.work[0].room = previous
+        } else {
             s.work[0].room = FIRST_ROOM
+            s.work[0].paced_at = NEVER
         }
+    }
+    if s.work[0].paced_at == NEVER {
         s.work[0].paced_at = now
         s.work[0].paced_from = taken + s.work[0].room
         return
@@ -726,7 +735,8 @@ fn Session.next_request(mut s: Session, now: u64) {
     s.interim = false
     s.work[0].retry_at = 0
     s.work[0].served += 1
-    s.work[0].paced_at = NEVER
+    s.work[0].previous_room = if s.work[0].paced_at != NEVER && s.work[0].room < MOST_HELD && !s.work[0].unbound { s.work[0].room } else { 0 }
+    if s.work[0].previous_room == 0 { s.work[0].paced_at = NEVER }
     s.work[0].client_look = Look {}
     s.work[0].unbound = false
     if s.work[0].room < MOST_HELD { s.work[0].room = 0 }

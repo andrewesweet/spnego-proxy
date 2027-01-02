@@ -2132,3 +2132,36 @@ test "a server that sends no answer gives one connection error" {
         }
     }
 }
+
+test "late acknowledgements can finish a recent pacing step on the next long answer" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for kind in ["quick", "old", "queued"] {
+            let s = sent(GET_ONE, cfg, true)
+            let long = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n"
+            s.server.rx.push_str(long)
+            assert s.drive(cfg, false, 0) is .Nothing
+            let _ = drain(mut s.client)
+            s.wrote(Taken { client: true, server: false }, 0)
+            for i in 1..17 {
+                s.server.rx.resize(FIRST_ROOM, 'x')
+                assert s.drive(cfg, false, i * MS) is .Nothing
+                let _ = drain(mut s.client)
+                s.wrote(Taken { client: true, server: false, unacked: i * FIRST_ROOM }, i * MS)
+            }
+            assert s.phase is .Head && !s.is_paced()
+            let now = if kind == "old" { SECOND } else { 20 * MS }
+            s.client.rx.push_str(GET_TWO)
+            assert s.drive(cfg, false, now) is .Probe
+            assert s.reuse(true, cfg, now) is .Nothing
+            let _ = drain(mut s.server)
+            s.server.rx.push_str(long)
+            assert s.drive(cfg, false, now) is .Nothing
+            let _ = drain(mut s.client)
+            assert s.tracks_client()
+            let left = if kind == "queued" { s.client.passed } else { 0 }
+            s.wrote(Taken { client: true, server: false, unacked: left }, now)
+            assert s.most_down() == (if kind == "quick" { FIRST_ROOM * 2 } else { FIRST_ROOM })
+        }
+    }
+}
