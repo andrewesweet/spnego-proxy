@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -3499,3 +3499,54 @@ bulk work. Measure the peak and p99 with the lab limits.
 The cost under the host limits and the remaining timeouts
 need a decision before judgement. Leave the live check,
 the application bound and the wire rule as they stand.
+
+## Last loads of the night race
+
+Eight blocks on the laptop. Rates compare with closing
+Blood except where stated. Take the steady percentiles.
+
+* Drop share. Against its own base it gave 0.465 of the
+  download rate on S4 with an interval of 0.46 to 0.47.
+  CPU per GiB rose to 2.16 times the original. Bulk fell
+  to 0.83 with an interval of 0.80 to 0.91.
+* Against blend2, gaps gave no separable difference in
+  p50, p90, p99 or CPU on either light or middle load for
+  requests or tunnels. The earlier counts of avoided empty
+  polls did not establish a gain in service or CPU. Leave
+  it out of the final build on this evidence. Keep it in
+  the paired scouting builds to isolate admission.
+* With 500 µs of delay the light request and tunnel p50
+  and p99 on blend2 were 0.997 to 1.000 and CPU was 0.93
+  to 0.94. The measured latency gains were local.
+* At twice the load on S7, Goose served 1.18 times as many
+  requests, blend2 1.20 and checks 1.24. Recovery held.
+* Blend2 used 0.66 of the peak memory on S6 with an interval
+  of 0.38 to 0.73. S3 download rate was 1.04 with an
+  interval of 0.97 to 1.10. S4 download was 1.01 and
+  bulk 1.00.
+
+## Short local admission
+
+Start with the candidate at `29f36fb7`. Keep every new
+client on the accepting worker. With a shared listener
+accept at most eight on a visit. Leave the listener ready
+for the next worker or the next turn. With a sole worker
+keep the limit of 64. Install the read watch and try the
+first read on admission. Keep the checks on the place,
+the queue and shutdown before each accept. The workers
+can still move established busy tunnels.
+
+Use `compete/blood-ceiling-short` and build from its Blood
+directory. Train once on each of the six loads. The compiler
+reported no stale functions. The second build matched.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/short"
+```
+
+The question for the laptop is whether keeping the clients
+local recovers the missing 5 % of two-core tunnel rate.
+Check S1max and S7 on two cores too. A short batch lets
+another worker take clients but does not guarantee a split.
+Compare the tails and the spread after a burst. Keep the
+candidate as the control.
