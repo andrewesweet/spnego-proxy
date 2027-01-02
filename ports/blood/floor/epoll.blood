@@ -1,0 +1,350 @@
+namespace proxy
+
+/// Even indices read the client and odd ones read the server. A blocked write
+/// belongs to the source. It suspends just that source until its peer has room.
+struct Leg {
+    fd: i32 = -1
+    watched: u8 = 0
+    left: u64 = 0
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    pipe: Option<Pipe> = .None
+    held: u64 = 0
+    level: bool = false
+    bulk: bool = false
+    eof: bool = false
+    staged: bool = false
+}
+
+fn Leg.blocked(s: Leg) -> bool { s.held != 0 || !s.pending.is_empty() }
+
+struct Pump {
+    id: u64
+    remote: std.sys.SocketAddr
+    mode: Transport
+    poller: std.sys.Poller
+    envelope: Envelope
+    legs: Vec<Leg> = []
+    spare: Vec<u64> = []
+    stages: Vec<StagedExchange> = []
+    batch: std.bytes.Bytes = std.bytes.Bytes.new()
+    available: i32 = -1
+    pipes: Pipes
+    probe: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
+    input: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
+    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072)
+}
+
+fn floor_loop(hub: Hub, id: u64, remote: std.sys.SocketAddr, mode: Transport)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc, std.os.Libc } {
+    let .Ok(poller) = hub.boxes[id].home.try_recv() else { return }
+    let p = Pump {
+        id, remote, mode, poller, envelope: Envelope { via: "Via: 1.1 ${hub.config.pseudonym}\r\n" }
+        pipes: Pipes { empty: [], open: 0, large: large_pipes(id, hub.lanes) }
+    }
+    p.run(hub) ?? ()
+    std.sys.Poll.close(mut p.poller) ?? ()
+}
+
+fn Pump.run(mut p: Pump, hub: Hub)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut p.poller, hub.listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let backoff = Backoff {}
+    let first: u64 = 0
+    let until: u64 = 0
+    loop {
+        let busy = (p.mode == .Group && ready.len() >= 8) || (p.mode == .Burst && std.sys.Clock.now() < until)
+        std.sys.Poll.wait(mut p.poller, mut ready, if busy { .Some(0) } else { .None })?
+        if p.mode == .Burst && !ready.is_empty() { until = std.sys.Clock.now() + 60_000 }
+        let accept = false
+        let passes: u64 = if p.mode == .Group && ready.len() >= 8 { 2 } else { 1 }
+        for pass in 0..passes {
+            for ev in ready {
+                if ev.token.raw == LISTENER { accept = true; continue }
+                if ev.token.raw == WAKE { continue }
+                let i = ev.token.raw - 2
+                if passes == 2 && i & 1 != first ^ pass { continue }
+                if p.legs[i & ~1].staged { p.commit() }
+                if p.legs[i].fd < 0 { continue }
+                if ev.error || !p.event(hub, i, ev) { p.release(i & ~1) }
+                if p.stages.len() == BATCH_MOST { p.commit() }
+            }
+        }
+        if !p.stages.is_empty() { p.commit() }
+        first ^= 1
+        // Only now may an index from this batch name another pair.
+        if accept && backoff.accept(hub.listener, 0, std.sys.Clock.now()) is .Client { fd, .. } {
+            let i = p.legs.len()
+            if (try p.spare.pop()).ok() is .Some(k) {
+                i = k
+            } else {
+                p.legs.push(Leg {})
+                p.legs.push(Leg {})
+            }
+            p.legs[i].fd = fd
+            if p.mode == .Deferred && !p.read(hub, i) { p.release(i); continue }
+            if !p.watch(i) { p.release(i) }
+            else if p.mode == .Deferred && !p.watch(i + 1) { p.release(i) }
+        }
+    }
+}
+
+fn Pump.release(mut p: Pump, pair: u64) needs { std.os.Libc, std.sys.Net } {
+    for k in pair..pair + 2 {
+        if p.legs[k].fd >= 0 { close_raw(p.legs[k].fd) }
+        if p.legs[k].pipe is .Some(ends) {
+            close_pipe(ends)
+            p.pipes.open -= 1
+        }
+        p.legs[k] = Leg {}
+    }
+    p.spare.push(pair)
+}
+
+const EDGE_READ: u8 = 8
+
+/// The two controls differ only in the number of descriptors per check.
+/// This is a measurement on trusted peers, never an idle check for service.
+const BATCH_MOST: u64 = 16
+@derive(Copy)
+struct StagedExchange { i: u64, start: u64, end: u64 }
+
+fn Pump.commit(mut p: Pump) needs { std.sys.Net, std.sys.Poll, Sockets, std.os.Libc } {
+    let count = p.stages.len()
+    let batch = std.os.poll_batch(-1, 0)
+    for k in 0..count {
+        let i = p.stages[k].i
+        batch.items[k] = std.os.PollFd { fd: p.legs[i ^ 1].fd, events: std.os.POLLIN, revents: 0 }
+    }
+    let many = p.mode == .Vector
+    let valid = !many || (try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count), 0)).is_ok()
+    for k in 0..count {
+        let i = p.stages[k].i
+        p.legs[i].staged = false
+        let idle = if many { valid && batch.items[k].revents == 0 } else {
+            let one = Polled { fd: batch.items[k].fd, wants: POLLIN }
+            (Sockets.poll(mut one, 1, 0) ?? -1) == 0
+        }
+        let fd = batch.items[k].fd
+        let bytes = p.batch.view_range(p.stages[k].start, p.stages[k].end)
+        if !idle || !write_floor(mut p.legs[i], fd, bytes) ||
+            (p.legs[i].blocked() && !(p.watch(i) && p.watch(i ^ 1))) { p.release(i) }
+    }
+    p.stages.clear()
+    p.batch.clear()
+}
+
+fn Pump.watch(mut p: Pump, i: u64) -> bool needs { std.sys.Poll } {
+    let fd = p.legs[i].fd
+    if fd < 0 { return true }
+    let want: u8 = if p.legs[i].eof || p.legs[i].blocked() { 0 } else { READ }
+    if p.legs[i ^ 1].blocked() { want |= WRITE }
+    if want == READ && !p.legs[i].level && (p.mode == .Edge || p.mode == .Peek) { want = EDGE_READ }
+    let old = p.legs[i].watched
+    if old == want { return true }
+    p.legs[i].watched = want
+    let token = std.sys.Token { raw: i + 2 }
+    if want == 0 { return (try std.sys.Poll.deregister(mut p.poller, fd)).is_ok() }
+    let how = match want {
+        EDGE_READ => std.sys.Interest.of(.Readable).with(.Edge),
+        READ => std.sys.Interest.of(.Readable),
+        WRITE => std.sys.Interest.of(.Writable),
+        _ => std.sys.Interest.of(.Readable).with(.Writable),
+    }
+    if old == 0 {
+        (try std.sys.Poll.register(mut p.poller, fd, token, how)).is_ok()
+    } else {
+        (try std.sys.Poll.modify(mut p.poller, fd, token, how)).is_ok()
+    }
+}
+
+fn Pump.event(mut p: Pump, hub: Hub, i: u64, ev: std.sys.PollEvent) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, Sockets, Kdc } {
+    let j = i ^ 1
+    if ev.writable && p.legs[j].blocked() && !p.flush(j) { return false }
+    if (ev.readable || ev.hangup) && !p.legs[i].eof && !p.legs[i].blocked() {
+        if !p.read(hub, i) { return false }
+        if ev.hangup { p.legs[i].level = true }
+        let switch = p.legs[i].level && p.legs[i].watched == EDGE_READ
+        if !switch && !p.legs[i].blocked() && !p.legs[i].eof && !ev.writable && p.legs[j].watched != 0 { return true }
+    }
+    p.watch(i) && p.watch(j)
+}
+
+fn Pump.finish(mut p: Pump, i: u64) -> bool needs { std.os.Libc, std.sys.Poll, Sockets, std.sys.Net } {
+    let j = i ^ 1
+    if p.legs[j].fd < 0 { return false }
+    if p.legs[j].eof {
+        if p.mode == .Recycle && i & 1 != 0 && p.available < 0 { p.retrieve(i) }
+        return false
+    }
+    p.legs[i].eof = true
+    let fd = std.os.from_raw(p.legs[j].fd)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+    true
+}
+
+fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.os.Libc, std.sys.Poll, std.sys.Net, std.sys.Clock, Sockets, Kdc } {
+    let left = p.legs[i].left
+    if p.mode != .Copy && p.legs[i].bulk && left > 0 {
+        if p.pipes.lend() is .Some(pipe) { return p.transfer(i, pipe) }
+    }
+    p.input.clear()
+    if !p.legs[i].partial.is_empty() { p.input.push_bytes(p.legs[i].partial.view_of()) }
+    let start = p.input.len()
+    let fd = std.os.from_raw(p.legs[i].fd)
+    let most = if left == 0 { HEAD_READ } else { std.num.min(left, READ_SIZE) }
+    let got = try std.sys.Net.recv_upto(fd, mut p.input, most)
+    let _ = std.os.into_raw(move fd)
+    let n = match got {
+        .Ok(0) => return p.finish(i),
+        .Ok(n) => n,
+        .Err(e) => return e.kind is .WouldBlock,
+    }
+    let j = i ^ 1
+    if n == most { p.legs[i].level = true }
+    if left != 0 {
+        if left != NEVER { p.legs[i].left -= n }
+        p.legs[i].bulk = n >= HEAD_READ
+        if p.legs[i].bulk { p.legs[i].level = true }
+        return p.send(i, false)
+    }
+    let .Some(end) = head_end(p.input.view_of(), start) else {
+        if p.input.len() > MAX_HEAD { return false }
+        if p.mode == .Quiet && i & 1 == 0 {
+            // A client using Nagle may need the ACK before it can finish the head.
+            let _ = Sockets.set_int(p.legs[i].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 1 }, 4)
+        }
+        p.legs[i].partial.push_bytes(p.input.view_range(start, start + n))
+        return true
+    }
+    p.legs[i].partial.clear()
+    let token: str = ""
+    if p.legs[j].fd < 0 {
+        let .Some(fresh) = floor_token(hub, p.id) else { return false }
+        token = fresh
+        p.legs[j].fd = p.dial()
+        if p.legs[j].fd < 0 { return false }
+        if p.mode == .Delay {
+            let _ = Sockets.set_int(p.legs[j].fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+        }
+    }
+    let reply = i & 1 != 0
+    let tunnel = if reply { p.legs[j].left == NEVER } else { p.input.view_of().starts_with("CONNECT ") }
+    if (p.mode == .Vector || p.mode == .Single) && !reply && !tunnel && token.is_empty() && end == p.input.len() {
+        let at = p.batch.len()
+        p.legs[i].left = p.envelope.head(p.input.view_of(), end, i, false, "", mut p.batch)
+        p.legs[i].staged = true
+        p.stages.push(StagedExchange { i, start: at, end: p.batch.len() })
+        return true
+    }
+    p.output.clear()
+    p.legs[i].left = p.envelope.head(p.input.view_of(), end, i, tunnel, token, mut p.output)
+    p.legs[i].bulk = !tunnel && p.legs[i].left >= HEAD_READ
+    if p.legs[i].bulk { p.legs[i].level = true }
+    if p.mode == .Paced && reply && p.legs[i].bulk {
+        let _ = Sockets.set_int(p.legs[i].fd, SOL_SOCKET, SO_BUF_LOCK, IntOption { value: SOCK_RCVBUF_LOCK }, 4)
+        limit_unsent(p.legs[j].fd, FIRST_ROOM.to_u32())
+    }
+    if p.mode == .Peek && !reply && token.is_empty() {
+        let seen = try Sockets.recv(p.legs[j].fd, mut p.probe.slice_mut(0, 1), PEEK_FLAGS)
+        if !(seen is .Err(e) && e.code == EAGAIN) { return false }
+    }
+    p.send(i, true)
+}
+
+fn Pump.send(mut p: Pump, i: u64, head: bool) -> bool needs { Sockets } {
+    let data = if head { p.output.view_of() } else { p.input.view_of() }
+    let fd = p.legs[i ^ 1].fd
+    write_floor(mut p.legs[i], fd, data)
+}
+
+fn write_floor(mut leg: Leg, fd: i32, data: [u8]) -> bool needs { Sockets } {
+    let sent = match try Sockets.send(fd, data, 0) {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => if e.code == EAGAIN { 0 } else { return false },
+    }
+    if sent < data.len { leg.pending.push_bytes(data[sent..data.len]) }
+    true
+}
+
+fn Pump.flush(mut p: Pump, i: u64) -> bool needs { Sockets } {
+    if p.legs[i].held != 0 { return p.drain(i) }
+    let end = p.legs[i].pending.len()
+    let bytes = p.legs[i].pending.view_range(p.legs[i].sent, end)
+    match try Sockets.send(p.legs[i ^ 1].fd, bytes, 0) {
+        .Ok(n) => p.legs[i].sent += n.to_u64(),
+        .Err(e) => return e.code == EAGAIN,
+    }
+    if p.legs[i].sent == end {
+        p.legs[i].pending.clear()
+        p.legs[i].sent = 0
+    }
+    true
+}
+
+fn Pump.transfer(mut p: Pump, i: u64, pipe: Pipe) -> bool needs { std.os.Libc, std.sys.Poll, Sockets, std.sys.Net } {
+    let pace = p.mode == .Paced && i & 1 != 0 && p.legs[i].left != NEVER
+    let most = std.num.min(p.legs[i].left, if pace { FIRST_ROOM } else { MOST_TUNNELLED })
+    let n = match try Sockets.splice(p.legs[i].fd, 0, pipe.into, 0, most, SPLICE_FLAGS) {
+        .Ok(n) => n.to_u64(),
+        .Err(e) => {
+            p.pipes.empty.push(pipe)
+            return e.code == EAGAIN
+        },
+    }
+    if n == 0 {
+        p.pipes.empty.push(pipe)
+        return p.finish(i)
+    }
+    if p.legs[i].left != NEVER { p.legs[i].left -= n }
+    p.legs[i].pipe = .Some(pipe)
+    p.legs[i].held = n
+    p.drain(i)
+}
+
+fn Pump.drain(mut p: Pump, i: u64) -> bool needs { Sockets } {
+    let .Some(pipe) = p.legs[i].pipe else { return false }
+    match try Sockets.splice(pipe.out, 0, p.legs[i ^ 1].fd, 0, p.legs[i].held, SPLICE_FLAGS) {
+        .Ok(n) => p.legs[i].held -= n.to_u64(),
+        .Err(e) => return e.code == EAGAIN,
+    }
+    if p.legs[i].held == 0 {
+        p.pipes.empty.push(pipe)
+        p.legs[i].pipe = .None
+    }
+    true
+}
+
+/// The previous connection must have finished its closing handshake.
+/// Otherwise the trial would also measure a change in TCP shutdown.
+fn Pump.retrieve(mut p: Pump, i: u64) needs { Sockets, std.sys.Poll } {
+    let fd = p.legs[i].fd
+    let state: [u8; 1] = [0]
+    let len = AddrLen { value: 1 }
+    if Sockets.get_bytes(fd, IPPROTO_TCP, TCP_INFO, mut state, mut len) != 0 || state[0] != TCP_CLOSE { return }
+    if (try std.sys.Poll.deregister(mut p.poller, fd)).is_err() { return }
+    let (none, size) = std.os.sockaddr_encode(p.remote)
+    none.len = 0
+    none.family = 0
+    if (try Sockets.connect(fd, none, size)).is_err() { return }
+    p.available = fd
+    p.legs[i].fd = -1
+}
+
+const TCP_CLOSE: u8 = 7
+
+fn Pump.dial(mut p: Pump) -> i32 needs { std.os.Libc, std.sys.Net, Sockets } {
+    if p.available < 0 { return floor_dial(p.remote) }
+    let fd = std.mem.replace(mut p.available, -1)
+    let (addr, len) = std.os.sockaddr_encode(p.remote)
+    let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+    if (try Sockets.connect(fd, addr, len)) is .Err(e) && e.code != EINPROGRESS && e.code != EINTR {
+        close_raw(fd)
+        return -1
+    }
+    fd
+}

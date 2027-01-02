@@ -1,0 +1,56 @@
+namespace proxy
+
+test "floor relays put the same bytes on the wire as the ordinary writers" {
+    provide { std.sys.Clock.Test } {
+        let env = Envelope { via: "Via: 1.1 px\r\n" }
+        let got = std.bytes.Bytes.new()
+        let want = std.bytes.Bytes.new()
+        for request in [
+            "GET http://example.org/a HTTP/1.1\r\nHost: example.org\r\nX-Trace: abc\r\n\r\n",
+            "POST http://example.org/b HTTP/1.1\r\nHost: example.org\r\nContent-Length: 9\r\nX-Trace: xyz\r\n\r\n123",
+            "CONNECT example.org:443 HTTP/1.1\r\nHost: example.org:443\r\n\r\n",
+        ] {
+            let end = head_end(request, 0) ?? 0
+            let h = Head.request(request[0..end])?
+            let target = Target.of(h)?
+            let tunnel = h.method_is("CONNECT")
+            for token in ["", "sample"] {
+                let framing = h.request_framing()?
+                got.clear()
+                want.clear()
+                let left = env.head(request, end, 0, tunnel, token, mut got)
+                let _ = write_request(mut h, target, Onward { pseudonym: "px", direct: false, token: token.clone(), framing, close: false }, mut want)
+                want.push_bytes(request[end..request.len()])
+                assert got.view_of().eq(want.view_of())
+                assert left == (if tunnel { NEVER } else if h.method_is("POST") { 6 } else { 0 })
+            }
+        }
+        for response in [
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\nX-Trace: a\r\n\r\nabc",
+            "HTTP/1.1 200 Connection Established\r\n\r\nabc",
+        ] {
+            let end = head_end(response, 0) ?? 0
+            let h = Head.response(response[0..end])?
+            let tunnel = !h.has(CONTENT_LENGTH)
+            got.clear()
+            want.clear()
+            let left = env.head(response, end, 1, tunnel, "", mut got)
+            if tunnel {
+                write_tunnel_open(h, "px", std.sys.Clock.wall(), mut want)
+            } else {
+                let date = DateText {}
+                let _ = write_response(mut h, Homeward {
+                    pseudonym: "px", framing: .Length(3), received: date.at(std.sys.Clock.wall()), close: false
+                }, mut want)
+            }
+            want.push_bytes(response[end..response.len()])
+            assert got.view_of().eq(want.view_of())
+            assert left == (if tunnel { NEVER } else { 0 })
+        }
+    }
+}
+
+test "the descriptor batch covers a full group of exchanges" {
+    let batch = std.os.poll_batch(-1, 0)
+    assert batch.items.len() >= BATCH_MOST
+}

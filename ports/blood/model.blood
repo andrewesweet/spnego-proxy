@@ -1,0 +1,86 @@
+namespace proxy
+
+/// The two patterns share a fixed budget so a long head cannot enlarge
+/// every row. The ordinary session can still serve larger exchanges.
+const INLINE_BYTES: u64 = 544
+
+@repr(C) @derive(Copy)
+struct Piece {
+    fixed: u16 = 0
+    common: u16 = 0
+    extra: u16 = 0
+    path: bool = false
+}
+
+@repr(C)
+struct Model {
+    date: u16 = 0
+    split: u8 = 0
+    count: u8 = 0
+    reply_at: u16 = 0
+    used: u16 = 0
+    pieces: [Piece; 10] = [Piece {}; 10]
+    bytes: [u8; 544] = [0; 544]
+}
+
+fn Model.of(req: HeadPattern, rep: HeadPattern, date: u64) -> Option<Model> {
+    if date > HEAD_READ { return .None }
+    let m = Model { date: date.to_u16() }
+    if !m.add(req) { return .None }
+    m.split = m.count
+    m.reply_at = m.used
+    if !m.add(rep) { return .None }
+    .Some(m)
+}
+
+fn Model.add(mut m: Model, p: HeadPattern) -> bool {
+    let (from, sent): (u64, u64) = (0, 0)
+    for g in p.gaps {
+        if !m.keep(p.came.view_range(from, g.from), p.went.view_range(sent, g.sent), g.path) { return false }
+        from = g.to
+        sent = g.sent + g.to - g.from
+    }
+    m.keep(p.came.view_range(from, p.came.len()), p.went.view_range(sent, p.went.len()), false)
+}
+
+fn Model.keep(mut m: Model, came: [u8], went: [u8], path: bool) -> bool {
+    let common = std.bytes.common_prefix_len(came, went)
+    let extra = went.len - common
+    let start = m.used.to_u64()
+    let after = start + came.len
+    if after + extra > INLINE_BYTES || m.count >= 10 { return false }
+    m.pieces[m.count.to_u64()] = Piece {
+        fixed: came.len.to_u16(), common: common.to_u16(), extra: extra.to_u16(), path
+    }
+    let _ = std.slice.copy_from(mut m.bytes[start..after], came)
+    let _ = std.slice.copy_from(mut m.bytes[after..after + extra], went[common..went.len])
+    m.used = (after + extra).to_u16()
+    m.count += 1
+    true
+}
+
+/// The caller discards the scratch output on a miss.
+fn Model.fit(m: Model, reply: bool, input: [u8], mut out: std.bytes.Bytes) -> u64 {
+    let first = if reply { m.split.to_u64() } else { 0 }
+    let limit = if reply { m.count.to_u64() } else { m.split.to_u64() }
+    let start = if reply { m.reply_at.to_u64() } else { 0 }
+    let at: u64 = 0
+    for i in first..limit {
+        let p = m.pieces[i]
+        let end = at + p.fixed.to_u64()
+        if end > LAST_HEAD || end > input.len { return 0 }
+        let after = start + p.fixed.to_u64()
+        if !std.bytes.eq(input[at..end], m.bytes[start..after]) { return 0 }
+        if p.common > 0 { out.push_bytes(input[at..at + p.common.to_u64()]) }
+        start = after + p.extra.to_u64()
+        if p.extra > 0 { out.push_bytes(m.bytes[after..start]) }
+        at = end
+        if i + 1 < limit {
+            let next = value_end(input, at, p.path)
+            if next == at { return 0 }
+            out.push_bytes(input[at..next])
+            at = next
+        }
+    }
+    at
+}

@@ -41,7 +41,7 @@ fn unreachable() -> KrbCode { KrbCode { code: KRB5_KDC_UNREACH } }
 struct Errand { proof: bool = false, sent: bool = false }
 
 fn KrbState.ask_kdc(mut s: KrbState, realm: str, request: std.bytes.Bytes, until: u64, mut errand: Errand) -> std.bytes.Bytes
-    needs { Krb5, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
+    needs { std.os.Libc, Krb5, CMemory, Directory, Sockets, std.sys.Net, std.sys.Clock } fails { KrbCode } {
     let listed = s.context.listed_kdcs(realm)?
     let by_name = listed is .None
     if by_name && !(s.servers is .Some(old) && old.realm == realm) { s.servers = discover(realm, until) }
@@ -85,7 +85,7 @@ fn kdc_address(entry: str) -> Option<HostPort> {
 }
 
 /// A connection to the first address that answers.
-fn contact(entry: str, until: u64) -> Option<i32> needs { Directory, Sockets, std.sys.Net, std.sys.Clock } {
+fn contact(entry: str, until: u64) -> Option<i32> needs { std.os.Libc, Directory, Sockets, std.sys.Net, std.sys.Clock } {
     let .Some(at) = kdc_address(entry) else { return .None }
     let addresses = Directory.addresses(at.host, at.port, until)
     let left = addresses.len()
@@ -97,7 +97,7 @@ fn contact(entry: str, until: u64) -> Option<i32> needs { Directory, Sockets, st
     .None
 }
 
-fn dial(to: std.sys.SocketAddr, until: u64) -> Option<i32> needs { Sockets, std.sys.Net, std.sys.Clock } {
+fn dial(to: std.sys.SocketAddr, until: u64) -> Option<i32> needs { std.os.Libc, Sockets, std.sys.Net, std.sys.Clock } {
     let (address, len) = std.os.sockaddr_encode(to)
     let fd = Sockets.socket(if to.is_v4() { AF_INET } else { AF_INET6 }, SOCKET_KIND, IPPROTO_TCP) catch { std.os.Errno { .. } => return .None }
     let connected = match try Sockets.connect(fd, address, len) {

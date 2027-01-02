@@ -1,0 +1,99 @@
+/// A single thread plays all three roles on loopback. The order of sends is
+/// known, so a run can leave out the readiness queue entirely. No credentials,
+/// parsing or proxy state. A short transfer invalidates the run.
+namespace proxy
+
+const SAMPLES: u64 = 1000
+
+struct Loopback {
+    listener: i32
+    addr: std.sys.SocketAddr
+    incoming: i32 = -1
+    outgoing: i32 = -1
+    client: i32 = -1
+    server: i32 = -1
+    queue: std.sys.Poller
+    ready: Vec<std.sys.PollEvent> = []
+    buffer: std.bytes.Bytes = std.bytes.Bytes.zeroed(2048)
+    backoff: Backoff = Backoff {}
+}
+
+pub fn cost_main() -> u8 needs { std.os.Libc, std.sys.Host, Sockets } {
+    let .Ok(listener) = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 }) else { return 1 }
+    defer std.sys.Net.close_quiet(move listener)
+    prepare_listener(listener, 0)
+    let .Ok(port) = try std.sys.Net.local_port(listener) else { return 1 }
+    let .Ok(queue) = try std.sys.Poll.open() else { return 1 }
+    let c = Loopback { listener: listener.borrow().raw_fd(), addr: std.sys.SocketAddr.localhost(port), queue }
+    let good = c.series()
+    std.sys.Poll.close(mut c.queue) ?? ()
+    if good { 0 } else { 1 }
+}
+
+fn Loopback.series(mut c: Loopback) -> bool needs { std.os.Libc, std.sys.Host, Sockets } {
+    for round in 0..5 {
+        for tunnels in [false, true] {
+            for watched in [false, true] {
+                for fresh in [false, true] {
+                    if !tunnels && fresh { continue }
+                    let start = thread_time()
+                    for i in 0..SAMPLES {
+                        let open = fresh || i == 0
+                        if open { c.client = floor_dial(c.addr) }
+                        if !c.pass(c.client, true, open, watched, if tunnels { 64 } else { 128 }) { return false }
+                        if open { c.outgoing = floor_dial(c.addr) }
+                        if !c.pass(c.outgoing, false, open, watched, if tunnels { 1024 } else { 160 }) { return false }
+                        if !c.take(c.server, c.outgoing, watched, if tunnels { 48 } else { 1120 }) { return false }
+                        if !c.take(c.incoming, c.client, false, if tunnels { 80 } else { 1152 }) { return false }
+                        if tunnels && (!c.take(c.client, c.incoming, watched, 64) || !c.take(c.outgoing, c.server, false, 64) ||
+                            !c.take(c.server, c.outgoing, watched, 64) || !c.take(c.incoming, c.client, false, 64)) { return false }
+                        if fresh || i + 1 == SAMPLES {
+                            close_raw(c.client)
+                            if !c.receive(c.incoming, watched, 0) { return false }
+                            let fd = std.os.from_raw(c.outgoing)
+                            let done = try std.sys.Net.shutdown_write(fd)
+                            let _ = std.os.into_raw(move fd)
+                            if done.is_err() || !c.receive(c.server, false, 0) { return false }
+                            close_raw(c.server)
+                            if !c.receive(c.outgoing, watched, 0) { return false }
+                            close_raw(c.outgoing)
+                            close_raw(c.incoming)
+                        }
+                    }
+                    let ns = (thread_time() - start) / SAMPLES
+                    std.sys.Stdio.write_out("$round $tunnels $watched $fresh $ns\n") ?? ()
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn Loopback.pass(mut c: Loopback, from: i32, client: bool, open: bool, watched: bool, n: u64) -> bool
+    needs { std.sys.Poll, Sockets } {
+    if !c.give(from, n) { return false }
+    if open {
+        let .Client { fd, .. } = c.backoff.accept(c.listener, 0, 0) else { return false }
+        if client { c.incoming = fd } else { c.server = fd }
+        let watch = if client { fd } else { from }
+        if watched && (try std.sys.Poll.register(mut c.queue, watch, std.sys.Token { raw: watch.to_u64() },
+            std.sys.Interest.of(.Readable))).is_err() { return false }
+    }
+    c.receive(if client { c.incoming } else { c.server }, client && watched, n)
+}
+
+fn Loopback.give(c: Loopback, from: i32, n: u64) -> bool needs { Sockets } {
+    (Sockets.send(from, c.buffer.view_range(0, n), 0) ?? -1) == n.to_i64()
+}
+
+fn Loopback.take(mut c: Loopback, from: i32, to: i32, watched: bool, n: u64) -> bool needs { std.sys.Poll, Sockets } {
+    c.give(from, n) && c.receive(to, watched, n)
+}
+
+fn Loopback.receive(mut c: Loopback, to: i32, watched: bool, n: u64) -> bool needs { std.sys.Poll, Sockets } {
+    if watched {
+        let count = std.sys.Poll.wait(mut c.queue, mut c.ready, .Some(0)) ?? 0
+        if count == 0 || !(c.ready.any { ev => ev.token.raw == to.to_u64() }) { return false }
+    }
+    (Sockets.read(to, mut c.buffer.slice_mut(0, 2048)) ?? -1) == n.to_i64()
+}

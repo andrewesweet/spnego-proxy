@@ -24,9 +24,22 @@ pub fn attr(key: str, value: str) -> Attr { Attr { key: key.clone(), value: .Tex
 pub shareable service Log {
     fn enabled(level: Level) -> bool;
     fn event(level: Level, msg: str, attrs: Vec<Attr>);
+    fn tunnel(mut lines: std.bytes.Bytes, client: str, target: str, reason: str, up: u64, down: u64, server: str);
+    fn flush(mut lines: std.bytes.Bytes);
 }
 
 pub layer Log.Live(debug: bool): Log needs { std.sys.Stdio, std.sys.Clock } {
+    fn tunnel(mut lines: std.bytes.Bytes, client: str, target: str, reason: str, up: u64, down: u64, server: str) {
+        let start = lines.len()
+        append_tunnel(mut lines, std.sys.Clock.wall(), client, target, reason, up, down, server)
+        lines.push_byte('\n')
+        if lines.len() > PIPE_BYTES && start > 0 {
+            std.sys.Stdio.write_err_bytes(lines.view_range(0, start)) ?? ()
+            lines.consume(start)
+        }
+        if debug || lines.len() >= PIPE_BYTES { write_lines(mut lines) }
+    }
+    fn flush(mut lines: std.bytes.Bytes) { write_lines(mut lines) }
     fn enabled(level: Level) -> bool { debug || !(level is .Debug) }
     fn event(level: Level, msg: str, attrs: Vec<Attr>) {
         if debug || !(level is .Debug) {
@@ -64,4 +77,33 @@ pub fn log_line(at: std.time.Timestamp, level: Level, msg: str, attrs: Vec<Attr>
     }
     out.push_byte('}')
     std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Linux pipes keep a write of this size together. A larger line travels alone.
+const PIPE_BYTES: u64 = 4096
+
+fn write_lines(mut lines: std.bytes.Bytes) needs { std.sys.Stdio } {
+    if lines.is_empty() { return }
+    std.sys.Stdio.write_err_bytes(lines.view_of()) ?? ()
+    if lines.len() > PIPE_BYTES { lines = std.bytes.Bytes.new() } else { lines.clear() }
+}
+
+fn append_tunnel(mut out: std.bytes.Bytes, at: std.time.Timestamp, client: str, target: str, reason: str, up: u64, down: u64, server: str) {
+    out.push_str("{\"time\":\"")
+    out.push_str(std.time.format_rfc3339(at))
+    out.push_str("\",\"level\":\"INFO\",\"msg\":\"tunnel closed\",\"client_addr\":")
+    std.json.push_str(mut out, client)
+    out.push_str(",\"target\":")
+    std.json.push_str(mut out, target)
+    out.push_str(",\"reason\":")
+    std.json.push_str(mut out, reason)
+    out.push_str(",\"bytes_up\":")
+    out.push_u64(up)
+    out.push_str(",\"bytes_down\":")
+    out.push_u64(down)
+    if !server.is_empty() {
+        out.push_str(",\"upstream_addr\":")
+        std.json.push_str(mut out, server)
+    }
+    out.push_byte('}')
 }

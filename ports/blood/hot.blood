@@ -1,0 +1,205 @@
+namespace proxy
+
+/// A pair in this table owes either a whole request or a whole answer. The
+/// ordinary session stays at the start of the first request until we leave.
+@repr(C) @align(64)
+struct Run {
+    client: i32 = -1
+    server: i32 = -1
+    from: u64 = 0
+    back: u64 = 0
+    mark: u64 = 0
+    count: u64 = 0
+    sent: u64 = 0
+    returned: u64 = 0
+    queued: u64 = NEVER
+    waiting: bool = false
+    quiet: bool = false
+    body: u16 = 0
+    model: Model = Model {}
+}
+
+struct Runs {
+    pairs: Vec<Run> = []
+    input: std.bytes.Bytes = std.bytes.Bytes.zeroed(HEAD_READ)
+    output: std.bytes.Bytes = std.bytes.Bytes.with_capacity(READ_SIZE)
+    date: DateText = DateText {}
+}
+
+fn Wire.available(w: Wire) -> bool {
+    w.watched == READ && w.tls == 0 && !w.finish && !w.nagged && w.waiting() == 0 && !w.held
+}
+
+/// Only the two patterns learned on this connection can establish a run.
+/// Their bytes stay with the owner. Each answer brings its own body.
+fn Session.run(s: Session, queued: u64) -> Option<Run> {
+    if !(s.phase is .Head) || s.stopping || !s.is_settled() || !s.client.available() || !s.server.available() ||
+        s.has_parked() || s.work[0].unsent != 0 || s.work[0].pattern is .None { return .None }
+    let .Some(kept) = s.work[0].request else { return .None }
+    if !(kept.view().framing is .Empty) { return .None }
+    let .Some(req) = s.work[0].pattern else { return .None }
+    let .Some(rep) = s.work[0].seen else { return .None }
+    if rep.view().to_head != kept.view().head.method_is("HEAD") { return .None }
+    let body: u64 = match rep.view().framing {
+        .Length(n) => if n == 0 || n > HEAD_READ { return .None } else { n },
+        .Empty => 0,
+        _ => return .None,
+    }
+    if rep.view().pattern.went.len() > HEAD_READ { return .None }
+    if rep.view().pattern.came.len() + body > HEAD_READ || req.view().went.len() > HEAD_READ { return .None }
+    let .Some(model) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end) else { return .None }
+    .Some(Run {
+        client: s.client.fd, server: s.server.fd, from: s.client.serial, back: s.server.serial, mark: s.mark
+        body: body.to_u16(), queued, model
+    })
+}
+
+fn Lane.resume(mut l: Lane, i: u64) {
+    if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return }
+    l.slots[i].queued = l.runs.pairs[i].queued
+    l.slots[i].session.restore(l.runs.pairs[i])
+    l.runs.pairs[i].client = -1
+}
+
+fn Session.restore(mut s: Session, r: Run) {
+    s.mark = r.mark
+    s.work[0].served += r.count
+    s.client.passed += r.returned
+    s.server.passed += r.sent
+    if r.count > 0 { s.work[0].answer_patience = MOST_MISSES }
+    if r.waiting {
+        s.joined = false
+        s.repeat_exchange(r.mark)
+    }
+}
+
+@derive(Copy)
+enum Step {
+    Ordinary
+    Sent
+    Input(u64)
+    Failed
+    Tail(u64, bool)
+}
+
+const POLLPRI: i16 = 2
+const POLLRDHUP: i16 = 0x2000
+
+fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, mut date: DateText)
+    -> Step needs { std.sys.Clock, Sockets } {
+    if serial != (if r.waiting { r.back } else { r.from }) { return .Ordinary }
+    let got = try Sockets.recv(if r.waiting { r.server } else { r.client }, mut input.slice_mut(0, HEAD_READ), 0)
+    let n = match got {
+        .Ok(0) => return .Input(0),
+        .Ok(n) => n.to_u64(),
+        .Err(e) => return if e.code == EAGAIN { .Ordinary } else { .Failed },
+    }
+    out.clear()
+    if r.waiting {
+        let head = r.model.fit(true, input.view_range(0, n), mut out)
+        if head == 0 || n != head + r.body.to_u64() { return .Input(n) }
+        let offset = r.model.date.to_u64()
+        if offset > 0 {
+            date.turn_to(std.sys.Clock.wall())
+            out.copy_from_str(out.len() - offset, date.text, 0, date.text.len())
+        }
+        out.push_bytes(input.view_range(head, n))
+    } else {
+        if r.model.fit(false, input.view_range(0, n), mut out) != n { return .Input(n) }
+        if !std.mem.replace(mut r.quiet, false) {
+            let one = Polled { fd: r.server, wants: POLLIN | POLLPRI | POLLRDHUP }
+            if (Sockets.poll(mut one, 1, 0) ?? -1) != 0 { return .Input(n) }
+        }
+    }
+    let result = try Sockets.send(if r.waiting { r.client } else { r.server }, out.view_of(), 0)
+    if r.waiting {
+        r.count += 1
+        r.returned += out.len()
+    } else { r.sent += out.len() }
+    r.waiting = !r.waiting
+    r.mark = now
+    match result {
+        .Ok(sent) => if sent.to_u64() == out.len() { .Sent } else { .Tail(sent.to_u64(), false) },
+        .Err(e) => .Tail(0, e.code != EAGAIN),
+    }
+}
+
+fn Lane.try_run(mut l: Lane, hub: Hub, i: u64, serial: u64, ev: std.sys.PollEvent, now: u64) -> bool
+    needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
+    if i >= l.runs.pairs.len() || l.runs.pairs[i].client < 0 { return false }
+    if !ev.readable || ev.writable || ev.hangup || ev.error || hub.stopping.load(.SeqCst) {
+        l.resume(i)
+        return false
+    }
+    let reply = l.runs.pairs[i].waiting
+    let since = l.runs.pairs[i].mark
+    let step = l.runs.pairs[i].step(serial, now, mut l.runs.input, mut l.runs.output, mut l.runs.date)
+    if step is .Sent {
+        if reply { l.awake.reply(since, now) }
+        l.arm(hub, i)
+        return true
+    }
+    l.resume(i)
+    match step {
+        .Ordinary => return false,
+        .Sent => return true,
+        .Input(n) => {
+            if reply {
+                if n == 0 { l.slots[i].session.server.eof = true }
+                else {
+                    l.slots[i].session.server.rx.push_bytes(l.runs.input.view_range(0, n))
+                    l.slots[i].session.server.bulky = n == HEAD_READ
+                    l.slots[i].session.progress(now)
+                }
+            } else if n == 0 { l.slots[i].session.client.eof = true }
+            else {
+                l.slots[i].session.client.rx.push_bytes(l.runs.input.view_range(0, n))
+                l.slots[i].session.client.bulky = n == HEAD_READ
+            }
+        },
+        .Failed => {
+            if reply { l.slots[i].session.server.broken = true } else { l.slots[i].session.client.broken = true }
+        },
+        .Tail(sent, broken) => {
+            if reply { l.slots[i].session.client.keep_tail(l.runs.output, sent, broken) }
+            else {
+                l.slots[i].session.server.keep_tail(l.runs.output, sent, broken)
+                if broken { l.slots[i].session.server_write_failed() }
+            }
+        },
+    }
+    l.serve(hub, i, now)
+    true
+}
+
+fn Wire.keep_tail(mut w: Wire, out: std.bytes.Bytes, sent: u64, broken: bool) needs { std.os.Libc, std.sys.Net } {
+    w.passed -= out.len() - sent
+    if broken {
+        w.give_up()
+        w.last_words(0)
+    } else { w.tx.push_bytes(out.view_range(sent, out.len())) }
+}
+
+/// Only mark pairs which are idle before the group starts. A reply
+/// followed by a request in the same group still needs its own check.
+fn Runs.check_idle(mut runs: Runs, ready: Vec<std.sys.PollEvent>, first: u64) needs { Sockets } {
+    let last = std.num.min(first + 16, ready.len())
+    let batch = std.os.poll_batch(-1, 0)
+    let slots = [0u64; 16]
+    let n: u64 = 0
+    for k in first..last {
+        let ev = ready[k]
+        if ev.token.raw == LISTENER || ev.token.raw == WAKE { break }
+        let i = ev.token.raw & ((1 << SLOT_BITS) - 1)
+        if i >= runs.pairs.len() || runs.pairs[i].client < 0 || runs.pairs[i].waiting ||
+            ev.token.raw >> SLOT_BITS != runs.pairs[i].from || !ev.readable || ev.writable || ev.error || ev.hangup { continue }
+        slots[n] = i
+        batch.items[n] = std.os.PollFd { fd: runs.pairs[i].server, events: POLLIN | POLLPRI | POLLRDHUP, revents: 0 }
+        n += 1
+    }
+    if n < 2 { return }
+    if (Sockets.poll_group(mut batch, n, 0) ?? -1) < 0 { return }
+    for k in 0..n {
+        runs.pairs[slots[k]].quiet = batch.items[k].revents == 0
+    }
+}

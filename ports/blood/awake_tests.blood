@@ -1,0 +1,100 @@
+namespace proxy
+
+test "waiting covers both halves of an exchange and learns when the traffic changes" {
+    let a = Awake {}
+    for i in 0..200 {
+        assert a.opens(0)
+        a.observed(i % 2 == 0)
+    }
+    for _ in 0..60 { a.observed(false) }
+    assert a.score == 0
+    let probes: u64 = 0
+    for i in 0..112 {
+        if a.opens(0) {
+            assert i % 7 == 6
+            probes += 1
+            a.observed(true)
+        }
+    }
+    assert probes == 16 && a.opens(0)
+}
+
+test "a long step gives another task time before the next active wait" {
+    let a = Awake {}
+    assert !a.interrupted(100, 200)
+    assert a.interrupted(200, 40_200)
+    assert !a.opens(40_200 + LOOK - 1)
+    assert a.opens(40_200 + LOOK)
+}
+
+test "one active window ends at the next deadline and cannot renew itself" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Test, std.sys.Clock.Test } {
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 10_000 })
+        let l = Lane.new(0, std.sys.Poll.open()?)
+        l.live = 1
+        let ev = std.sys.epoll_event_of(2, 1)
+        let ready: Vec<std.sys.PollEvent> = [ev]
+        l.accept_at = std.sys.Clock.Test.reading() + 20_000
+        assert (try l.wait_ready(mut ready)).is_ok()
+        assert l.load.polling == 20_000 && l.awake.score == OPEN_AT
+        assert std.sys.test_poll_last_timeout(l.poller) is .Some(0)
+        l.accept_at = NEVER
+        ready.push(ev)
+        assert (try l.wait_ready(mut ready)).is_ok()
+        assert l.load.polling == 80_000 && l.awake.score == OPEN_AT - 3
+        assert std.sys.test_poll_last_timeout(l.poller) is .None
+        l.awake = Awake {}
+        let waits = std.sys.test_poll_waits(l.poller)
+        assert (try l.wait_ready(mut ready)).is_ok()
+        assert std.sys.test_poll_waits(l.poller) == waits + 1
+        ready.push(ev)
+        l.live = 0
+        assert (try l.wait_ready(mut ready)).is_ok()
+        assert std.sys.test_poll_waits(l.poller) == waits + 2
+        l.live = 1
+        ready.push(ev)
+        l.stopping = true
+        assert (try l.wait_ready(mut ready)).is_ok()
+        assert std.sys.test_poll_waits(l.poller) == waits + 3
+        l.end()
+    }
+}
+
+test "many other arrivals cannot keep waiting on for consistently late replies" {
+    let a = Awake {}
+    for i in 0..16 {
+        a.observed(true)
+        a.reply(i, i + 500_000)
+    }
+    assert !a.opens(600_000)
+    a.reply(600_000, 610_000)
+    assert a.opens(610_000 + LOOK)
+    for _ in 0..15 { a.reply(0, 2 * LOOK) }
+    assert a.opens(2 * LOOK)
+}
+
+test "the first bytes of a slow CONNECT reply let the loop sleep" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        for delay in [AWAKE_WINDOW, MS] {
+            let r = new_rig()?
+            r.go_back(.Head)
+            say(mut r.client, CONNECT_A)
+            r.go_on()
+            let far = r.without_tls()
+            r.l.slots[0].session.server_ready(r.hub.config, 0)
+            r.l.serve(r.hub, 0, 0)
+            assert read_wire(mut far)
+            r.l.awake.late = 15
+            say(mut far, "HTTP/1.1 200")
+            std.sys.Clock.Test.advance(std.time.Duration { ns: delay.to_i64() })
+            r.turn()
+            assert r.l.awake.opens(delay) == (delay == AWAKE_WINDOW)
+            let late = r.l.awake.late
+            say(mut far, " OK\r\n\r\n")
+            r.turn()
+            assert r.l.awake.late == late && r.l.slots[0].session.phase is .Tunnel
+            close_wire(far)
+            r.end()
+        }
+    }
+}

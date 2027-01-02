@@ -1,6 +1,6 @@
 # Running log of the Blood port
 
-Blood 0.0.28 since 30 December, 0.0.25 before. Newest entries last. The final report compares this log with the ones for Go and Rust.
+Blood 0.0.30 for the latest trials, 0.0.28 from 30 December and 0.0.25 before. Newest entries last. The final report compares this log with the ones for Go and Rust.
 
 ## C and FFI
 
@@ -2377,3 +2377,512 @@ Ideas that are not in the pool, so they are not built:
   numbers and the encrypted part change.
 - Read the clock once for a turn and take due times from a ring of ticks instead of a heap.
 - A wait of `std` that does not give its worker away when no other task can run. That is a change of Blood.
+
+## Ceiling experiment, 1 January 2027, compact runs
+
+The worker keeps the last checked patterns with their own connection. A small record in a
+second table holds the descriptors, serials, direction, time and counts. Each whole request
+and answer uses the ordinary pattern matcher. The worker checks every gap, supplies a new
+Date where needed and copies the body that came with this answer. On a partial transfer,
+a change of shape, another event, a timeout or shutdown, the ordinary session takes over
+with the time, byte counts and outstanding request in the record. The original slot and its
+place remain live throughout. No connection borrows another one's head or token.
+
+STD-I3 protects the next exchange from a stale server connection. On a plain socket the loop
+asks poll with zero timeout just before sending. It asks for readable, priority and read-end
+events. Errors and hang-ups count too. Any event or uncertainty hands the request to the
+ordinary path with its fresh check. This path uses no TLS socket and does not change the
+receive low-water mark. The test `the compact loop checks the server again before each request`
+failed when the loop ignored the readiness result, and passed with the check restored.
+
+This is a scouting build. Compare 64 and 512 clients, changing fields and S7. The test for
+a quiet client brings the session up to date before inspecting its count. The new split-answer
+test checks both deadlines and a return from a run with changing paths and bodies.
+
+## Ceiling experiment, 1 January 2027, a separate path for plain tunnels
+
+When the request starts a plain upstream CONNECT in the worker, ask whether the handshake
+has already finished. Only an unambiguous writable event within the setup limit can enter
+the normal connected path here. An unfinished dial or any doubt takes the usual route.
+The server must still agree before the client sees success.
+
+Once a plain tunnel is open, a worker can lend the same buffer to either direction across
+all its tunnels. It reads into that buffer and sends straight away. It keeps the byte and
+load counts in the original slot, moves the idle clock on progress and leaves the watches
+in place. A partial write leaves just the unsent tail with the destination. A full read
+moves the next turn to the pipe engine. The ordinary loop still handles ends, errors,
+back-pressure, TLS and final accounting.
+
+This is a scouting build. Compare new tunnels per second, the tail at several rates and
+bulk transfer on one and two cores. The listener still uses the normal acknowledgement policy.
+
+## Ceiling experiment, 1 January 2027, compact runs and plain tunnels
+
+The same worker now serves both paths. Each checked head stays in the work of its
+own connection. The slot number selects both that work and its pair of sockets.
+Each read uses only the bytes just received. Clear the output before fitting the
+head, take the body from this read and put any unsent tail on the destination.
+The tunnel buffer is separate.
+
+The test with two compact clients changes the path and body on each exchange.
+One client returns to the ordinary session for a new field while the other keeps
+its compact run. The test failed separately with a wrong choice of pattern and
+with a substituted body. It passed again when each change was undone.
+
+## Ceiling experiment, 1 January 2027, one compilation unit
+
+Give the linker the whole Blood program with `--lto full`. Use the same flag
+both times when collecting the profile and building the proxy. The loads
+and the checks are those of the combined design. The ordinary profile loses
+counts when the compiler changes the boundaries of functions.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```
+
+## Ceiling experiment, 1 January 2027, both patterns together
+
+A run keeps the fixed spans of its own two heads together. Each piece
+holds the offset and lengths of the input, its common prefix with the
+output and the rest of the output. Compare the entire fixed input
+before using its prefix. Take the rest from the saved bytes. Apply
+the ordinary path or field check to the gap that follows. Write the
+current Date at its offset from the end. Send nothing on a mismatch.
+The ordinary session then gets the same input as before.
+
+No connection reads another's data. The ordinary patterns stay in the
+session. The extra space requested per run is at most 40 KiB of bytes,
+ten pieces and their bookkeeping. Large rewritten heads can stay in
+the ordinary session.
+
+The comparison with the ordinary parser has 5,000 trials. When both
+patterns exist it also checks the length and output against the new
+representation. Another test cuts the input at each byte. Using the
+wrong rule for a gap failed that test. The test with two clients still
+checks the bytes on both sides.
+
+Build as for whole. The profile uses the same six loads with full LTO.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```
+
+## 1 January 2027, combine the changes from the third race
+
+Blend starts with whole. Models and ledger are separate commits
+so either part can change without changing the others. Keep the
+check of the idle socket just before the write.
+
+| Part | Job | Cost to check |
+| --- | --- | --- |
+| Models | Keep both learned patterns together per connection | Extra space and work to enter a run |
+| Ledger | Format one complete line per tunnel. Write lines together at the end of the turn | Shorter turns can make the groups smaller |
+| Room | Limit the first part of a long response until the client acknowledges it | A slow reader can hold a pipe |
+| Awake | Wait actively for up to 60 µs while the worker is catching events | CPU at light load and a wider spread when only some requests benefit |
+| Greedy | Accept up to 64 clients per turn and offer every second eligible client to the next worker | Waiting for the last accept and a second worker to wake |
+
+Finish the log before the next wait, including a wait for a
+handover when abandoning a worker. Even at shutdown an accepted
+client keeps its original start time and place. The tests cover
+handover during shutdown, a failed poller and both limits on
+admission. They also check the output of the log, per-connection
+patterns and pacing with outstanding bytes in a pipe.
+
+The worker still learns from replies to repeated HTTP requests.
+Busy polling does not count towards the load used to move tunnels.
+The first response bytes after a CONNECT now give a sample too.
+Take the session's last progress time before the read advances it.
+Only count a response once, even if its head arrives in pieces.
+After sixteen replies in a row take more than 300 µs each, stop
+active polling for 10 ms. Further slow replies renew the pause.
+A fast reply clears the count. During the pause the worker still
+handles requests and deadlines in the ordinary way.
+
+The test with a split CONNECT reply failed on the combination
+without the extra sample. The first piece now stops active waits
+after a run of slow replies. Its tail cannot undo that decision.
+With one worker and 1 ms round trips the time spent polling in
+two seconds at 600 tunnels/s fell from 56 to 0.37 ms. At 3,000/s
+it fell from 238 to 0.36 ms. The two measurements use counters
+in private builds. Without delay the windows still opened at
+both rates. See the comparison branch for the release figures.
+
+Build as for whole with a fresh profile of all six loads.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.28 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/blend"
+```
+
+### A dense array of active requests
+
+`dense` starts with models. In each worker, a slot number indexes
+one 704-byte row. Grow the array only when a repeated exchange can
+use it. Keep the two serials, descriptors, counters and timer in
+the first line. The rest holds the direction, body length, layout
+of the two patterns and up to 544 bytes. A larger pair stays in
+the session. The matching rules and the check on reuse stay the same.
+
+While the row is active it owns the queued time. Copy it back on
+leaving. An earlier timeout can still replace the wake. Check the
+active row before the session when taking a timer from the heap.
+The new tests cover both sides of the size limit and a wake that
+comes due while waiting for a request, moves earlier on the request
+and goes back to the session before the answer.
+
+### Write complete tunnel lines from the worker buffer
+
+`quill` starts with `ledger`. Write the newline into the worker's buffer.
+Pass whole records to the standard error stream as bytes. Reuse the
+buffer after an ordinary batch. Throw it away after an oversized line.
+Startup must succeed in ignoring SIGPIPE before any worker runs.
+Other messages still use the standard guarded line writer.
+
+A pipe with no reader must not stop forwarding. Each tunnel must still
+have one record with the final counts. Keep each write within the Linux
+pipe limit unless a single record exceeds it. As with ledger, a crash
+can lose up to one unfinished batch per worker. Debug records go out at
+once. On a poller failure flush before waiting for a worker to hand
+over its remaining tunnels. The poller failure test found a record
+still in memory before that change. It now checks the output too.
+
+The earlier race found no clear gain from the mask alone. Compare with
+ledger to measure the combined cost of the mask, allocation and copy.
+
+### One more turn after EOF
+
+`hush` starts with quill. A plain socket at EOF often gets another
+read event in the batch that also ends its peer. If there is no
+writing to do, mark the first repeat and leave the level watch
+alone. A second repeat changes the watch to report changes only.
+This costs one extra wake if the other direction stays open. It
+can save a change of watch when both ends finish together.
+
+Only a read of zero ends the direction. An error or a writable
+event still goes through the full loop. No repeat extends the idle
+time. The existing serial check comes first and the marker belongs
+to the wire. A worker that takes over sets a fresh watch.
+
+The new test failed on quill at the first repeat. It checks both
+ends finishing and a late reply after one end finishes. In the
+latter case the poller must fall quiet before the reply.
+
+## 1 January 2027, combine dense storage and hush
+
+The fourth laptop race could not separate dense, shapes and
+pages. The last two both add work to dense. Use dense alone.
+Use the worker buffer for the log. Defer a change to the watch
+on a finished tunnel end for one turn as in hush. Keep the
+other parts of blend, including the individual socket check.
+
+The spare pipes on blend can rise in successive quiet periods.
+Each worker lends at most 64 pipes and saves at most eight
+empty ones. On the first turn that ends with no clients,
+return all the spares to the system. This releases their
+descriptors even if the worker has no more work. It may have
+to open a pipe again for the next large transfer. In the bulk
+transfer test one spare remained after the last client left
+before the change. Now there are none. While the other half
+of the tunnel is still open the spare is still available.
+
+A server closing without any answer gives one 502 with
+`connection_terminated`. Closing Blood instead gave the token
+for a malformed response on an orderly end to an ordinary
+request. The new test failed on that token. Keep the existing
+classification for a partial HTTP answer and for CONNECT.
+Do not send a request again when the answer is lost.
+
+## 1 January 2027: Blood 0.0.30
+
+Read: the release notes, `UPGRADE.md` and `api-diff.txt` of 0.0.29 and 0.0.30, the migration rules, and the skill and
+guide of 0.0.30 against those of 0.0.28. `blood rewrite` changed the line `toolchain:` and nothing else. Five of its
+notes fired, and the table names them.
+
+### What touches this port
+
+| Change | What it asks | What was done |
+| --- | --- | --- |
+| The lowest pin is 0.0.30 | A new `toolchain:` and a new lock | Both. An older tree needs `BLOOD_TOOLCHAIN=0.0.28` from now on |
+| `std.os.from_raw` needs `std.os.Libc` (note) | The service in `needs` | Named in every function on the way, 190 lines in 13 files. No code runs differently |
+| `std.sys.Poller` is move-only (note) | `move` | One test helper took two pollers out of a tuple pattern, and that copied them |
+| `Uring.pop_cqe` closes an accepted socket that nobody claimed (note) | `take_accepted_fd` | Only the `ring` prototype accepts that way. The compiler says nothing. It answered 0 of 20 connections, and 20 after the repair |
+| `std.ffi.CStr` is bound to its scope (note) | Uses inside the `provide` of the arena | Ours are |
+| `Tty.prompt_no_echo` gives other layers a virtual descriptor (note) | The layers of the system | The program has them |
+| To rebind a lent local while a borrow of it lives is refused | A new name | No such place, so no such fault before |
+| Other formats of store and cache | A new store, a new profile | Both |
+
+Nothing else in the two releases helps the proxy. `Ffi.links` would say the same as our `common:`, which is still
+accepted. `std.Log.Sim` is for `std.Log`, and our log is our own.
+
+### Two compilers, one source
+
+Both programs have the code of this move, and each has a fresh profile from its own compiler. Counted with
+`callgrind`, for the program alone: 64 connections, 2,000 requests a second in S1 and 150 tunnels a second in S2. The
+middle of three runs. The misses are simulated, for 32 KiB with 8 ways.
+
+| | Closing proxy, 0.0.28 | 0.0.30 | `whole`, 0.0.28 | 0.0.30 |
+| --- | ---: | ---: | ---: | ---: |
+| Instructions, S1max | 6,771 | 6,276 | 1,249 | 1,119 |
+| Instructions, S1 | 9,049 | 8,576 | 2,893 | 2,539 |
+| Instructions, S2 | 90,535 | 88,181 | 71,522 | 69,126 |
+| Instruction misses, S1max | 2 | 3 | 0 | 0 |
+| Instruction misses, S1 | 42 | 57 | 0 | 0 |
+| Instruction misses, S2 | 2,077 | 2,209 | 1,968 | 1,947 |
+| Release program, bytes | 1,140,344 | 1,110,368 | 1,186,440 | 1,186,656 |
+| Release build, empty store | 7.8 to 8.7 s | 7.8 to 8.5 s | 16.5 to 17.9 s | 18.0 to 19.1 s |
+| Program for development, bytes | 3,105,960 | 2,878,960 | | |
+| Build for development, empty store | 4.9 to 6.6 s | 5.2 to 5.4 s | | |
+
+- 0.0.30 runs 3 to 12 % fewer instructions.
+- The closing proxy misses more often in S1 and S2. Each column has one profile only. The raced 0.0.28 program of the
+  closing round, with an older profile, had 33 misses in S1 and 2,151 in S2. So 57 and 2,209 are above both, in S2 by 3 %. `whole` does not miss more.
+- Another build ran beside the first round of build times. The later rounds agree with it.
+- One function of 0.0.30 has no valid profile, `Poller.waker`. It runs at the start only.
+
+These are counts. The race decides.
+
+### The lab
+
+0.0.30 is the default. The entries for `blood@0.0.28` and `blood@0.0.25` stay, and `lab check` passes with the first. The lock of a tree belongs to one version,
+because it names the release of `verify`. So the other compiler builds a tree only with its own lock.
+
+## Blend2 on Blood 0.0.30
+
+Merge the move above into blend2 on its own branch. Keep
+the split ownership of the two test pollers. Carry the
+service for raw descriptors through the new admission and
+stream paths, the repeated exchanges and the clock tests.
+Keep the change that claims accepted sockets in the ring
+relay. The proxy uses the ordinary poller.
+
+The six loads each supplied one run for the new profile.
+The compiler reported no stale functions. A second release
+build with the profile in the tree matched byte for byte.
+The 0.0.28 branches keep their original compiler and lock.
+
+## 1 January 2027, check idle servers together
+
+On this branch the worker looks ahead at up to sixteen events
+from a single wait. It collects the idle servers of repeated
+plain requests. No session changes owner. No result transfers
+to another connection. Poll the servers together with zero
+timeout if there are at least two. Mark each quiet pair for
+one use. Deal with the events in their original order.
+
+A quiet result only saves the individual poll after a complete
+request fits its pattern. The send spends the mark. On any
+other path the worker leaves the run and its mark behind.
+A pair still awaiting a reply at the start of the group has
+no mark. An unsuccessful group check falls back to individual
+polls. The ordinary session, including TLS, is unchanged.
+
+This checks the sockets after the wait, even for a full batch.
+A close can still arrive between the check and the write.
+The test covers a close on each side of the check and a
+seventeenth client outside the group. Marking all the sockets
+quiet made the first assertion about the closed socket fail.
+When the server closes later the client gets one 502 and
+can make a new request. The proxy does not replay the old one.
+
+## 1 January 2027, learn the gaps separately
+
+A worker that catches every reply can spend another full
+window after each reply looking for an idle client. The
+first success used to pay for the second wait.
+
+Give each repeated exchange a prediction for the next
+answer. Start optimistic. After three successive gaps over
+60 µs on that connection, stop predicting a quick answer.
+One short gap restores the prediction. Use the timestamps
+already taken for the request and its answer.
+
+Count a prediction only after the complete request goes
+out. Withdraw it on the reply or when the ordinary session
+takes over. A partial write can change which end the pair
+expects before it leaves. Keep the prediction separate
+from that state. Close and handover go through the same
+return to the ordinary session.
+
+Learn one score while any such answer is due and one when
+none is due. This still lets a different connection make
+the wait worthwhile. Keep the sample every seventh gap,
+the deadline, pause after interruption and 60 µs bound.
+A prediction changes only how the worker waits.
+
+With one score the test for alternating quick answers and
+long gaps kept waiting after the answers. Without the
+count the test for a late server failed on the first
+prediction. A third test covers two answers due together,
+a close and a worker leaving.
+
+## 1 January 2027, first read on both workers
+
+Keep the admission limit and handover from blend2. Use the
+first read from spring after a worker takes the client.
+The receiver checks its deadline first. A moved tunnel,
+a queued client and a worker already stopping still take
+the ordinary path. No new state travels with a client.
+
+The test sends a prefix to two clients before the accept.
+Each worker must read its own prefix and keep the watch for
+the rest. Without the first read the local worker had zero
+of the three bytes. Both workers now take three bytes and
+read the remaining five at the next event.
+
+Stop a group of idle checks at a listener or worker wake.
+Either event can bring a batch of first reads. Clients after
+that work use their own check or join the next group. With
+the old rule the test found a quiet mark beyond the listener.
+It now checks both kinds of event.
+
+## 1 January 2027, post the group before local work
+
+On a shared listener the first read could start many local
+requests before the other worker got its group. Leave the
+local sockets on their read watches until the next turn.
+The receiver can read straight away. A worker alone still
+reads at the accept. This needs no list of clients to resume.
+
+With the previous rule the test found three bytes on the
+accepting worker before the next turn. It now finds none.
+Both workers have all eight bytes after the second write.
+A separate test keeps the early read on a sole worker.
+
+Give 17 waiting clients one more turn without a worker
+wake. Check the marks on both sides of a listener or wake
+inside the group. In a separate trace of the test the turn
+used one poll of 16 sockets. Removing the call in dispatch
+removed this poll. The individual checks still let the
+functional test pass.
+
+## 1 January 2027, sleep with no clients
+
+The last close on a worker can leave the wait score high
+when only the listener and mail remain. Block straight away
+if the worker has no clients. Keep the next timer, the
+listener and the wake handle. Keep both scores for the
+next client. Misses after the last close no longer lower
+the score. A worker with clients can therefore spend longer
+looking for work after a quiet spell.
+
+The test gives the worker a previous event but no clients.
+On the candidate the poll count rose by seven. It now rises
+by one. The same test checks the bound with a live client,
+an empty event list and shutdown.
+
+## 2 January 2027, upstream probes in Cache
+
+Keep the first probe after the chosen period of silence on
+both sides. Leave the client, direct connections, HTTP and
+TLS alone. For a plain upstream CONNECT with a setup limit
+and a probe period of at least ten seconds, use the first
+setup wake if it comes within two seconds. Bring it forward
+if it has yet to go on the heap. If a later wake is already
+on the heap, set the options at once.
+
+The worker still sleeps until the earliest entry. Opening
+the tunnel cancels the setup limit but leaves its wake in
+place. At the wake check the socket before setting options.
+This also covers a server still deciding on CONNECT. Check
+before handing a tunnel to another worker as the wake stays
+behind. A cut has at most five seconds left to drain.
+
+The test with no idle limit failed with the call at the wake
+removed. It saw keep-alive off. It also checks the period,
+interval and next deadline. In a separate live run set the
+setup limit to 1.8 s. At 350 ms only the client side had
+the timer. At 2.4 s both had about 27 s left. The two peers
+each counted one more incoming segment between 29.3 and
+31.8 s of silence. The same check with the ordinary setup
+limit found both timers on at 350 ms.
+
+Choose the wake when first putting setup on the heap,
+including while waiting for a token or a dial. Waiting
+until the dial had finished missed most short tunnels
+with a network delay. The new token case found a wait of
+60 s with the old rule and 2 s with this one. The handover
+test found probes off when we removed the check before
+the move. It now finds the period set to 30 s.
+
+Repeat the silent tunnel check with this change. With
+both setup limits the upstream timer was off at 350 ms.
+The worker made one check and three settings on that
+socket. At 2.4 s both timers had about 27 s left. Both
+peers saw the first probe as before.
+
+## 2 January 2027, socket reads and spare buffers in Cache
+
+Use recv with zero flags on the plain relay and repeated
+HTTP requests. Keep read for pipes. Ask LLVM for the next
+row and the beginning of its stored head, after checking
+the batch and table bounds. Blood 0.0.30 builds this in
+development mode, ordinary tests, profile generation and
+full LTO with the profile. The last build emits two
+prefetch instructions. The reply may start on a later
+line. A group check may already have read the row.
+
+Lend a spare to the first write once the dial succeeds.
+The test sees the request in the borrowed buffer and gets
+it back empty after the write. Write the token and the
+tunnel timestamp between the fixed parts of their lines.
+The receive path, probes, prefetch and write changes each
+have a separate count against the candidate in CEILING.md
+on the comparison branch.
+
+## 2 January 2027, the combined worker for judging
+
+Use Blood 0.0.30. The entries for Rest and Cache above
+describe their separate trials. Here a worker with no
+clients sleeps. Keep one wait score per worker. Drop
+the prediction for each short exchange and the prefetch
+of the next row. Keep recv, the later upstream probes
+and the spare write buffer.
+
+### Giving the other worker a share
+
+Use the notice already kept for moving a busy tunnel.
+Look once at the start of a batch. If a delivery is
+outstanding or the next worker was busy in the last
+30 ms, take at most eight clients and try their first
+reads here. A worker records activity after spending at
+least a quarter of the sample on work, excluding active
+polls. Reserving it for a tunnel also marks it busy.
+
+Otherwise take up to 64 and offer every other new client
+to that worker before trying local reads. A lightly
+loaded peer can still get a delivery. A single worker
+keeps the previous limit of 64 and reads straight away.
+Each client still needs a place before the accept. A
+delivery keeps its places until the receiver takes over.
+
+The busy test checks the first eight reads and the return
+to sharing when the notice expires. A second test leaves
+one client in the post. With the check on outstanding
+deliveries removed it found 16 more local clients instead
+of eight. Both tests pass with the check in place.
+
+### A large answer on a connection that stays open
+
+A client that reads slowly must leave space for other
+clients. Start at 64 KiB. While holding the upstream
+receive buffer, raise it to 288 KiB if smaller. A lock
+that the kernel refuses leaves the buffer alone. Release
+the lock as before. This leaves TCP room to grow again.
+The socket test found 32 KiB before the change. It also
+checks release and a buffer already larger than the floor.
+
+The last part of a fast answer can still be on its way
+when the worker finishes the answer. Save the unfinished
+step size with the existing byte mark and time. Clear the
+active limit as before. At the start of the next large
+answer use the ordinary check on the client's send queue.
+Allow the step to finish only if the byte mark has been
+reached within 100 ms. A short answer in between, an
+exemption from pacing or a late sample loses that chance.
+No extra queue check is needed. The upper bound stays
+at 512 KiB. Do not advance on an ended answer for which
+the worker did not sample the queue.
+
+The test for late acknowledgements used to get 64 KiB
+for a client that had already taken enough for 128 KiB.
+It now gets 128 KiB. It still gets 64 KiB when the bytes
+are queued or the sample is old.

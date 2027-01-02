@@ -71,18 +71,18 @@ pub struct Wire {
     pub read_waits: u8 = 0
     pub write_waits: u8 = 0
     pub bulky: bool = false
-    /// The receive buffer in the kernel stays as it is.
+    /// TCP may resume automatic buffer growth when this hold ends.
     held: bool = false
     /// The proxy waited for this server, so its buffer may grow until the client is slow again.
     let_go: bool = false
-    /// Bytes in the kernel that go out after `tx`. Nothing may be added to `tx`
-    /// before they are gone. Only a tunnel keeps some from one event to the next.
+    /// A tunnel or a paced download may keep pipe bytes across turns.
+    /// New bytes in `tx` would overtake them.
     pub piped: u64 = 0
     pub pipe: Option<Pipe> = .None
     stuck_since: u64 = NEVER
 }
 
-/// Carries bytes from one socket to another inside the kernel.
+/// The order of these descriptors is part of the pipe2 ABI.
 @repr(C) @derive(Copy)
 pub struct Pipe { pub out: i32, pub into: i32 }
 
@@ -191,6 +191,7 @@ pub struct Work {
     pending: u64 = 0
     generation: u64 = 0
     room: u64 = 0
+    previous_room: u64 = 0
     paced_at: u64 = NEVER
     paced_from: u64 = 0
     unsent: u32 = 0
@@ -377,11 +378,33 @@ fn Session.client_may_send(s: Session) -> bool {
     s.client.nagged || !s.client.rx.is_empty() || !s.work[0].upload.done
 }
 
+/// Until the first response byte goes out, the proxy may have to replace
+/// the answer. At the end, new output must stay behind any unsent bytes.
+fn Session.keeps_pipe(s: Session) -> bool {
+    s.client.piped > 0 && s.client.tx.is_empty() && s.is_paced() &&
+        s.client.passed > s.work[0].final_start && s.plain_down() > 0
+}
+
 fn Session.client_has_room(s: Session) -> bool {
     s.client.has_room() && (!s.is_paced() || s.client.waiting() < s.work[0].room)
 }
 
 fn Session.most_unsent(s: Session) -> u32 { if s.is_paced() { s.work[0].room.to_u32() } else { 0 } }
+
+/// Until a client has sent enough to grow its room there is no need to ask the kernel.
+fn Session.tracks_client(s: Session) -> bool {
+    if !(s.phase is .Exchange) || !s.answered || s.work[0].download.done { return false }
+    let room = s.work[0].room
+    if room == 0 { return s.starts_paced() }
+    room < MOST_HELD && s.client.passed >= s.work[0].paced_from + room
+}
+
+fn Session.starts_paced(s: Session) -> bool {
+    if s.work.is_empty() || !(s.phase is .Exchange) || !s.answered || s.work[0].unbound ||
+        s.client_may_send() || s.work[0].download.done { return false }
+    s.work[0].download.plain_run() >= HEAD_READ ||
+        s.client.passed >= s.work[0].final_start + HEAD_READ
+}
 
 pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
     if s.work.is_empty() || s.work[0].unsent == s.most_unsent() { return .None }
@@ -389,8 +412,8 @@ pub fn Session.new_unsent(mut s: Session) -> Option<u32> {
     .Some(s.work[0].unsent)
 }
 
-/// Whether the kernel may give the server more room to send than it has. A client that takes little
-/// would fill that room for nothing.
+/// A slow reader can fill every extra byte TCP grants the server.
+/// The first pacing step gives us time to measure the reader.
 fn Session.holds_server(s: Session) -> bool {
     s.is_paced() && s.work[0].room == FIRST_ROOM && s.server.is_open() &&
         (!s.server.let_go || !s.client_has_room())
@@ -407,30 +430,40 @@ pub fn Session.new_hold(mut s: Session) -> Option<bool> {
     .Some(holds)
 }
 
-/// A server that lets the proxy wait is far away or slow, and needs all the room it can get.
+/// A slow upstream may need a larger window to fill the path.
 pub fn Session.server_sent(mut s: Session, now: u64) {
     if !s.server.held { return }
     if s.work[0].waits_from != NEVER && now - s.work[0].waits_from >= LONG_WAIT { s.server.let_go = true }
     s.work[0].waits_from = NEVER
 }
 
-fn Session.pace(mut s: Session, now: u64) {
+fn Session.pace(mut s: Session, now: u64, unacked: u64) {
     if s.server.held && s.work[0].waits_from == NEVER && s.reads_server() { s.work[0].waits_from = now }
     if !(s.phase is .Exchange) || !s.answered || s.work[0].unbound || s.client_may_send() { return }
-    if s.work[0].paced_at == NEVER {
-        if s.work[0].room == 0 {
-            if s.work[0].download.done || s.client.passed < s.work[0].final_start + HEAD_READ { return }
+    if s.work[0].download.done { return }
+    let taken = s.client.passed - std.num.min(s.client.passed, unacked)
+    if s.work[0].room == 0 {
+        if !s.starts_paced() { return }
+        // The last bytes can still be in flight when an answer ends.
+        let previous = s.work[0].previous_room
+        if previous > 0 && now < s.work[0].paced_at + TENTH && taken >= s.work[0].paced_from + previous {
+            s.work[0].room = previous
+        } else {
             s.work[0].room = FIRST_ROOM
+            s.work[0].paced_at = NEVER
         }
+    }
+    if s.work[0].paced_at == NEVER {
         s.work[0].paced_at = now
-        s.work[0].paced_from = s.client.passed + s.work[0].room
+        s.work[0].paced_from = taken + s.work[0].room
         return
     }
     let room = s.work[0].room
-    if s.client.passed < s.work[0].paced_from + room { return }
+
+    if taken < s.work[0].paced_from + room { return }
     let took = now - s.work[0].paced_at
     s.work[0].paced_at = now
-    s.work[0].paced_from = s.client.passed
+    s.work[0].paced_from = taken
     if took < TENTH && room < MOST_HELD {
         s.work[0].room = room * 2
         s.work[0].paced_from += room
@@ -559,14 +592,14 @@ pub fn Session.progress(mut s: Session, now: u64) {
 struct Look { mark: u64 = NEVER, left: u64 = 0 }
 
 @derive(Copy)
-pub struct Taken { pub server: bool, pub client: bool }
+pub struct Taken { pub server: bool, pub client: bool, pub unacked: u64 = 0 }
 
 pub fn Session.wrote(mut s: Session, taken: Taken, now: u64) {
     let refused = s.phase is .Exchange && s.work[0].upload.stopped && !s.server.write_failed
     let heard = taken.client && s.phase is .Tunnel && s.client.passed > s.before_tunnel
     if (taken.server && !refused) || heard { s.progress(now) }
     if taken.client && s.phase is .Closing { s.mark = now }
-    s.pace(now)
+    s.pace(now, taken.unacked)
     s.note_stall(taken.client, now)
     if s.phase is .Exchange && s.is_connect() {
         s.client.note_write(taken.client, now)
@@ -702,7 +735,8 @@ fn Session.next_request(mut s: Session, now: u64) {
     s.interim = false
     s.work[0].retry_at = 0
     s.work[0].served += 1
-    s.work[0].paced_at = NEVER
+    s.work[0].previous_room = if s.work[0].paced_at != NEVER && s.work[0].room < MOST_HELD && !s.work[0].unbound { s.work[0].room } else { 0 }
+    if s.work[0].previous_room == 0 { s.work[0].paced_at = NEVER }
     s.work[0].client_look = Look {}
     s.work[0].unbound = false
     if s.work[0].room < MOST_HELD { s.work[0].room = 0 }
@@ -1157,7 +1191,7 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
             }
             let cause = s.server.tls_failure
             if s.server.broken || (s.server.eof && s.server.write_failed) { return s.bad_response(cause, "connection lost", cfg, now) }
-            if s.server.eof { return s.bad_response(if s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
+            if s.server.eof { return s.bad_response(if n == 0 || s.is_connect() { .ConnectionTerminated } else { .UnparseableResponse }, "unexpected EOF", cfg, now) }
             return .Wait
         },
     }
@@ -1190,7 +1224,9 @@ fn Session.read_answer(mut s: Session, cfg: Config, stopping: bool, now: u64) ->
         },
         .Tunnel => {
             write_tunnel_open(head, cfg.pseudonym, std.sys.Clock.wall(), mut s.client.tx)
-            Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+            if Log.enabled(.Debug) {
+                Log.event(.Debug, "CONNECT tunnel established", [attr("client_addr", s.peer), attr("upstream_addr", cfg.upstream)])
+            }
             s.commit(now)
             return .Again
         },

@@ -50,6 +50,7 @@ fn serve_one(mut s: Session, cfg: Config, request: [u8], answer: [u8], twist: Tw
 
 /// Whether both sessions send the same bytes in both directions.
 fn Twins.agree(mut t: Twins, cfg: Config, request: [u8], answer: [u8], twist: Twist = .None) -> bool needs { Log, std.sys.Random, std.sys.Clock } {
+    if !same_model(t.quick.work[0], request, answer) { return false }
     let (asked, told) = (t.quick.work[0].pattern is .Some(_), t.quick.work[0].seen is .Some(_))
     let a = serve_one(mut t.quick, cfg, request, answer, twist)
     let b = serve_one(mut t.slow, cfg, request, answer, twist)
@@ -332,5 +333,47 @@ test "a field with a rule, without a value or written anew never becomes a gap" 
     while rule != 0 {
         assert !Field { name, value, known: rule, sent: 30 }.may_change()
         rule = rule.checked_mul(2) ?? 0
+    }
+}
+
+fn same_fit(p: HeadPattern, m: Model, reply: bool, input: [u8]) -> bool {
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let n = p.fit(input, mut a)
+    n == m.fit(reply, input, mut b) && (n == 0 || a.view_of().eq(b.view_of()))
+}
+
+fn same_model(w: Work, request: [u8], answer: [u8]) -> bool {
+    let .Some(req) = w.pattern else { return true }
+    let .Some(rep) = w.seen else { return true }
+    let .Some(m) = Model.of(req.view(), rep.view().pattern, rep.view().date_from_end) else { return true }
+    same_fit(req.view(), m, false, request) && same_fit(rep.view().pattern, m, true, answer)
+}
+
+test "packed spans accept and rewrite the same heads at every split" {
+    let p = small_pattern()
+    let answer = HeadPattern {
+        came: std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n"))
+        went: std.bytes.Bytes.from_vec(std.bytes.of_str("HTTP/1.1 200 OK\r\nVia: b\r\n\r\n")), gaps: []
+    }
+    let .Some(m) = Model.of(p, answer, 0) else { assert false; return }
+    for path in ["/one", "/a/long?path", "/", "bad path", "/".repeat(LAST_HEAD)] {
+        let wire = "GET $path HTTP/1.1\r\nX: different\r\n\r\nbody"
+        for end in 0..wire.len() + 1 {
+            assert same_fit(p, m, false, wire[0..end])
+        }
+    }
+    let wire = "HTTP/1.1 200 OK\r\n\r\nbody"
+    for end in 0..wire.len() + 1 { assert same_fit(answer, m, true, wire[0..end]) }
+}
+
+test "the dense array leaves an oversized pattern to its session" {
+    assert std.mem.size_of<Run>() == 704
+    for extra in 0..2 {
+        let n = INLINE_BYTES / 2 + extra
+        let p = HeadPattern { came: std.bytes.Bytes.zeroed(n), went: std.bytes.Bytes.zeroed(n), gaps: [] }
+        let m = Model.of(p, p, 0)
+        if extra == 0 { assert m is .Some(row) && row.used.to_u64() == INLINE_BYTES }
+        else { assert m is .None }
     }
 }

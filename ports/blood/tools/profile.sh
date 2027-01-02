@@ -10,7 +10,7 @@ command -v "$merge" >/dev/null || { echo "no $merge" >&2; exit 1; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/raw"
-blood build proxy.main --pgo "generate=$tmp/raw" -o "$tmp/proxy"
+blood build proxy.main --lto full --pgo "generate=$tmp/raw" -o "$tmp/proxy"
 
 # The lab sends SIGKILL, which writes no counts; give each proxy SIGTERM while its load runs.
 cat >"$tmp/counted" <<END

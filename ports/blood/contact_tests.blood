@@ -31,7 +31,7 @@ fn open_door() -> (i32, std.sys.SocketAddr) needs { std.sys.Net } fails { std.sy
 }
 
 test "a connect that is refused late leaves the next address its turn" {
-    provide { std.sys.Net.Live, Sockets, std.sys.Clock.Live } {
+    provide { std.os.Libc, std.sys.Net.Live, Sockets, std.sys.Clock.Live } {
         let (door, good) = open_door()?
         let (closed, nobody) = open_door()?
         close_raw(closed)
@@ -65,7 +65,7 @@ test "a connect that is refused late leaves the next address its turn" {
 layer std.sys.Clock.EndsWithReply(fd: i32, until: u64): std.sys.Clock needs { Sockets } {
     fn now() -> u64 {
         let one = std.bytes.Bytes.zeroed(1)
-        if (try Sockets.peek(fd, mut one.slice_mut(0, 1), PEEK_FLAGS)) is .Ok(1) { 0 } else { until }
+        if (try Sockets.recv(fd, mut one.slice_mut(0, 1), PEEK_FLAGS)) is .Ok(1) { 0 } else { until }
     }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
@@ -80,7 +80,7 @@ fn framed_reply(size: u32, body: u64) -> std.bytes.Bytes {
 }
 
 test "a reply that is whole only after its deadline does not count" {
-    provide { Sockets, std.sys.Net.Live, TestC } {
+    provide { std.os.Libc, Sockets, std.sys.Net.Live, TestC } {
         for size in [1u64, 100, REPLY_PIECE, REPLY_PIECE + 1, 3 * REPLY_PIECE] {
             for late in [false, true] {
                 let (near, far) = socket_pair()
@@ -103,7 +103,7 @@ test "a reply that is whole only after its deadline does not count" {
 }
 
 test "a reply with an impossible length or without its end is no answer" {
-    provide { Sockets, std.sys.Net.Live, TestC, std.sys.Clock.Fixed } {
+    provide { std.os.Libc, Sockets, std.sys.Net.Live, TestC, std.sys.Clock.Fixed } {
         let most = MOST_REPLY.to_u32()
         for (size, body) in [(0u32, 0u64), (0u32, 9u64), (most + 1, 9u64), (std.u32.MAX, 9u64), (1u32 << 31, 9u64), (most, 9u64), (10u32, 9u64), (1u32, 0u64)] {
             let (near, far) = socket_pair()

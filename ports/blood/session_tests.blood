@@ -1351,6 +1351,39 @@ fn long_answer(cfg: Config) -> Session needs { Log, std.sys.Random, std.sys.Cloc
     s
 }
 
+test "a long answer starts its bound before its first body bytes are counted" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        s.wrote(Taken { server: false, client: true }, 0)
+        assert s.is_paced() && s.most_down() == FIRST_ROOM && s.most_unsent() == 65_536
+        assert s.new_unsent() is .Some(65_536)
+        assert s.new_hold() is .Some(on) && on
+    }
+}
+
+test "bytes in the client's socket do not grow its room without acknowledgement" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = sent(GET_ONE, cfg, true)
+        s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
+        assert s.drive(cfg, false, 0) is .Nothing
+        s.client.tx.clear()
+        for step in 0..10 {
+            s.client.passed += FIRST_ROOM
+            s.wrote(Taken { server: false, client: true, unacked: s.client.passed }, step * MS)
+            assert s.is_paced() && s.most_down() == FIRST_ROOM && s.most_unsent() == 65_536
+        }
+        let taken = s.client.passed + 2 * FIRST_ROOM
+        s.client.passed = taken
+        s.wrote(Taken { server: false, client: true }, 50 * MS)
+        assert s.most_down() == 2 * FIRST_ROOM && s.most_unsent() == 2 * FIRST_ROOM
+    }
+}
+
 test "the server's room stays small for a slow client and grows if the proxy waits" {
     let cfg = test_config("")
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
@@ -1453,7 +1486,7 @@ test "the room of a client counts from one long answer to the next only if it is
             assert s.drive(cfg, false, 900 * SECOND) is .Nothing
             let _ = drain(mut s.client)
             s.wrote(Taken { server: false, client: true }, 900 * SECOND)
-            assert s.most_unsent() == 0
+            assert (s.most_unsent() == 0) == fast
             takes(mut s, HEAD_READ, 900 * SECOND)
             assert s.most_down() == (if fast { MOST_HELD } else { FIRST_ROOM })
             takes(mut s, MOST_HELD - 1, 900 * SECOND)
@@ -2056,6 +2089,79 @@ test "the last end of a tunnel is left to close, unless bytes, TLS or a lost pee
             }
             if server { s.server = w } else { s.client = w }
             assert (s.on_tunnel(0) is .Ask(.Close { reset: false })) == (way == "plain")
+        }
+    }
+}
+
+test "only a committed plain download under its limit keeps a pipe" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        let s = long_answer(cfg)
+        s.piped_down(1024)
+        assert s.keeps_pipe() && !s.reads_server()
+        s.client.nagged = true
+        assert !s.keeps_pipe()
+        s.client.nagged = false
+        s.work[0].final_start = s.client.passed
+        assert !s.keeps_pipe()
+        s.client.passed += 1
+        assert s.keeps_pipe()
+        s.work[0].unbound = true
+        assert !s.keeps_pipe()
+        s.work[0].unbound = false
+        s.piped_down(s.plain_down())
+        assert !s.keeps_pipe()
+    }
+}
+
+test "a server that sends no answer gives one connection error" {
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for route in ["", "*"] {
+            let cfg = test_config(route)
+            for part in ["", "HTTP/1.1 200"] {
+                let s = sent(GET_ONE, cfg, route.is_empty())
+                s.server.rx.push_str(part)
+                s.server.eof = true
+                assert s.drive(cfg, false, 1) is .Nothing
+                let token = if part.is_empty() { "connection_terminated" } else { "http_protocol_error" }
+                let answer = drain(mut s.client)
+                assert answer.starts_with("HTTP/1.1 502 ") && answer.contains("error=$token\r\n")
+                assert answer.split("HTTP/1.1 502 ").len() == 2
+                assert s.phase is .Head && !s.server.is_open()
+            }
+        }
+    }
+}
+
+test "late acknowledgements can finish a recent pacing step on the next long answer" {
+    let cfg = test_config("")
+    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
+        for kind in ["quick", "old", "queued"] {
+            let s = sent(GET_ONE, cfg, true)
+            let long = "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n"
+            s.server.rx.push_str(long)
+            assert s.drive(cfg, false, 0) is .Nothing
+            let _ = drain(mut s.client)
+            s.wrote(Taken { client: true, server: false }, 0)
+            for i in 1..17 {
+                s.server.rx.resize(FIRST_ROOM, 'x')
+                assert s.drive(cfg, false, i * MS) is .Nothing
+                let _ = drain(mut s.client)
+                s.wrote(Taken { client: true, server: false, unacked: i * FIRST_ROOM }, i * MS)
+            }
+            assert s.phase is .Head && !s.is_paced()
+            let now = if kind == "old" { SECOND } else { 20 * MS }
+            s.client.rx.push_str(GET_TWO)
+            assert s.drive(cfg, false, now) is .Probe
+            assert s.reuse(true, cfg, now) is .Nothing
+            let _ = drain(mut s.server)
+            s.server.rx.push_str(long)
+            assert s.drive(cfg, false, now) is .Nothing
+            let _ = drain(mut s.client)
+            assert s.tracks_client()
+            let left = if kind == "queued" { s.client.passed } else { 0 }
+            s.wrote(Taken { client: true, server: false, unacked: left }, now)
+            assert s.most_down() == (if kind == "quick" { FIRST_ROOM * 2 } else { FIRST_ROOM })
         }
     }
 }

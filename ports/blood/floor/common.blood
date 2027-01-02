@@ -1,0 +1,128 @@
+/// Measurement binaries for a private loopback network and a disposable KDC.
+/// Never selected by proxy.main. Both peers must be trusted.
+namespace proxy
+
+@derive(Copy, Eq)
+pub enum Transport { Copy, Splice, Edge, Peek, Ring, Paced, Group, Delay, Deferred, Recycle, Quiet, Burst, Vector, Single }
+
+const TCP_DEFER_ACCEPT: i32 = 9
+
+pub fn floor_main(mode: Transport) -> u8
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    let .Ok(opts) = try Options.parse(std.os.args()) else { return 2 }
+    let .Ok(local) = try std.sys.SocketAddr.parse(opts.addr) else { return 2 }
+    let .Ok(remote) = try std.sys.SocketAddr.parse(opts.proxy) else { return 2 }
+    if local.ip().text() != "127.0.0.1" || remote.ip().text() != "127.0.0.1" || opts.upstream_tls { return 2 }
+    floor_run(opts, remote, mode)
+}
+
+fn floor_run(opts: Options, remote: std.sys.SocketAddr, mode: Transport) -> u8
+    needs { std.sys.Host, std.os.Libc, Krb5, Krb5Grant, CMemory, Ciphers, Directory, Sockets, OpenSsl, Log, std.tasks.Tasks } {
+    let .Ok(guard) = try open_source(opts) else { return 1 }
+    let .Ok(config) = try build_config(opts) else { return 1 }
+    let .Ok(signals) = try std.sys.Signals.open([.Int, .Term]) else { return 1 }
+    let _ = Sockets.on_signal(SIGPIPE, SIG_IGN)
+    let boxes: Vec<Mailbox> = Vec.new_linear()
+    if (try open_lanes(std.tasks.Tasks.width(), mut boxes)).is_err() {
+        free_boxes(move boxes)
+        signals.close() ?? ()
+        return 1
+    }
+    let .Ok(listener) = try listen(opts.addr, false, 0) else {
+        free_boxes(move boxes)
+        signals.close() ?? ()
+        return 1
+    }
+    announce(opts, config)
+    let hub = Hub.new(move config, move listener, move boxes, move guard)
+    if mode == .Quiet {
+        let _ = Sockets.set_int(hub.listener, IPPROTO_TCP, TCP_QUICKACK, IntOption { value: 0 }, 4)
+    }
+    if mode == .Deferred {
+        let _ = Sockets.set_int(hub.listener, IPPROTO_TCP, TCP_DEFER_ACCEPT, IntOption { value: 1 }, 4)
+    }
+    let principal = "${opts.user}@${opts.realm}"
+    let spn = service_name(opts)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        tasks.push_linear(fork { provide { Kdc.Mit(principal, spn) } { token_task(hub) } })
+        for id in 0..hub.lanes {
+            tasks.push_linear(fork {
+                provide { Kdc.Mit(principal, spn) } {
+                    if mode == .Ring { ring_loop(hub, id, remote) } else { floor_loop(hub, id, remote, mode) }
+                    std.os.exit(1)
+                }
+            })
+        }
+        while (std.sys.Signals.wait(signals, .None) ?? .None) is .None {}
+        std.os.exit(0)
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+    }
+    signals.close() ?? ()
+    Hub.free(move hub)
+    0
+}
+
+/// A worker waits for the first ticket. Later requests use the same local issue path as the proxy.
+fn floor_token(hub: Hub, id: u64) -> Option<str> needs { Kdc, std.sys.Clock } {
+    if hub.lend_token() is .Some(lent) { return .Some(lent.token) }
+    hub.tell_guard(.Ask(.First { from: Asker { lane: id, slot: 0, serial: 0 } }))
+    let .Ok(mail) = try hub.boxes[id].letters.recv() else { return .None }
+    match move mail {
+        .Token { result, .. } => return result.ok(),
+        .Names { .. } => (),
+        .Arrivals { parcels } => parcels.drain_with { move p => forget(p.unpack()) },
+    }
+    .None
+}
+
+struct Envelope {
+    via: str
+    date: DateText = DateText {}
+}
+
+/// For HTTP/1.1 with CRLF, a single canonical length field and no pipelining.
+/// A positive remainder counts payload octets. NEVER denotes an open tunnel.
+fn Envelope.head(mut e: Envelope, raw: [u8], end: u64, side: u64, tunnel: bool, token: str, mut out: std.bytes.Bytes) -> u64
+    needs { std.sys.Clock } {
+    let reply = side & 1 != 0
+    let field = "\r\nContent-Length: "
+    let at = if tunnel { end } else { std.bytes.find(raw, 0, end, field) }
+    let n: u64 = 0
+    if at < end {
+        out.push_bytes(raw[0..at + 2])
+        at += field.len()
+        n = std.bytes.parse_u64(raw[0..end], 10, mut at) ?? 0
+        out.push_bytes(raw[std.num.min(at + 2, end - 2)..end - 2])
+    } else if reply && tunnel {
+        out.push_str("HTTP/1.1 200 OK\r\n")
+    } else {
+        out.push_bytes(raw[0..end - 2])
+    }
+    if reply {
+        e.date.turn_to(std.sys.Clock.wall())
+        out.push_str("Date: ")
+        out.push_str(e.date.text)
+        out.push_str("\r\n")
+    }
+    out.push_str(e.via)
+    if !token.is_empty() {
+        out.push_str("Proxy-Authorization: Negotiate ")
+        out.push_str(token)
+        out.push_str("\r\n")
+    }
+    if at < end { push_length(n, mut out) }
+    out.push_str("\r\n")
+    out.push_bytes(raw[end..raw.len])
+    if tunnel { return NEVER }
+    n - std.num.min(n, raw.len - end)
+}
+
+fn floor_dial(remote: std.sys.SocketAddr) -> i32 needs { std.os.Libc, std.sys.Net, Sockets } {
+    let .Ok(started) = try connect_quietly(remote) else { return -1 }
+    let raw = match move started {
+        .Connected { fd } | .InProgress { fd } => std.os.into_raw(move fd),
+    }
+    send_at_once(raw)
+    raw
+}

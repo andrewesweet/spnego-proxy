@@ -321,7 +321,7 @@ test "the service name takes either separator" {
     assert normal_spn("HTTP") == "HTTP"
 }
 
-fn token_hub(move g: Guard) -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
+fn token_hub(move g: Guard) -> Hub needs { std.os.Libc, std.sys.Poll } fails { std.sys.IoError } {
     let boxes: Vec<Mailbox> = Vec.new_linear()
     open_lanes(1, mut boxes) catch { std.sys.IoError { kind, path } => {
         free_boxes(move boxes)
@@ -332,7 +332,7 @@ fn token_hub(move g: Guard) -> Hub needs { std.sys.Poll } fails { std.sys.IoErro
 }
 
 fn burst(n: u64, move g: Guard) -> Vec<Result<str, TokenError>>
-    needs { Kdc, Log, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    needs { std.os.Libc, Kdc, Log, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
     let hub = token_hub(move g)?
     let results: Vec<Result<str, TokenError>> = []
     scope {
@@ -378,7 +378,7 @@ test "a loop gets a token only from a good ticket that needs no refresh" {
 }
 
 test "ten callers join one delayed failure" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
         KdcScript.mood(.Down)
         KdcScript.delay()
         let results = burst(10, guard_of("", 3))?
@@ -390,7 +390,7 @@ test "ten callers join one delayed failure" {
 }
 
 test "a burst on a half-open circuit logs in once" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
         KdcScript.mood(.Down)
         let g = guard_of("", 1)
         assert (try g.token()).is_err()
@@ -407,7 +407,7 @@ test "a burst on a half-open circuit logs in once" {
 }
 
 test "the end of the proxy closes the source once and reports an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Capture, std.sys.Poll.Live, std.tasks.PoolTasks, Kdc.Scripted, Log.Live(false) } {
         KdcScript.break_close()
         let results = burst(1, guard_of("", 3))?
         assert results.len() == 1
@@ -895,7 +895,7 @@ test "a request for a token gets one answer and starts at most one attempt" {
         AskCase { report: true, refused: true }
         AskCase { report: true, ready: false }
     ]
-    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, Kdc.Scripted, Log.Live(false) } {
+    provide { std.os.Libc, std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Poll.Live, Kdc.Scripted, Log.Live(false) } {
         for c in cases {
             let hub = token_hub(guard_of("", 1))?
             let work: std.sync.Channel<Attempt> = std.sync.Channel.unbounded()

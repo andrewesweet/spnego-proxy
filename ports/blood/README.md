@@ -5,22 +5,31 @@ A Blood implementation of `spnego-proxy`, an HTTP proxy that adds SPNEGO
 requests to an upstream proxy with a `Proxy-Authorization: Negotiate` header and
 keeps CONNECT tunnel payloads opaque.
 
-Build on Linux with Blood 0.0.28, MIT Kerberos and OpenSSL 3 development
+Build on Linux with Blood 0.0.30, MIT Kerberos and OpenSSL 3 development
 headers and libraries. From this directory run `blood build proxy.main -o proxy`,
 then `./proxy -help`. Run the port tests with `blood test`. The lab runs
 additional process checks with Python 3 and a disposable MIT KDC.
 
-### Release build with a profile
+## Release build with a profile
 
-The release build of the lab adds `--pgo use=proxy.profdata`. The profile tells
+The lab builds the [worker](design.md) with full link-time optimisation.
+Use the same settings to reproduce the [comparison](CEILING.md).
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o proxy
+```
+
+Keep `--lto full` when collecting and using the profile. Changing the
+link step makes many of the counts unusable. The profile tells
 the compiler which code runs often. It changes speed and size, never what the
 proxy does, and a build without it is complete. Take clang 20, which made the
 profile. Blood uses the newest `clang-NN` it finds, or the one in `BLOOD_CC`. It
 refuses `--pgo` if that name does not begin with `clang`.
 
 `tools/profile.sh` takes the profile. It builds a proxy that counts, runs the
-lab's scenarios S1max, S2, S3 and S4 on it for about four seconds each, S1max
-also with 512 connections, and merges the counts. The script names what it needs. Two runs never give the same
+lab's S1max, S2, S3 and S4 for about four seconds each, then merges the
+counts. S1max also runs with 512 connections and with a changing field.
+The script names what it needs. Two runs never give the same
 file, because each counts what its machine managed in that time. The compiler
 uses the proportions, and those stay about the same.
 
