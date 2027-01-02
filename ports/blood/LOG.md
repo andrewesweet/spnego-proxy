@@ -2793,3 +2793,22 @@ both setup limits the upstream timer was off at 350 ms.
 The worker made one check and three settings on that
 socket. At 2.4 s both timers had about 27 s left. Both
 peers saw the first probe as before.
+
+## 2 January 2027, socket reads and spare buffers in Cache
+
+Use recv with zero flags on the plain relay and repeated
+HTTP requests. Keep read for pipes. Ask LLVM for the next
+row and the beginning of its stored head, after checking
+the batch and table bounds. Blood 0.0.30 builds this in
+development mode, ordinary tests, profile generation and
+full LTO with the profile. The last build emits two
+prefetch instructions. The reply may start on a later
+line. A group check may already have read the row.
+
+Lend a spare to the first write once the dial succeeds.
+The test sees the request in the borrowed buffer and gets
+it back empty after the write. Write the token and the
+tunnel timestamp between the fixed parts of their lines.
+The receive path, probes, prefetch and write changes each
+have a separate count against the candidate in CEILING.md
+on the comparison branch.

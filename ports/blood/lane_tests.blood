@@ -2643,7 +2643,7 @@ test "a sole worker reads a waiting prefix and watches for the rest" {
 
 test "the setup wake starts upstream probes even if the tunnel has no idle limit" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        for wake in ["later", "soon", "setup", "token", "tunnel"] {
+        for wake in ["later", "soon", "setup", "token", "dial", "tunnel"] {
             let r = new_rig()?
             r.hub.config.keepalive = 30 * SECOND
             r.hub.config.tunnel_setup_timeout = Timeout.of(60 * SECOND)
@@ -2658,23 +2658,33 @@ test "the setup wake starts upstream probes even if the tunnel has no idle limit
             let fd = near.fd
             r.l.slots[0].session.server = near
             r.l.slots[0].session.server.serial = r.l.next_serial()
-            if wake == "token" {
+            let now: u64 = 0
+            if wake == "token" || wake == "dial" {
                 assert r.l.slots[0].queued == 2 * SECOND
+                if wake == "dial" {
+                    r.l.slots[0].session.phase = .Dial
+                    r.l.slots[0].session.work[0].dialing = [Dialing.idle()]
+                    r.l.slots[0].session.work[0].dialing[0].attempt_due = 20 * SECOND
+                    now = 2 * SECOND
+                    r.l.fire_timers(r.hub, now)
+                    assert r.l.slots[0].queued == 20 * SECOND
+                    assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 0
+                }
             } else {
                 r.l.timers = std.BinaryHeap.new()
                 r.l.slots[0].queued = NEVER
             }
             if wake == "later" { r.l.arm_by(0, 60 * SECOND) }
             if wake == "soon" { r.l.arm_by(0, SECOND) }
-            r.l.server_open(r.hub, 0, 0)
-            r.l.serve(r.hub, 0, 0)
+            r.l.server_open(r.hub, 0, now)
+            r.l.serve(r.hub, 0, now)
             assert read_wire(mut far)
             if wake == "tunnel" {
                 say(mut far, "HTTP/1.1 200 OK\r\n\r\n")
                 r.turn()
                 assert r.l.slots[0].session.phase is .Tunnel
             }
-            if wake != "later" {
+            if wake != "later" && wake != "dial" {
                 assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 0
                 let due = if wake == "soon" { SECOND } else { 2 * SECOND }
                 assert r.l.next_timeout(0) is .Some(wait) && wait == due
@@ -2682,6 +2692,10 @@ test "the setup wake starts upstream probes even if the tunnel has no idle limit
             }
             assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 1
             assert option_of(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 30 && option_of(fd, IPPROTO_TCP, TCP_KEEPINTVL) == 30
+            if wake == "dial" {
+                assert r.l.slots[0].queued == 20 * SECOND
+                r.l.fire_timers(r.hub, 20 * SECOND)
+            }
             assert r.l.slots[0].queued == r.l.due_of(r.hub, 0)
             close_wire(far)
             r.end()
