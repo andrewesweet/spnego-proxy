@@ -227,7 +227,11 @@ pub fn write_request(mut h: Head, t: Target, how: Onward, mut out: std.bytes.Byt
         out.push_str("X-Forwarded-Proto: http\r\nX-Forwarded-Host: ${t.host}\r\n")
     }
     let sent_token = !how.token.is_empty()
-    if sent_token { out.push_str("Proxy-Authorization: Negotiate ${how.token}\r\n") }
+    if sent_token {
+        out.push_str("Proxy-Authorization: Negotiate ")
+        out.push_str(how.token)
+        out.push_str("\r\n")
+    }
     if t.form != .Authority { push_framing(h, how.framing, mut out) }
     if how.close && t.form != .Authority { out.push_str("Connection: close\r\n") }
     out.push_str("\r\n")

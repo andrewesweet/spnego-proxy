@@ -2682,3 +2682,21 @@ test "the setup wake starts upstream probes even if the tunnel has no idle limit
         }
     }
 }
+
+test "the first upstream write borrows a spare buffer" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let r = new_rig()?
+        r.go_back(.Head)
+        say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
+        r.go_on()
+        assert r.l.slots[0].session.phase is .Token
+        let far = r.without_tls()
+        r.l.spares = Spares { held: [std.bytes.Bytes.with_capacity(4096)] }
+        r.l.server_open(r.hub, 0, 0)
+        assert r.l.spares.held.is_empty()
+        assert r.l.slots[0].session.server.tx.cap() >= 4096
+        assert std.bytes.starts_with(r.l.slots[0].session.server.tx.view_of(), "CONNECT ")
+        close_wire(far)
+        r.end()
+    }
+}

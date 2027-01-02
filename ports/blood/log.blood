@@ -89,7 +89,9 @@ fn write_lines(mut lines: std.bytes.Bytes) needs { std.sys.Stdio } {
 }
 
 fn append_tunnel(mut out: std.bytes.Bytes, at: std.time.Timestamp, client: str, target: str, reason: str, up: u64, down: u64, server: str) {
-    out.push_str("{\"time\":\"${std.time.format_rfc3339(at)}\",\"level\":\"INFO\",\"msg\":\"tunnel closed\",\"client_addr\":")
+    out.push_str("{\"time\":\"")
+    out.push_str(std.time.format_rfc3339(at))
+    out.push_str("\",\"level\":\"INFO\",\"msg\":\"tunnel closed\",\"client_addr\":")
     std.json.push_str(mut out, client)
     out.push_str(",\"target\":")
     std.json.push_str(mut out, target)
