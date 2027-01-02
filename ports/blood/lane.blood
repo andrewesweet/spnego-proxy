@@ -1264,7 +1264,10 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
             }
             l.runs.pairs[i] = row
         }
-        l.arm(hub, i)
+        // The first setup wake survives the switch to a tunnel even if the dial takes another turn.
+        if l.slots[i].queued == NEVER && l.slots[i].session.may_wait_for_probes(hub.config) {
+            l.arm_by(i, std.num.min(now + 2 * SECOND, l.due_of(hub, i)))
+        } else { l.arm(hub, i) }
     } else { l.close(hub, i, true) }
 }
 
@@ -1555,16 +1558,16 @@ fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, no
 }
 
 fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
-    // Bring the first setup wake forward. Once queued it survives the switch to a tunnel.
-    let by = now + 2 * SECOND
-    let later = hub.config.keepalive >= 10 * SECOND && !l.slots[i].session.direct &&
-        l.slots[i].session.server.tls == 0 && l.slots[i].session.setup != NEVER &&
-        (l.slots[i].queued == NEVER || l.slots[i].queued <= by)
+    let later = l.slots[i].session.may_wait_for_probes(hub.config) &&
+        (l.slots[i].queued == NEVER || l.slots[i].queued <= now + 2 * SECOND)
     if !later { set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive) }
     l.slots[i].session.work[0].dialing = []
     l.spares.lend(mut l.slots[i].session.server.tx)
     l.slots[i].session.server_ready(hub.config, now)
-    if later && l.slots[i].queued == NEVER { l.arm_by(i, std.num.min(by, l.due_of(hub, i))) }
+}
+
+fn Session.may_wait_for_probes(s: Session, cfg: Config) -> bool {
+    s.setup != NEVER && cfg.keepalive >= 10 * SECOND && !s.direct && !cfg.secure.is_on()
 }
 
 fn Session.ensure_probes(s: Session, period: u64) needs { Sockets } {
