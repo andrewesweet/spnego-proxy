@@ -2753,3 +2753,52 @@ inside the group. In a separate trace of the test the turn
 used one poll of 16 sockets. Removing the call in dispatch
 removed this poll. The individual checks still let the
 functional test pass.
+
+## 2 January 2027, leave the receive buffer to TCP
+
+Flow drops the server buffer hold from 30 December. It had
+saved memory for slow readers. It could also leave too
+little room to finish an answer when a client read late.
+Delaying the hold spent as much memory as removing it in
+the short S6 comparison. The paced measuring relay keeps
+its old rule.
+
+Keep the client allowance. It starts at 64 KiB and grows
+with acknowledged bytes. Stop taking more when the room
+fills. Keep the checks for progress, the release on a
+stall and the exceptions for an upload, a short deadline
+and shutdown. The proxy still holds at most 512 KiB per
+direction of an exchange. Linux can use more socket memory
+on the connection to the server. No worker keeps that
+memory for the next client.
+
+The test with real sockets now checks the amount held
+through the download. At a stall it checks that the
+server socket can still grow. It checks how many bytes the
+proxy itself takes when the client limit ends. The old
+worker failed the socket check. Drop one test specific to
+the old hold. Check the client limit on reuse and on a
+change of server.
+
+Four private changes each failed their test. Removing the
+release failed the stall test. Giving the whole allowance
+at once failed the test for the first body bytes. Ignoring
+unacknowledged bytes failed the test for a full client
+socket in the session. Leaving the unsent limit on failed
+the long answer test.
+
+The full S6 on the VPS peaked at 73.75 and 73.40 MiB.
+The lab sets the receive and send maxima to 1 MiB. With
+the host's 6 and 4 MiB in another private network the
+peaks were 135.31 and 127.59 MiB. The first is above
+128 MiB. The process PSS was 3.75 to 3.76 MiB across all
+four runs. The difference matters on a user's machine.
+
+The unchanged live suite passed. In extra runs of `early`
+the large reply timed out once in 20 with one worker and
+once in 20 with two. In six further matched runs Flow
+passed six, closing Blood five and the combined candidate
+two. Even a direct connection failed in the earlier
+control. Flow lets the buffer grow but cannot guarantee
+capacity. See [the comparison](CEILING.md#flow-and-the-receive-buffer)
+for the costs and checks.

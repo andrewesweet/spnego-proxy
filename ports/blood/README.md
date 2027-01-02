@@ -228,6 +228,11 @@ tunnel. The proxy stops reading at 256 KiB pending. One last transfer through a
 pipe may fill the rest of B. Header sections do not count. The bound is
 independent of traffic and duration.
 
+TCP socket buffers are outside B. During a download the proxy limits
+how far it writes ahead of a slow client. Linux can still grow the
+receive buffer on the connection to the server, up to the host's TCP
+limit. Allow for that memory on each active download.
+
 F applies to a final drain after a cut or refusal and to a client that takes
 nothing of a refusal. A cut tunnel ends with a reset where required. When F
 expires, a living peer can lose at most B bytes still held by the proxy and
