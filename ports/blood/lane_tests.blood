@@ -2789,3 +2789,22 @@ test "a busy peer leaves eight immediate reads to the accepting worker" {
         p.end()
     }
 }
+
+test "a delivery still in the post limits the next local batch" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let (door, waiting) = waiting_clients(17)?
+        let p = new_pair(0)?
+        p.hub.listener = door
+        p.one.watch_listener(p.hub, true)
+        let group: Vec<Parcel> = []
+        assert p.one.take_one(p.hub, 0, 1, 0, false, mut group)
+        p.hub.boxes[1].post(.Arrivals { parcels: group })
+        assert p.hub.expects_arrivals(1)
+        p.one.accept(p.hub, 100 * LOOK)
+        assert p.one.live == 8 && p.hub.active.load(.SeqCst) == 9
+        p.two.wake(p.hub, 100 * LOOK)
+        assert p.two.live == 1 && !p.hub.expects_arrivals(1)
+        waiting.drain_with { move w => close_wire(move w) }
+        p.end()
+    }
+}
