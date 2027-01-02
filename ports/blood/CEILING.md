@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Function order](#one-trial-of-tunnel-function-order) · [Held](#holding-the-server-buffer-at-a-floor) · [Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -3298,3 +3298,687 @@ two-core admission and the slow-reader trade. I would
 defer the other ideas unless the mixed or delayed loads
 point to one of them. Check overload, memory and the live
 results before asking another language to adopt the design.
+
+## Short tunnels on Bravo
+
+One proxy core, 64 clients and 64 bytes each way. The lab
+counted pairs of runs. The bare relay accepts a connection,
+dials the server, sends CONNECT with a token, makes four
+transfers and closes. The last row also turns off quick
+acknowledgements upstream. Counts are thousands per tunnel
+apart from calls. Totals and parts were rounded separately.
+
+| Build | Cycles | Program | Kernel | Program instructions | Program cycles waiting for code | System calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blend2 | 538.6 | 68.1 | 470.4 | 59.8 | 46.6 | 26.7 |
+| Spring | 548.9 | 69.4 | 479.5 | 59.9 | 47.5 | 26.5 |
+| Closing Blood | 596.0 | 97.8 | 498.2 | 80.6 | 70.6 | 31.5 |
+| Go | 547.1 | 68.8 | 478.2 | 48.3 | 47.2 | 34.1 |
+| Splice | 502.5 | 50.9 | 451.6 | 43.3 | 34.8 | 24.3 |
+| Bare relay | 426.5 | 5.42 | 421.1 | 1.17 | 4.05 | 17.9 |
+| Bare relay with quick ACKs off | 424.5 | 5.62 | 418.9 | 1.19 | 4.23 | 19.0 |
+
+The gap to the second bare relay is about 114,100 cycles.
+At the same clock, spending only those 424,500 cycles would
+give 27 % more tunnels. This is a local bound for this way
+of doing the work. On Bravo about 75,000 cycles go to the
+firewall and connection tracking and 13,000 to 19,000 to
+AppArmor. Do not apply that ratio to the laptop.
+
+### Where the splice lead went
+
+It showed in the race. Relay-single at `1c40638a` is the
+splice entry. It reached 19,500 tunnels/s on the laptop.
+Blend2 reached about 18,000 and spring 18,100. Matching
+the relay would take about 8 % more tunnels. These rates
+come from different parts of the night race. On Bravo the
+ratio of total cycles for blend2 to splice is 1.072. The
+rounded rows differ by 36,100 cycles. The lab reported 34,900
+in its summary. The raw pairs would be needed to reconcile
+these. The rows put 17,200 in the program and 18,800 in
+the kernel.
+
+There is no pipe transfer to copy from the relay for this
+load. In `Pump.read` a CONNECT head leaves the bulk flag
+clear. A tunnel read must bring at least 16 KiB before the
+next read can borrow a pipe. Each direction has only 64
+bytes. Both programs use ordinary reads and writes here.
+Both issue a fresh token. Only the proxy has the full
+session, its deadlines, keepalive and the tunnel log.
+
+Apply the measured ink ratios to 19,500/s. Adding keepalive
+gave about 18,450/s. Adding names and counts gave 18,310/s,
+then formatting 18,040/s. These controls cover most of the
+distance in rate before writing a line. They do not measure
+the marginal cost on blend2. In particular the full worker
+can admit and log in groups. Keep these duties. The single
+write for each tunnel cost the relay a further 3,600/s.
+
+### What can still move on one core
+
+The program spent about 62,500 cycles above the bare relay.
+Samples charged about 42,000 cycles in all to our code,
+13,500 to the Kerberos library and 12,000 to libc. The
+46,600 cycles waiting for code overlap these charges. They
+are 68 % of program cycles and 8.7 % of all cycles. Even
+recovering a quarter of them would buy only about 2.2 %
+more tunnels if nothing else changed.
+
+The kernel spent about 51,500 extra cycles. The largest
+differences were sends at 15,000, options at 11,000 and
+waits and random numbers together at 8,000. Connect and
+socket each added 4,000. Receive added 3,500, poll 3,200
+and changes to watches 3,100. The cost of the same call
+can differ. The counts do not establish why. Leave the
+required socket settings and the library's random source
+alone.
+
+The next two trials would be short local admission on two
+cores and the order of the hot functions on one. The table
+gives estimates for a new experiment. Use 18,000/s as the
+one-core reference. For p50 and p99 use the steady figures
+at 600 and 3,000/s. A percentage is a possible reduction.
+These are budgets to decide which experiments to run. The
+time waiting for code cannot predict a percentile.
+
+| Trial | More tunnels/s | p50 | p99 | Risk |
+| --- | ---: | ---: | ---: | --- |
+| Accept up to eight locally and read at once | About 5 % on two cores, none on one | 0 to 2 % | No gain assumed | Medium. Watch uneven splits. |
+| Place the common functions together using a profile | 0 to 360 | 0 to 1 % | 0 to 2 % | Low. Measure instruction fetch stalls and the size of the hot code. |
+| Split out rare branches of the same path and limit inlining there | 0 to 180 | 0 to 1 % | No gain assumed | Medium. Check delayed replies, failures and uploads. |
+| Map code on 2 MiB pages | 0 to 90 | Under 0.5 % | No gain assumed | Medium. Requires a different link layout and host support. |
+| Parse the numeric upstream once | Under 90 | Under 0.5 % | No gain assumed | Low. Check the error paths. |
+
+Do not add the first two code estimates. They compete for
+the same stalls. The candidate's text section is 1,087,387
+bytes. Its executable segment has 4 KiB alignment. It
+contains no full 2 MiB page. I would defer large pages until
+a count shows that instruction address translation matters.
+The earlier experiment with pages changed data only.
+
+Start with a profile of successful and failed tunnels and
+ordinary requests. Try the order alone first. Compare the
+result with the same source, training mix and link options
+apart from the order. If the machine does not fetch less
+code or spend less time waiting for it, stop there. Check
+the laptop tails and the small request rate before keeping
+any change.
+
+## Flow and the receive buffer
+
+Flow at `c0d86fb8` on `compete/blood-ceiling-flow` starts
+from the combined candidate at `29f36fb7`. Keep the limit
+on the client side and leave the server socket to Linux.
+This removes two flags, a time and the calls to change
+the buffer hold. The paced measuring relay keeps the old
+option. Rest and share remain separate.
+
+Build from the Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/flow"
+```
+
+All six training loads contributed one profile each. The
+compiler dropped no stale functions. Two further builds
+matched byte for byte, including one after the last test
+change. The paced measuring relay also built.
+
+### Progress and memory
+
+In a first control leave growth enabled in the existing
+candidate. Twenty more runs of the isolated large reply
+passed. Compare in three full S6 blocks at 30,000 small
+requests/s with 64 slow readers. The lab discarded a block
+for other CPU use and repeated it. In the retained blocks
+the candidate peaked at 21.0 to 22.4 MiB and the control
+at 73.1 to 74.1 MiB. The machine was too busy to compare
+latency.
+
+Now use the release build of Flow. In the unchanged full
+`early` check it passed 19 of 20 times with one worker, 19
+of 20 with two workers and four of four at the default
+setting. Both timeouts were in the large reply part. These
+checks shared the host with other tests.
+
+In a further six matched runs on each build, alternate one
+and two workers and sample queue sizes. Flow passed six,
+closing Blood five and the candidate two. On the closing
+timeout the server receive buffer had grown to 2.94 MB
+and the proxy send queue to 2.61 MB. Both were full. In
+a successful run on Flow the receive buffer grew to 6 MiB.
+These comparisons favour Flow but do not establish that
+a given answer always fits. A plain connection also timed
+out in the [earlier control](#a-limit-in-the-live-checks).
+
+Use the five-second S6 with 64 slow readers again. Run the
+release twice under the lab limits. Then repeat in another
+private network namespace with the original TCP limits of
+the host. Keep the two blocks in order. All four blocks
+were valid with 150,000 small requests each, no errors
+and no missed arrivals.
+
+| TCP receive / send maxima, MiB | Peak MiB | Process PSS MiB | p99 ms |
+| --- | ---: | ---: | ---: |
+| Lab 1 / 1 | 73.75, 73.40 | 3.76, 3.75 | .198, .470 |
+| Host 6 / 4 | 135.31, 127.59 | 3.75, 3.76 | .242, 1.610 |
+
+The lab lowers both socket maxima before a benchmark.
+The first run with the host limits exceeded 128 MiB. The
+process itself held about the same amount. The operating
+system decides how much TCP can keep for each active
+connection. Do not promise the lab peak on another host.
+Two runs on shared cores cannot settle latency.
+
+### Checks on Flow
+
+The toolchain, format, lint and ordinary checks passed.
+All 358 ordinary tests passed without cached verdicts and
+the nine KDC tests passed separately. All 19 applicable
+native checks with an implementation passed. FEAT-RULE-67
+did not apply and P2 FEAT-AUTH-10 still has no native check.
+Both worker counts passed 245 wire demands and 691 cases
+each. FEAT-RULE-31 passed 50 more times with one worker,
+all 450 cases. The trace judge accepted all 2,150 scenarios
+on seeds 1, 2, 3, 17 and 42 with no known differences
+allowed. All ten live checks passed in a separate run.
+The two timeouts in the earlier repeats still count.
+
+Repeat the eight [idle close pairs](#idle-closes-with-the-combined-worker)
+at saturation. Of 4,000,000 requests on persistent client
+connections per build, Flow gave 921 responses with status
+502 and closing Blood 731. The servers recorded 70,993 and
+69,613 idle closes. The numbers of requests they received
+matched the 200s throughout. One pair gave 90 against 41.
+The pooled ratio of 1.26 meets the limit of two.
+
+Keep Flow as a separate scouting build. Race it against
+the candidate on S6 and on transfers both ways, including
+the network with delay. Check small request latency during
+bulk work. Measure the peak and p99 with the lab limits.
+The cost under the host limits and the remaining timeouts
+need a decision before judgement. Leave the live check,
+the application bound and the wire rule as they stand.
+
+## Last loads of the night race
+
+Eight blocks on the laptop. Rates compare with closing
+Blood except where stated. Take the steady percentiles.
+
+* Drop share. Against its own base it gave 0.465 of the
+  download rate on S4 with an interval of 0.46 to 0.47.
+  CPU per GiB rose to 2.16 times the original. Bulk fell
+  to 0.83 with an interval of 0.80 to 0.91.
+* Against blend2, gaps gave no separable difference in
+  p50, p90, p99 or CPU on either light or middle load for
+  requests or tunnels. The earlier counts of avoided empty
+  polls did not establish a gain in service or CPU. Leave
+  it out of the final build on this evidence. Keep it in
+  the paired scouting builds to isolate admission.
+* With 500 µs of delay the light request and tunnel p50
+  and p99 on blend2 were 0.997 to 1.000 and CPU was 0.93
+  to 0.94. The measured latency gains were local.
+* At twice the load on S7, Goose served 1.18 times as many
+  requests, blend2 1.20 and checks 1.24. Recovery held.
+* Blend2 used 0.66 of the peak memory on S6 with an interval
+  of 0.38 to 0.73. S3 download rate was 1.04 with an
+  interval of 0.97 to 1.10. S4 download was 1.01 and
+  bulk 1.00.
+
+## Short local admission
+
+Start with the candidate at `29f36fb7`. Keep every new
+client on the accepting worker. With a shared listener
+accept at most eight on a visit. Leave the listener ready
+for the next worker or the next turn. With a sole worker
+keep the limit of 64. Install the read watch and try the
+first read on admission. Keep the checks on the place,
+the queue and shutdown before each accept. The workers
+can still move established busy tunnels.
+
+Use `compete/blood-ceiling-short` and build from its Blood
+directory. Train once on each of the six loads. The compiler
+reported no stale functions. The second build matched.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/short"
+```
+
+The question for the laptop is whether keeping the clients
+local recovers the missing 5 % of two-core tunnel rate.
+Check S1max and S7 on two cores too. A short batch lets
+another worker take clients but does not guarantee a split.
+Compare the tails and the spread after a burst. Keep the
+candidate as the control.
+
+Short at `9733c62a` passed 359 ordinary tests, nine KDC
+tests and all 19 available native checks. Both worker counts
+passed all 245 wire demands and 691 cases each. The release
+binary still matched after extending the tests for both
+workers. This is a scouting build.
+
+### How a burst divides
+
+Pause the proxy in a private network. Connect all the
+clients, then resume both workers together. Count silent
+clients, tunnels with CONNECT ready, and persistent HTTP
+clients with a GET ready or sent 50 ms after resuming.
+Wait for every status line and the end of each response
+head before counting established connections.
+
+Count the watches on each worker's epoll descriptor.
+Subtract the listener and waker. Each silent client adds
+one watch. Each established connection adds two. Require
+the expected total, whole pairs on each worker and an
+unchanged split after another 100 ms. Run 12 repeats per
+build and size in each of two passes in opposite order.
+This counts ownership after a burst. It does not measure
+throughput.
+
+Each row gives the smaller worker's share in clients on
+Short and counts out of 24. A low count can depend on
+how soon the second worker runs on this shared machine.
+
+| Clients | Burst | Minimum | Median | Even splits | All on one |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Silent | 16 | 0 | 1 | 2 | 12 |
+| Silent | 64 | 0 | 0 | 2 | 16 |
+| Tunnels | 16 | 0 | 1 | 2 | 12 |
+| Tunnels | 64 | 0 | 25 | 4 | 7 |
+| HTTP ready | 16 | 0 | 4.5 | 2 | 8 |
+| HTTP ready | 64 | 23 | 30 | 7 | 0 |
+| HTTP after 50 ms | 16 | 2 | 6 | 6 | 0 |
+| HTTP after 50 ms | 64 | 1 | 28.5 | 1 | 0 |
+
+The candidate split all 192 bursts evenly. Short put all
+clients on one worker in 55 of 192 bursts. One worker can
+take a second batch before its peer wakes. The effect varied
+between passes. For 16 tunnels the smaller share had a median
+of seven in the first pass and was zero throughout the second.
+Check the tails on the laptop before trading the even split
+for a higher rate.
+
+### The slow checks on Short
+
+All ten process checks passed. FEAT-RULE-31 passed another
+50 times on one worker, all 450 cases. On two workers the
+trace judge accepted all 2,150 scenarios across seeds 1,
+2, 3, 17 and 42 with no known differences allowed. The
+uneven split after bursts still matters for the race.
+
+## Holding the server buffer at a floor
+
+Use the candidate at `29f36fb7`. Leave the client allowance,
+the checks for progress, the deadlines and the release of
+the hold alone. A slow reader still limits how far the proxy
+reads ahead. The change is on the TCP socket from the proxy
+to the server.
+
+First set the receive lock. If the kernel refuses it, leave
+growth to TCP as before. Otherwise read the buffer size. Only
+if it is smaller than the floor, ask for half the floor with
+SO_RCVBUF. Linux doubles the request. Clear the lock on
+release so TCP can grow the buffer again. The paced measuring
+relay still locks the original size.
+
+The floor is a request, not a cap. A socket already above
+the floor keeps its size. An earlier fast transfer can have
+grown it as far as the host TCP maximum. The kernel can
+limit the request to twice `net.core.rmem_max`. The explicit
+request is independent of the TCP limit for automatic growth.
+A host with a low limit may therefore give a different result.
+
+### Choosing the size
+
+Use the full unchanged `early` process check. Run each set
+together in separate private networks. Alternate one and two
+workers and vary the launch order. Sample TCP queues every
+600 ms. Keep the host TCP limits. The initial probes use
+the candidate's profile and the original six loads supply
+a new one for the chosen size. Do not compare rates from
+the probes.
+
+Each entry counts timeouts. A dash means the build did not
+run in that set. Every failure was in the large reply part,
+including the check during shutdown.
+
+| Build or requested floor | First 6 | Next 12 | Finer steps, 12 |
+| --- | ---: | ---: | ---: |
+| Closing Blood | 2 | 3 | 2 |
+| Candidate | 3 | – | – |
+| Flow | 0 | – | – |
+| 144 KiB | 3 | 9 | – |
+| 160 KiB | 3 | – | – |
+| 192 KiB | 4 | – | – |
+| 256 KiB | 3 | 7 | – |
+| 272 KiB | – | – | 5 |
+| 288 KiB | – | – | 0 |
+| 304 KiB | – | – | 0 |
+| 320 KiB | 0 | 1 | 0 |
+| 416 KiB | 0 | 0 | – |
+
+Choose 288 KiB. It was the smallest size tested that timed
+out no more often than closing Blood in its matched runs.
+This does not put an exact boundary on TCP growth. In one
+failure at 256 KiB the receive buffer grew to 2.98 MB after
+release. Both it and the proxy send queue were full.
+
+### What the extra room costs
+
+Use the release build. Run S6 with 64 slow readers at
+32 KiB/s and 30,000 small requests/s for five seconds.
+As for [Flow](#flow-and-the-receive-buffer), use a private
+network with the lab limits, then a fresh one with the
+host limits. Each retained block completed 150,000 small
+requests with no errors or missed arrivals. Give the
+two blocks in order.
+
+| TCP receive / send maxima, MiB | Peak MiB | Process PSS MiB | Earlier Flow peak MiB |
+| --- | ---: | ---: | ---: |
+| Lab 1 / 1 | 28.34, 27.73 | 3.40, 3.40 | 73.75, 73.40 |
+| Host 6 / 4 | 27.62, 26.97 | 3.36, 3.79 | 135.31, 127.59 |
+
+The lab set aside eight host runs for other CPU use,
+including repeats. Those peaks ranged from 26.81 to
+37.45 MiB. Do not compare timing on this machine. The
+candidate used about 21 MiB on the earlier lab runs.
+For 64 sockets starting at 128 KiB, the requested increase
+in their buffer limits totals 10 MiB. A limit does not
+reserve that much memory.
+
+### The release build of Held
+
+Build `98dc0b0b` on `compete/blood-ceiling-held` in the
+Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/held"
+```
+
+All six training loads contributed one profile each. There
+were no stale functions. Two further builds matched byte
+for byte, including one after restoring the paced relay
+and extending the tests. The relay built too.
+
+Repeat the unchanged full check in 20 matched pairs with
+closing Blood. Run five pairs at a time, alternating one
+and two workers within each group. Both builds passed 13
+pairs. In six more, only closing Blood timed out. In one,
+both timed out. Two of the seven closing timeouts were
+during shutdown. Held's one timeout came before shutdown.
+The receive buffer had grown to 1.89 MB. The send queue
+held 2.61 MB. The check still depends on how far TCP grows
+the buffer after release. Held meets the comparison here
+but cannot promise that every reply will fit.
+
+The socket test found 32 KiB instead of the requested
+size before the change. It checks both a smaller buffer
+and a larger one, then the release. The connected tests
+also check the size during a hold and that more data gets
+through after release. The application allowance is
+unchanged.
+
+The queue samples showed the 288 KiB setting in all 20
+runs. With one worker Held passed ten and closing Blood
+seven. With two workers Held passed nine and closing Blood
+six. The profile, source and binary were the same for both
+worker counts.
+
+Held passed 360 ordinary tests without cached verdicts,
+nine KDC tests and all 19 available native checks. As
+before FEAT-RULE-67 did not apply and P2 FEAT-AUTH-10 has
+no native check. The lab check, compiler checks and lint
+passed. Each worker count passed 245 wire demands and 691
+cases. The trace judge accepted all 860 scenarios on seeds
+1 and 2, with no known differences allowed.
+All ten live checks passed in a separate run. Keep the
+earlier matched timeout in the record.
+
+### Delayed transfers with a smaller MTU
+
+Loopback normally uses much larger packets than Ethernet.
+Set the MTU to 1,500 in a private network and use 500 µs
+round trip delay. Run two S3 blocks on one core. All six
+runs were valid with no errors or misses. Rates in GiB/s
+are in block order.
+
+| Build | Download | Upload |
+| --- | ---: | ---: |
+| Candidate | 4.30, 5.08 | 4.47, 4.18 |
+| Held | 4.14, 4.66 | 4.39, 5.30 |
+| Flow | 4.39, 4.34 | 4.33, 4.52 |
+
+Held trailed the candidate on downloads in both blocks.
+Two blocks on the shared machine cannot settle the cost.
+Race all three on the laptop, including delayed downloads
+and S6. Check whether Flow buys enough rate to pay for
+the extra memory.
+
+## One trial of tunnel function order
+
+Take the candidate, its six-load profile and full LTO with
+Blood 0.0.30 and clang 20. Use a private compiler driver to
+ask lld 20 for a link map. The binary matched the candidate.
+A list of every named function moved unnamed sections too.
+Instead stop at the first such gap. The original order of
+the first 443 symbols reproduced the candidate byte for
+byte with the order option set.
+
+Run one worker under Callgrind. After warming up, subtract
+one second at 150 tunnels/s from four seconds at the same
+rate. Use 64 clients and 64 bytes each way. Count only the
+proxy executable. Pick functions with at least half an
+instruction per tunnel in that difference. Of the 140
+frequent addresses, 130 were in the first group. They
+accounted for 99.4 % of instructions in the executable.
+
+Move these to the front of the list. Keep the relative
+order within each part. Leave every other symbol in its
+old order. Both links warned about references to undefined
+symbols during LTO. Check the final maps. All 443 names
+landed in the requested order. All 1,983 named symbols in
+the text section kept their sizes. The rest of the text
+moved by 192 bytes.
+
+Model a 32 KiB instruction cache with eight ways and
+64-byte lines. Count lines and pages reached by at least
+half an instruction per completion. Repeat for requests
+at 400/s with a 1 KiB body. All runs completed the offered
+load without errors.
+
+| Load and order | Instructions | Instruction misses | Lines | 4 KiB pages |
+| --- | ---: | ---: | ---: | ---: |
+| S2 original | 35,847 | 1,469 | 1,302 | 59 |
+| S2 tunnels first | 35,195 | 1,448 | 1,297 | 51 |
+| S1 original | 4,412 | 0.73 | 211 | 18 |
+| S1 tunnels first | 3,880 | 3.25 | 218 | 22 |
+
+The model reached fewer pages on tunnels. The drop in
+misses was smaller than the change in instructions. The
+number of turns in the loop can vary under tracing.
+
+Count S2 at saturation on one core. Discard a first set
+of eight pairs. Asking for six hardware counters together
+gave implausible readings, including three instructions
+for an entire run. Repeat with four events in eight pairs,
+reversing the order each time. All 597,759 tunnels finished
+without errors. Divide each count by the completions in
+that run. The ratio is the median of the eight trial to
+control ratios.
+
+| Per tunnel | Original median | Tunnels first median | Ratio | Lower in pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Program instructions | 55,247 | 55,207 | .999 | 5 |
+| Program cycles waiting for code | 8,196 | 8,604 | 1.013 | 4 |
+| Program cycles | 24,349 | 24,876 | 1.013 | 3 |
+| Kernel cycles | 193,333 | 216,363 | 1.116 | 2 |
+| Total cycles | 217,745 | 241,605 | 1.103 | 2 |
+
+Stop here. The modelled misses fell by 1.4 %, short of
+the 5 % chosen for this trial. The machine spent less
+time waiting for code in only four pairs. Total cycle
+ratios ranged from .88 to 1.32. The shared cores cannot
+put a price on the change. There is no case for carrying
+a build-specific order file to the laptop.
+
+## Cache, four changes on the candidate
+
+Start at `29f36fb7`. Keep the admission rule and receive
+buffer of that build. Short and Held remain separate.
+Keep quick ACK off on the upstream dial. Draw the random
+bytes as before.
+
+1. `7bbe1327` uses `recv` with zero flags on sockets in
+   the repeated HTTP path and the plain tunnel relay.
+   A pipe still needs `read`.
+2. `96cc0a77` and `e4bab41b` can leave the three upstream
+   probe settings until the first setup wake.
+3. `b959935d` looks one event ahead in the batch returned
+   by the poller. If the index fits the table, ask for
+   the row and its stored bytes. Only the ordinary event
+   handler may act on the row. The Blood declarations
+   name the LLVM prefetch intrinsic. The release build
+   emits two prefetch instructions at offsets 0 and 158
+   within a 704-byte row. We do not read the row to find
+   which head will be wanted.
+4. `5fe7d55e` lends an empty buffer when the new server
+   connection is ready. Lending it before the dial could
+   lose it when replacing the previous connection. Write
+   the token and the tunnel log timestamp straight into
+   the output between the fixed pieces. This removes two
+   temporary strings. Keep the existing limit on spares.
+   The earlier trial of function order gave no reason to
+   carry a separate link order.
+
+### The first probe
+
+For plain upstream CONNECT with a setup deadline and a
+probe period of ten seconds or more, bring the first setup
+wake forward to at most two seconds. If an earlier wake
+is already queued, use it. If a later one is queued, set
+the options at once. The limit itself stays where it was.
+The wake survives agreement, even with no idle limit.
+Check the socket on a wake or before moving the tunnel to
+another worker. The new worker cannot inherit the old
+worker's heap entry. A cut drains for at most five seconds.
+
+A long tunnel pays for a check of the option and may wake
+earlier. A short one can finish without any of the three
+calls. With no setup deadline, a short probe period, TLS,
+a direct target or ordinary HTTP, keep the old timing.
+The client side still inherits the listener settings.
+
+### Each change alone
+
+Build each separately on the same candidate with full LTO.
+The receive change used the candidate profile with no stale
+functions. Train each other build on the six loads.
+Use one worker on one shared core. Alternate the order in
+eight pairs of two seconds at saturation. S2 has 64 clients
+and 64 bytes each way. S1 has 512 connections and 1 KiB
+replies. Count cycles and instructions in the proxy, in
+the kernel and in the program. Divide by completions.
+Each ratio is the median of the eight ratios to the
+candidate. The last column counts pairs with fewer total
+instructions.
+
+| Load and change | Completions | Program instructions | Kernel instructions | Total instructions | Total cycles | Lower |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S2 recv | 540,896 | 1.000 | .995 | .996 | .836 | 7 |
+| S1 recv | 2,782,754 | 1.011 | .983 | .985 | 1.079 | 8 |
+| S2 probes after dial | 581,377 | 1.003 | .982 | .986 | 1.033 | 8 |
+| S2 probes at first setup wake | 525,042 | .996 | .979 | .983 | .942 | 8 |
+| S1 prefetch | 2,872,393 | 1.004 | .997 | .997 | 1.047 | 4 |
+| S2 buffers and strings | 590,612 | .965 | 1.000 | .993 | .983 | 8 |
+
+No errors or missed arrivals. Each tunnel log accounted for
+all the bytes in both directions. The median instructions
+per tunnel with the revised probe change came to 250,407
+against 254,374. Total cycles fell in five pairs and the
+ratios ranged from .86 to 1.11. The buffers and strings
+came to 251,948 instructions against 253,756. The medians
+for the receive change at 512 connections were 35,365
+against 36,200 per request.
+
+On the shared cores the total cycle ratios for prefetch
+ranged from .59 to 1.73. Program cycles fell in six pairs,
+total cycles in four. The stored request starts at the
+prefetched address. The reply starts further along. The next event
+still has to read the direction from the middle line.
+Judge this one at 512 connections on the laptop. Do not
+add the gains or infer speed from the counts.
+
+Trace 600 tunnels at 600/s. The receive change moved 1,200
+calls from read to recvfrom. At 15,000 requests/s on 512
+connections, reads fell from 29,217 to 144. The call
+counts include the warm-up.
+
+### A dial that takes another turn
+
+The first version chose the wake when the dial finished.
+By then a token request or a dial could already have put
+a much later wake on the heap. Choose when putting the
+first setup deadline on the heap instead. The deadline
+can only move earlier while queued. No extra entry is
+needed for the probes.
+
+Trace 600 short tunnels per run. Add 1 ms each way on
+the upstream port alone. Count all setsockopt calls.
+The last column uses the revised source with the old
+profile for this call count only. All runs completed
+without errors or missed arrivals.
+
+| Workers | Extra round trip | Candidate | Choose after dial | Choose at first wake |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | None | 3,000 | 1,212 | 1,200 |
+| 1 | 2 ms | 3,000 | 2,994 | 1,200 |
+| 2 | None | 3,000 | 2,997 | 2,694 |
+| 2 | 2 ms | 3,000 | 3,000 | 2,739 |
+
+With two workers the accepting worker often sets a read
+deadline before reading the head. Leave it alone and set
+the probes at once. The fraction saved depends on when
+the first bytes arrive.
+
+Leave one tunnel silent with the idle limit disabled.
+The upstream side used one getsockopt and three setsockopt
+calls. At 2.4 s both TCP timers had about 27 s left.
+Both peers counted one more incoming segment between
+29.3 and 31.8 s. The test for a sleeping worker failed
+when we removed the check at the wake. The test for a
+handover failed when we removed the check at the move.
+
+### The release build of Cache
+
+Build `2151e5739a6a2807eac3bf5b8bcefc76c21a8f59` from
+`compete/blood-ceiling-cache`. In `ports/blood` run
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/cache"
+```
+
+All six training loads wrote counts. The build had no
+stale functions. A second build from the checked-in
+profile gave the same bytes. Check, lint and the lab
+checks passed. All 362 ordinary tests ran without cached
+verdicts. They and the nine KDC tests passed. All 19
+available native checks passed. FEAT-RULE-67 did not
+apply and P2 FEAT-AUTH-10 still has no native check.
+
+Both one and two workers passed 245 wire demands covering
+691 cases each. The trace judge accepted all 860 scenarios
+on seeds 1 and 2, with no known differences allowed.
+
+The release and the earlier build that chose the wake
+after the dial each passed nine of ten live checks.
+Both timed out on the large reply in `early` before
+shutdown. Cache keeps the candidate's receive buffer.
+Use it for scouting only. Held is the separate trial
+of a floor for that buffer.
+
+Race Cache against the candidate with one and two
+workers. Measure short tunnels and requests at 512
+connections first. Include 16 connections and delayed
+tunnels to check the cost away from the busiest cases.
+Check bulk in both directions. Count the program and
+kernel cycles together on the same loads.
