@@ -65,7 +65,7 @@ test "a connect that is refused late leaves the next address its turn" {
 layer std.sys.Clock.EndsWithReply(fd: i32, until: u64): std.sys.Clock needs { Sockets } {
     fn now() -> u64 {
         let one = std.bytes.Bytes.zeroed(1)
-        if (try Sockets.peek(fd, mut one.slice_mut(0, 1), PEEK_FLAGS)) is .Ok(1) { 0 } else { until }
+        if (try Sockets.recv(fd, mut one.slice_mut(0, 1), PEEK_FLAGS)) is .Ok(1) { 0 } else { until }
     }
     fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
     fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }

@@ -45,7 +45,7 @@ fn Wire.free_stream(w: Wire) -> bool {
 
 fn stream_bytes(mut from: Wire, mut to: Wire, mut buffer: std.bytes.Bytes, now: u64) -> u64
     needs { std.os.Libc, std.sys.Net, Sockets } {
-    let n = match try Sockets.read(from.fd, mut buffer.slice_mut(0, READ_SIZE)) {
+    let n = match try Sockets.recv(from.fd, mut buffer.slice_mut(0, READ_SIZE), 0) {
         .Ok(0) => { from.eof = true; return 0 },
         .Ok(n) => n.to_u64(),
         .Err(e) => {
