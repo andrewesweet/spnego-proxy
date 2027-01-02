@@ -246,7 +246,7 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.os.Libc, std.sys
     p.legs[i].bulk = !tunnel && p.legs[i].left >= HEAD_READ
     if p.legs[i].bulk { p.legs[i].level = true }
     if p.mode == .Paced && reply && p.legs[i].bulk {
-        hold_room(p.legs[i].fd, true)
+        let _ = Sockets.set_int(p.legs[i].fd, SOL_SOCKET, SO_BUF_LOCK, IntOption { value: SOCK_RCVBUF_LOCK }, 4)
         limit_unsent(p.legs[j].fd, FIRST_ROOM.to_u32())
     }
     if p.mode == .Peek && !reply && token.is_empty() {

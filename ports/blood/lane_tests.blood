@@ -1639,6 +1639,8 @@ test "both sockets of a long answer get their limits and lose them with the answ
             limit_unsent(fd, most)
             assert unsent_limit(fd) == most.to_u64()
         }
+        assert Sockets.set_int(fd, SOL_SOCKET, SO_RCVBUF, IntOption { value: HELD_ROOM / 2 }, 4) == 0
+        let floor = option_of(fd, SOL_SOCKET, SO_RCVBUF)
         close_raw(fd)
 
         // Only a TCP socket has such a limit, so this client comes by TCP.
@@ -1674,6 +1676,7 @@ test "both sockets of a long answer get their limits and lose them with the answ
         let room = r.l.slots[1].session.most_down()
         assert room < MOST_HELD && unsent_limit(r.l.slots[1].session.client.fd) == room
         assert is_held(r.l.slots[1].session.server.fd) && !is_held(r.l.slots[1].session.client.fd)
+        assert option_of(r.l.slots[1].session.server.fd, SOL_SOCKET, SO_RCVBUF) >= floor
         // The read that fills the room may bring more than fits.
         assert r.l.slots[1].session.client.waiting() < room + READ_SIZE && far.waiting() > 0
         let let_go = false
@@ -2186,6 +2189,7 @@ test "the limit on an answer goes if its client sends the next request or takes 
             r.l.slots[1].session.work[0].room = FIRST_ROOM
             r.l.serve(r.hub, 1, 0)
             assert is_held(r.l.slots[1].session.server.fd)
+            let read = r.l.slots[1].session.client.passed + r.l.slots[1].session.client.waiting()
             let before = far.waiting()
             if way == "sends" { say(mut client, GET_TWO) } else if way == "the proxy stops" {
                 r.hub.stop()
@@ -2209,6 +2213,7 @@ test "the limit on an answer goes if its client sends the next request or takes 
             }
             assert unsent_limit(fd) == 0 && r.l.slots[1].session.most_down() == MOST_HELD
             assert far.waiting() < before && !is_held(r.l.slots[1].session.server.fd)
+            assert r.l.slots[1].session.client.passed + r.l.slots[1].session.client.waiting() > read + FIRST_ROOM + READ_SIZE
             close_wire(client)
             close_wire(far)
             r.end()
