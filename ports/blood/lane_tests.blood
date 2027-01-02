@@ -1236,14 +1236,17 @@ test "a stop between accepts releases both active and queued places" {
         p.hub.listener = door
         p.hub.config.max_conns = 2
         p.one.watch_listener(p.hub, true)
+        p.two.watch_listener(p.hub, true)
         assert p.one.take_one(p.hub, 0, false)
-        for _ in 0..3 { assert p.one.take_one(p.hub, 0, true) }
-        assert p.one.live == 4 && !p.hub.expects_arrivals(1)
+        assert p.two.take_one(p.hub, 0, false)
+        assert p.one.take_one(p.hub, 0, true)
+        assert p.two.take_one(p.hub, 0, true)
+        assert p.one.live == 2 && p.two.live == 2
         assert p.hub.active.load(.SeqCst) == 2 && p.hub.extra.load(.SeqCst) == 2
         p.hub.stop()
         assert !p.one.take_one(p.hub, 0, true)
         p.two.wake(p.hub, 0)
-        assert !p.two.is_needed(p.hub) && p.hub.active.load(.SeqCst) == 2
+        assert !p.two.is_needed(p.hub) && p.hub.active.load(.SeqCst) == 1 && p.hub.extra.load(.SeqCst) == 1
         p.one.wake(p.hub, 0)
         assert p.hub.active.load(.SeqCst) == 0 && p.hub.extra.load(.SeqCst) == 0
         waiting.drain_with { move w => close_wire(move w) }
@@ -1287,6 +1290,10 @@ test "a shared listener leaves part of a burst to another worker" {
                 assert (try p.two.turn(p.hub, mut p.ready)).is_ok()
             }
             let other = p.two.live
+            if pending > 16 {
+                assert (try p.one.turn(p.hub, mut p.ready)).is_ok()
+                assert p.one.live == tunnels + 16
+            }
             waiting.drain_with { move w => close_wire(move w) }
             p.end()
             assert turned.is_ok() && taken == std.num.min(pending, 8) && taken + other == std.num.min(pending, 16)
@@ -2590,21 +2597,24 @@ test "the idle check sees a close after the wait and before the first send" {
     }
 }
 
-test "a shared listener reads both local prefixes and watches for the rest" {
+test "a shared listener reads local prefixes on both workers and watches for the rest" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        let (door, waiting) = waiting_clients(2)?
+        let (door, waiting) = waiting_clients(9)?
         let p = new_pair(0)?
         p.hub.listener = door
         p.one.watch_listener(p.hub, true)
-        for i in 0..2 { say(mut waiting[i], "CON") }
+        p.two.watch_listener(p.hub, true)
+        for i in 0..9 { say(mut waiting[i], "CON") }
         p.one.accept(p.hub, 0)
-        p.two.wake(p.hub, 0)
-        assert p.one.live == 2 && p.two.live == 0
-        for i in 0..2 { assert p.one.slots[i].session.client.rx.len() == 3 && p.one.slots[i].session.client.watched == READ }
-        for i in 0..2 { say(mut waiting[i], "NECT ") }
+        assert p.one.live == 8 && !p.hub.expects_arrivals(1)
+        p.two.accept(p.hub, 0)
+        assert p.two.live == 1
+        assert p.two.slots[0].session.client.rx.len() == 3 && p.two.slots[0].session.client.watched == READ
+        for i in 0..8 { assert p.one.slots[i].session.client.rx.len() == 3 && p.one.slots[i].session.client.watched == READ }
+        for i in 0..9 { say(mut waiting[i], "NECT ") }
         p.go_on()
-        assert p.one.slots[0].session.client.rx.len() == 8
-        assert p.one.slots[1].session.client.rx.len() == 8
+        for i in 0..8 { assert p.one.slots[i].session.client.rx.len() == 8 }
+        assert p.two.slots[0].session.client.rx.len() == 8
         waiting.drain_with { move w => close_wire(move w) }
         p.end()
     }
