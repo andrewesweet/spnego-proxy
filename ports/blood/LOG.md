@@ -2768,3 +2768,62 @@ The test gives the worker a previous event but no clients.
 On the candidate the poll count rose by seven. It now rises
 by one. The same test checks the bound with a live client,
 an empty event list and shutdown.
+
+## 2 January 2027, upstream probes in Cache
+
+Keep the first probe after the chosen period of silence on
+both sides. Leave the client, direct connections, HTTP and
+TLS alone. For a plain upstream CONNECT with a setup limit
+and a probe period of at least ten seconds, use the first
+setup wake if it comes within two seconds. Bring it forward
+if it has yet to go on the heap. If a later wake is already
+on the heap, set the options at once.
+
+The worker still sleeps until the earliest entry. Opening
+the tunnel cancels the setup limit but leaves its wake in
+place. At the wake check the socket before setting options.
+This also covers a server still deciding on CONNECT. Check
+before handing a tunnel to another worker as the wake stays
+behind. A cut has at most five seconds left to drain.
+
+The test with no idle limit failed with the call at the wake
+removed. It saw keep-alive off. It also checks the period,
+interval and next deadline. In a separate live run set the
+setup limit to 1.8 s. At 350 ms only the client side had
+the timer. At 2.4 s both had about 27 s left. The two peers
+each counted one more incoming segment between 29.3 and
+31.8 s of silence. The same check with the ordinary setup
+limit found both timers on at 350 ms.
+
+Choose the wake when first putting setup on the heap,
+including while waiting for a token or a dial. Waiting
+until the dial had finished missed most short tunnels
+with a network delay. The new token case found a wait of
+60 s with the old rule and 2 s with this one. The handover
+test found probes off when we removed the check before
+the move. It now finds the period set to 30 s.
+
+Repeat the silent tunnel check with this change. With
+both setup limits the upstream timer was off at 350 ms.
+The worker made one check and three settings on that
+socket. At 2.4 s both timers had about 27 s left. Both
+peers saw the first probe as before.
+
+## 2 January 2027, socket reads and spare buffers in Cache
+
+Use recv with zero flags on the plain relay and repeated
+HTTP requests. Keep read for pipes. Ask LLVM for the next
+row and the beginning of its stored head, after checking
+the batch and table bounds. Blood 0.0.30 builds this in
+development mode, ordinary tests, profile generation and
+full LTO with the profile. The last build emits two
+prefetch instructions. The reply may start on a later
+line. A group check may already have read the row.
+
+Lend a spare to the first write once the dial succeeds.
+The test sees the request in the borrowed buffer and gets
+it back empty after the write. Write the token and the
+tunnel timestamp between the fixed parts of their lines.
+The receive path, probes, prefetch and write changes each
+have a separate count against the candidate in CEILING.md
+on the comparison branch.
