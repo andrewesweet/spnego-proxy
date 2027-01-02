@@ -30,7 +30,7 @@ struct Runs {
 }
 
 fn Wire.available(w: Wire) -> bool {
-    w.watched == READ && w.tls == 0 && !w.finish && !w.nagged && w.waiting() == 0 && !w.held
+    w.watched == READ && w.tls == 0 && !w.finish && !w.nagged && w.waiting() == 0
 }
 
 /// Only the two patterns learned on this connection can establish a run.

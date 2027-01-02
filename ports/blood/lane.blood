@@ -62,9 +62,6 @@ const TCP_QUICKACK: i32 = 12
 const TCP_NOTSENT_LOWAT: i32 = 25
 const TCPI_LAST_DATA_SENT_MS: u64 = 44
 const TIOCOUTQ: u64 = 0x5411
-/// Since Linux 5.14. An older kernel refuses it, and the buffer grows as before.
-const SO_BUF_LOCK: i32 = 72
-const SOCK_RCVBUF_LOCK: i32 = 2
 const AF_INET: i32 = 2
 const AF_INET6: i32 = 10
 /// SOCK_STREAM, SOCK_NONBLOCK and SOCK_CLOEXEC.
@@ -1127,7 +1124,6 @@ fn Lane.on_event(mut l: Lane, hub: Hub, ev: std.sys.PollEvent, now: u64)
                 l.slots[i].session.work[0].scanned == 0 && !l.slots[i].session.server.rx.is_empty() && l.slots[i].session.server.waiting() == 0 {
                 l.awake.reply(l.slots[i].session.mark, now)
             }
-            l.slots[i].session.server_sent(now)
             l.slots[i].session.progress(now)
         }
     } else {
@@ -1199,7 +1195,6 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
         let before_up = l.slots[i].session.server.passed
         let before_down = l.slots[i].session.client.passed
         if l.slots[i].session.new_unsent() is .Some(most) { limit_unsent(l.slots[i].session.client.fd, most) }
-        if l.slots[i].session.new_hold() is .Some(on) { hold_room(l.slots[i].session.server.fd, on) }
         let up = flush(mut l.slots[i].session.server)
         if up && l.slots[i].session.server.write_failed {
             l.slots[i].session.server.last_words(l.slots[i].session.client.waiting())
@@ -1778,11 +1773,6 @@ fn flush(mut w: Wire) -> bool needs { std.os.Libc, std.sys.Net, Sockets, OpenSsl
 /// TCP_NOTSENT_LOWAT counts in-flight bytes as sent, so a long path does not slow the connection.
 fn limit_unsent(fd: i32, most: u32) needs { Sockets } {
     let _ = Sockets.set_int(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, IntOption { value: most.to_i32() }, 4)
-}
-
-/// Keeps the receive buffer at its present size, or lets the kernel fit it again.
-fn hold_room(fd: i32, on: bool) needs { Sockets } {
-    let _ = Sockets.set_int(fd, SOL_SOCKET, SO_BUF_LOCK, IntOption { value: if on { SOCK_RCVBUF_LOCK } else { 0 } }, 4)
 }
 
 fn Wire.give_up(mut w: Wire) {

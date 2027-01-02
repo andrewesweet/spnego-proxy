@@ -1345,9 +1345,7 @@ fn long_answer(cfg: Config) -> Session needs { Log, std.sys.Random, std.sys.Cloc
     s.server.rx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 90000000\r\n\r\n")
     assert s.drive(cfg, false, 0) is .Nothing
     s.client.tx.clear()
-    assert s.new_hold() is .None
     takes(mut s, HEAD_READ, 0)
-    assert s.new_hold() is .Some(on) && on && s.new_hold() is .None
     s
 }
 
@@ -1361,7 +1359,6 @@ test "a long answer starts its bound before its first body bytes are counted" {
         s.wrote(Taken { server: false, client: true }, 0)
         assert s.is_paced() && s.most_down() == FIRST_ROOM && s.most_unsent() == 65_536
         assert s.new_unsent() is .Some(65_536)
-        assert s.new_hold() is .Some(on) && on
     }
 }
 
@@ -1384,60 +1381,19 @@ test "bytes in the client's socket do not grow its room without acknowledgement"
     }
 }
 
-test "the server's room stays small for a slow client and grows if the proxy waits" {
-    let cfg = test_config("")
-    provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
-        let nothing = Taken { server: false, client: false }
-        let quick = long_answer(cfg)
-        quick.wrote(nothing, 0)
-        takes(mut quick, 2 * FIRST_ROOM, 0)
-        assert quick.new_hold() is .Some(on) && !on
-        takes(mut quick, 3 * FIRST_ROOM, SECOND)
-        assert quick.new_hold() is .Some(again) && again
-        quick.server_sent(SECOND)
-        assert quick.new_hold() is .None
-
-        let s = long_answer(cfg)
-        s.wrote(nothing, 10 * MS)
-        s.wrote(nothing, 11 * MS - 1)
-        s.server_sent(11 * MS - 1)
-        assert s.new_hold() is .None
-        s.wrote(nothing, 20 * MS)
-        s.client.tx.resize(FIRST_ROOM, 'x')
-        s.server_sent(20 * MS)
-        s.wrote(nothing, 30 * MS)
-        s.server_sent(40 * MS)
-        s.client.tx.clear()
-        assert s.new_hold() is .None
-        s.wrote(nothing, 50 * MS)
-        s.wrote(nothing, 51 * MS - 1)
-        s.server_sent(51 * MS)
-        assert s.new_hold() is .Some(on) && !on
-        s.wrote(nothing, 60 * MS)
-        assert s.new_hold() is .None
-        s.client.tx.resize(FIRST_ROOM, 'x')
-        assert s.new_hold() is .Some(on) && on
-        s.client.tx.clear()
-        assert s.new_hold() is .None
-    }
-}
-
-test "a connection to a server is held for no longer than its answer" {
+test "the client limit ends with the reply on both reuse and a change of server" {
     let cfg = test_config("b.example")
     provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
         for next in [GET_TWO, "GET http://b.example/ HTTP/1.1\r\nHost: b.example\r\n\r\n"] {
             let s = long_answer(cfg)
+            assert s.new_unsent() is .Some(most) && most == FIRST_ROOM.to_u32()
             s.server.rx.resize(90_000_000 % HIGH_WATER, 'x')
             s.work[0].download = Body.new(.Length { n: s.server.rx.len() }, true)
             s.client.rx.push_str(next)
             let need = s.drive(cfg, false, 0)
             let parked = !s.work[0].parked.is_empty()
             assert parked == (next != GET_TWO) && (need is .Probe) == !parked
-            if parked {
-                assert s.new_hold() is .None && s.work[0].parked[0].held
-                s.server = s.work[0].parked.pop()?
-            }
-            assert s.new_hold() is .Some(on) && !on
+            assert s.new_unsent() is .Some(0)
         }
     }
 }
@@ -1451,11 +1407,11 @@ test "an answer that overtakes its request has no bound" {
         let _ = drain(mut s.server)
         s.client.tx.clear()
         takes(mut s, HEAD_READ, 0)
-        assert s.most_down() == MOST_HELD && s.new_hold() is .None
+        assert s.most_down() == MOST_HELD
         s.client.rx.push_str("defghi")
         assert s.drive(cfg, false, 0) is .Nothing
         takes(mut s, 1, 0)
-        assert s.most_down() == FIRST_ROOM && s.new_hold() is .Some(on) && on
+        assert s.most_down() == FIRST_ROOM
     }
 }
 
@@ -2012,11 +1968,12 @@ test "no answer waits for a slow client if another could come too late or the pr
         provide { std.sys.Stdio.Null, std.sys.Clock.Test, std.sys.Random.Fixed, Log.Live(false) } {
             let s = stalled(cfg)
             assert s.reads_server() == !waits && (s.most_unsent() == 0) == !waits
-            assert s.new_hold() is .Some(_) == waits && (s.client_look_due() == NEVER) == !waits
+            assert (s.client_look_due() == NEVER) == !waits
+            assert s.new_unsent().is_some() == waits
             assert s.drive(cfg, true, SECOND) is .Nothing
             s.wrote(Taken { server: false, client: false }, SECOND)
             assert s.reads_server() && s.most_unsent() == 0 && s.client_look_due() == NEVER
-            assert s.new_hold() is .Some(_) == waits
+            assert (s.new_unsent() is .Some(0)) == waits
         }
     }
 }
