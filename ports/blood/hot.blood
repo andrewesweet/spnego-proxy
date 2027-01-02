@@ -92,7 +92,7 @@ const POLLRDHUP: i16 = 0x2000
 fn Run.step(mut r: Run, serial: u64, now: u64, mut input: std.bytes.Bytes, mut out: std.bytes.Bytes, mut date: DateText)
     -> Step needs { std.sys.Clock, Sockets } {
     if serial != (if r.waiting { r.back } else { r.from }) { return .Ordinary }
-    let got = try Sockets.read(if r.waiting { r.server } else { r.client }, mut input.slice_mut(0, HEAD_READ))
+    let got = try Sockets.recv(if r.waiting { r.server } else { r.client }, mut input.slice_mut(0, HEAD_READ), 0)
     let n = match got {
         .Ok(0) => return .Input(0),
         .Ok(n) => n.to_u64(),

@@ -250,7 +250,7 @@ fn Pump.read(mut p: Pump, hub: Hub, i: u64) -> bool needs { std.os.Libc, std.sys
         limit_unsent(p.legs[j].fd, FIRST_ROOM.to_u32())
     }
     if p.mode == .Peek && !reply && token.is_empty() {
-        let seen = try Sockets.peek(p.legs[j].fd, mut p.probe.slice_mut(0, 1), PEEK_FLAGS)
+        let seen = try Sockets.recv(p.legs[j].fd, mut p.probe.slice_mut(0, 1), PEEK_FLAGS)
         if !(seen is .Err(e) && e.code == EAGAIN) { return false }
     }
     p.send(i, true)

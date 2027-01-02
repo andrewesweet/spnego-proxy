@@ -38,7 +38,7 @@ pub shareable extern service Sockets {
     fn control(fd: i32, command: i32, value: u64) -> i32 = "fcntl";
     fn splice(from: i32, from_at: u64, to: i32, to_at: u64, most: u64, flags: u32) -> i64 fails { std.os.Errno } = "splice";
     fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read";
-    fn peek(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn recv(fd: i32, mut into: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
     fn send(fd: i32, from: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
     fn poll(mut one: Polled, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
     fn poll_group(mut batch: std.os.PollBatch, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll";
@@ -1730,7 +1730,7 @@ fn still_idle(mut w: Wire) -> bool needs { std.os.Libc, std.sys.Net, Sockets, Op
     if w.tls == 0 {
         // std would ask for the descriptor mode after peek; one octet shows silence.
         let one: std.bytes.Bytes = std.bytes.Bytes.zeroed(1)
-        let seen = try Sockets.peek(w.fd, mut one.slice_mut(0, 1), PEEK_FLAGS)
+        let seen = try Sockets.recv(w.fd, mut one.slice_mut(0, 1), PEEK_FLAGS)
         return seen is .Err(e) && e.code == EAGAIN
     }
     let _ = read_wire(mut w)
