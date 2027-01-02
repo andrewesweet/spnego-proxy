@@ -1184,7 +1184,7 @@ fn Lane.serve(mut l: Lane, hub: Hub, i: u64, now: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     l.resume(i)
     l.spares.lend(mut l.slots[i].session.client.tx)
-    l.spares.lend(mut l.slots[i].session.server.tx)
+    if l.slots[i].session.server.is_open() { l.spares.lend(mut l.slots[i].session.server.tx) }
     loop {
         if l.slots[i].session.client.broken && !(l.slots[i].session.phase is .Tunnel | .Cut) {
             l.close(hub, i, false)
@@ -1553,6 +1553,7 @@ fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Ran
         (l.slots[i].queued == NEVER || l.slots[i].queued <= by)
     if !later { set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive) }
     l.slots[i].session.work[0].dialing = []
+    l.spares.lend(mut l.slots[i].session.server.tx)
     l.slots[i].session.server_ready(hub.config, now)
     if later && l.slots[i].queued == NEVER { l.arm_by(i, std.num.min(by, l.due_of(hub, i))) }
 }
