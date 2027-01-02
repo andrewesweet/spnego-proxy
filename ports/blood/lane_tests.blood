@@ -2668,21 +2668,27 @@ test "a sole worker reads a waiting prefix and watches for the rest" {
 
 test "the setup wake starts upstream probes even if the tunnel has no idle limit" {
     provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
-        for wake in ["later", "soon", "setup", "tunnel"] {
+        for wake in ["later", "soon", "setup", "token", "tunnel"] {
             let r = new_rig()?
             r.hub.config.keepalive = 30 * SECOND
             r.hub.config.tunnel_setup_timeout = Timeout.of(60 * SECOND)
             r.hub.config.idle_timeout = Timeout {}
             r.go_back(.Head)
             say(mut r.client, "CONNECT peer.example:443 HTTP/1.1\r\nHost: peer.example:443\r\n\r\n")
+            r.l.timers = std.BinaryHeap.new()
+            r.l.slots[0].queued = NEVER
             r.go_on()
             assert r.l.slots[0].session.phase is .Token
             let (far, near) = tcp_pair() catch { std.sys.IoError { .. } => (Wire.new(), Wire.new()) }
             let fd = near.fd
             r.l.slots[0].session.server = near
             r.l.slots[0].session.server.serial = r.l.next_serial()
-            r.l.timers = std.BinaryHeap.new()
-            r.l.slots[0].queued = NEVER
+            if wake == "token" {
+                assert r.l.slots[0].queued == 2 * SECOND
+            } else {
+                r.l.timers = std.BinaryHeap.new()
+                r.l.slots[0].queued = NEVER
+            }
             if wake == "later" { r.l.arm_by(0, 60 * SECOND) }
             if wake == "soon" { r.l.arm_by(0, SECOND) }
             r.l.server_open(r.hub, 0, 0)
