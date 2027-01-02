@@ -1,6 +1,6 @@
 # How fast can Blood serve a request?
 
-[Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
+[Held](#holding-the-server-buffer-at-a-floor) · [Short](#short-local-admission) · [Flow](#flow-and-the-receive-buffer) · [Bravo tunnel counts](#short-tunnels-on-bravo) · [Candidate](#the-combined-candidate) · [Night race](#night-race-on-one-core) · [Greedy admission](#greedy-admission-1-january-2027) · [Short tunnels and bulk](#short-tunnels-at-saturation-1-january-2027) · [Bravo and reuse](#what-the-counts-on-bravo-change) · [What to race](#which-to-race) · [Latest comparisons](#second-laptop-race-1-january-2027) · [First laptop race](#how-much-the-first-relays-gained-on-the-laptop) · [Latency](#what-the-proxy-adds) · [Saturation](#saturation) · [Rival designs](#designs-for-the-next-comparison-in-order)
 
 ## 1 January 2027, first measurements
 
@@ -3597,3 +3597,159 @@ between passes. For 16 tunnels the smaller share had a median
 of seven in the first pass and was zero throughout the second.
 Check the tails on the laptop before trading the even split
 for a higher rate.
+
+### The slow checks on Short
+
+All ten process checks passed. FEAT-RULE-31 passed another
+50 times on one worker, all 450 cases. On two workers the
+trace judge accepted all 2,150 scenarios across seeds 1,
+2, 3, 17 and 42 with no known differences allowed. The
+uneven split after bursts still matters for the race.
+
+## Holding the server buffer at a floor
+
+Use the candidate at `29f36fb7`. Leave the client allowance,
+the checks for progress, the deadlines and the release of
+the hold alone. A slow reader still limits how far the proxy
+reads ahead. The change is on the TCP socket from the proxy
+to the server.
+
+First set the receive lock. If the kernel refuses it, leave
+growth to TCP as before. Otherwise read the buffer size. Only
+if it is smaller than the floor, ask for half the floor with
+SO_RCVBUF. Linux doubles the request. Clear the lock on
+release so TCP can grow the buffer again. The paced measuring
+relay still locks the original size.
+
+The floor is a request, not a cap. A socket already above
+the floor keeps its size. An earlier fast transfer can have
+grown it as far as the host TCP maximum. The kernel can
+limit the request to twice `net.core.rmem_max`. The explicit
+request is independent of the TCP limit for automatic growth.
+A host with a low limit may therefore give a different result.
+
+### Choosing the size
+
+Use the full unchanged `early` process check. Run each set
+together in separate private networks. Alternate one and two
+workers and vary the launch order. Sample TCP queues every
+600 ms. Keep the host TCP limits. The initial probes use
+the candidate's profile and the original six loads supply
+a new one for the chosen size. Do not compare rates from
+the probes.
+
+Each entry counts timeouts. A dash means the build did not
+run in that set. Every failure was in the large reply part,
+including the check during shutdown.
+
+| Build or requested floor | First 6 | Next 12 | Finer steps, 12 |
+| --- | ---: | ---: | ---: |
+| Closing Blood | 2 | 3 | 2 |
+| Candidate | 3 | – | – |
+| Flow | 0 | – | – |
+| 144 KiB | 3 | 9 | – |
+| 160 KiB | 3 | – | – |
+| 192 KiB | 4 | – | – |
+| 256 KiB | 3 | 7 | – |
+| 272 KiB | – | – | 5 |
+| 288 KiB | – | – | 0 |
+| 304 KiB | – | – | 0 |
+| 320 KiB | 0 | 1 | 0 |
+| 416 KiB | 0 | 0 | – |
+
+Choose 288 KiB. It was the smallest size tested that timed
+out no more often than closing Blood in its matched runs.
+This does not put an exact boundary on TCP growth. In one
+failure at 256 KiB the receive buffer grew to 2.98 MB after
+release. Both it and the proxy send queue were full.
+
+### What the extra room costs
+
+Use the release build. Run S6 with 64 slow readers at
+32 KiB/s and 30,000 small requests/s for five seconds.
+As for [Flow](#flow-and-the-receive-buffer), use a private
+network with the lab limits, then a fresh one with the
+host limits. Each retained block completed 150,000 small
+requests with no errors or missed arrivals. Give the
+two blocks in order.
+
+| TCP receive / send maxima, MiB | Peak MiB | Process PSS MiB | Earlier Flow peak MiB |
+| --- | ---: | ---: | ---: |
+| Lab 1 / 1 | 28.34, 27.73 | 3.40, 3.40 | 73.75, 73.40 |
+| Host 6 / 4 | 27.62, 26.97 | 3.36, 3.79 | 135.31, 127.59 |
+
+The lab set aside eight host runs for other CPU use,
+including repeats. Those peaks ranged from 26.81 to
+37.45 MiB. Do not compare timing on this machine. The
+candidate used about 21 MiB on the earlier lab runs.
+For 64 sockets starting at 128 KiB, the requested increase
+in their buffer limits totals 10 MiB. A limit does not
+reserve that much memory.
+
+### The release build of Held
+
+Build `98dc0b0b` on `compete/blood-ceiling-held` in the
+Blood directory.
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/held"
+```
+
+All six training loads contributed one profile each. There
+were no stale functions. Two further builds matched byte
+for byte, including one after restoring the paced relay
+and extending the tests. The relay built too.
+
+Repeat the unchanged full check in 20 matched pairs with
+closing Blood. Run five pairs at a time, alternating one
+and two workers within each group. Both builds passed 13
+pairs. In six more, only closing Blood timed out. In one,
+both timed out. Two of the seven closing timeouts were
+during shutdown. Held's one timeout came before shutdown.
+The receive buffer had grown to 1.89 MB. The send queue
+held 2.61 MB. The check still depends on how far TCP grows
+the buffer after release. Held meets the comparison here
+but cannot promise that every reply will fit.
+
+The socket test found 32 KiB instead of the requested
+size before the change. It checks both a smaller buffer
+and a larger one, then the release. The connected tests
+also check the size during a hold and that more data gets
+through after release. The application allowance is
+unchanged.
+
+The queue samples showed the 288 KiB setting in all 20
+runs. With one worker Held passed ten and closing Blood
+seven. With two workers Held passed nine and closing Blood
+six. The profile, source and binary were the same for both
+worker counts.
+
+Held passed 360 ordinary tests without cached verdicts,
+nine KDC tests and all 19 available native checks. As
+before FEAT-RULE-67 did not apply and P2 FEAT-AUTH-10 has
+no native check. The lab check, compiler checks and lint
+passed. Each worker count passed 245 wire demands and 691
+cases. The trace judge accepted all 860 scenarios on seeds
+1 and 2, with no known differences allowed.
+All ten live checks passed in a separate run. Keep the
+earlier matched timeout in the record.
+
+### Delayed transfers with a smaller MTU
+
+Loopback normally uses much larger packets than Ethernet.
+Set the MTU to 1,500 in a private network and use 500 µs
+round trip delay. Run two S3 blocks on one core. All six
+runs were valid with no errors or misses. Rates in GiB/s
+are in block order.
+
+| Build | Download | Upload |
+| --- | ---: | ---: |
+| Candidate | 4.30, 5.08 | 4.47, 4.18 |
+| Held | 4.14, 4.66 | 4.39, 5.30 |
+| Flow | 4.39, 4.34 | 4.33, 4.52 |
+
+Held trailed the candidate on downloads in both blocks.
+Two blocks on the shared machine cannot settle the cost.
+Race all three on the laptop, including delayed downloads
+and S6. Check whether Flow buys enough rate to pay for
+the extra memory.
