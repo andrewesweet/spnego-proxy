@@ -967,14 +967,14 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     let limit = if local { LOCAL_LIMIT } else { ACCEPT_LIMIT }
     for n in 0..limit {
         let to = if !local && n & 1 == 1 { next } else { l.id }
-        if !l.take_one(hub, now, to, n > 0, local, mut group) { break }
+        if !l.take_one(hub, now, to, n, local, mut group) { break }
     }
     if move group.into_empty() is .Err(parcels) {
         hub.boxes[next].post(.Arrivals { parcels })
     }
 }
 
-fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, local: bool, mut group: Vec<Parcel>) -> bool
+fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, index: u64, local: bool, mut group: Vec<Parcel>) -> bool
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return false }
     let max = hub.config.max_conns
@@ -985,7 +985,7 @@ fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, local:
         return false
     }
     let .Some(place) = hub.take_place() else { return false }
-    let outcome = l.next_client(hub, now, started)
+    let outcome = l.next_client(hub, now, index > 0)
     if outcome is .Client { fd, peer } {
         let session = l.new_client(hub, fd, peer, now, place)
         if to != l.id && session.phase is .Head && (!group.is_empty() || hub.offer_group(to)) {

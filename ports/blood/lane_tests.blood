@@ -1242,14 +1242,11 @@ test "places in transit count against the limit and outlive a stop" {
         p.hub.config.max_conns = 2
         p.one.watch_listener(p.hub, true)
         let group: Vec<Parcel> = []
-        assert p.one.take_one(p.hub, 0, 0, false, false, mut group)
-        assert p.one.take_one(p.hub, 0, 1, true, false, mut group)
-        assert p.one.take_one(p.hub, 0, 0, true, false, mut group)
-        assert p.one.take_one(p.hub, 0, 1, true, false, mut group)
+        for i in 0..4 { assert p.one.take_one(p.hub, 0, i % 2, i, false, mut group) }
         assert p.one.live == 3 && group.len() == 1
         assert p.hub.active.load(.SeqCst) == 2 && p.hub.extra.load(.SeqCst) == 2
         p.hub.stop()
-        assert !p.one.take_one(p.hub, 0, 0, true, false, mut group)
+        assert !p.one.take_one(p.hub, 0, 0, 4, false, mut group)
         p.two.wake(p.hub, 0)
         assert p.two.stopping && p.two.is_needed(p.hub)
         p.hub.boxes[1].post(.Arrivals { parcels: group })
