@@ -3820,3 +3820,165 @@ time waiting for code in only four pairs. Total cycle
 ratios ranged from .88 to 1.32. The shared cores cannot
 put a price on the change. There is no case for carrying
 a build-specific order file to the laptop.
+
+## Cache, four changes on the candidate
+
+Start at `29f36fb7`. Keep the admission rule and receive
+buffer of that build. Short and Held remain separate.
+Keep quick ACK off on the upstream dial. Draw the random
+bytes as before.
+
+1. `7bbe1327` uses `recv` with zero flags on sockets in
+   the repeated HTTP path and the plain tunnel relay.
+   A pipe still needs `read`.
+2. `96cc0a77` and `e4bab41b` can leave the three upstream
+   probe settings until the first setup wake.
+3. `b959935d` looks one event ahead in the batch returned
+   by the poller. If the index fits the table, ask for
+   the row and its stored bytes. Only the ordinary event
+   handler may act on the row. The Blood declarations
+   name the LLVM prefetch intrinsic. The release build
+   emits two prefetch instructions at offsets 0 and 158
+   within a 704-byte row. We do not read the row to find
+   which head will be wanted.
+4. `5fe7d55e` lends an empty buffer when the new server
+   connection is ready. Lending it before the dial could
+   lose it when replacing the previous connection. Write
+   the token and the tunnel log timestamp straight into
+   the output between the fixed pieces. This removes two
+   temporary strings. Keep the existing limit on spares.
+   The earlier trial of function order gave no reason to
+   carry a separate link order.
+
+### The first probe
+
+For plain upstream CONNECT with a setup deadline and a
+probe period of ten seconds or more, bring the first setup
+wake forward to at most two seconds. If an earlier wake
+is already queued, use it. If a later one is queued, set
+the options at once. The limit itself stays where it was.
+The wake survives agreement, even with no idle limit.
+Check the socket on a wake or before moving the tunnel to
+another worker. The new worker cannot inherit the old
+worker's heap entry. A cut drains for at most five seconds.
+
+A long tunnel pays for a check of the option and may wake
+earlier. A short one can finish without any of the three
+calls. With no setup deadline, a short probe period, TLS,
+a direct target or ordinary HTTP, keep the old timing.
+The client side still inherits the listener settings.
+
+### Each change alone
+
+Build each separately on the same candidate with full LTO.
+The receive change used the candidate profile with no stale
+functions. Train each other build on the six loads.
+Use one worker on one shared core. Alternate the order in
+eight pairs of two seconds at saturation. S2 has 64 clients
+and 64 bytes each way. S1 has 512 connections and 1 KiB
+replies. Count cycles and instructions in the proxy, in
+the kernel and in the program. Divide by completions.
+Each ratio is the median of the eight ratios to the
+candidate. The last column counts pairs with fewer total
+instructions.
+
+| Load and change | Completions | Program instructions | Kernel instructions | Total instructions | Total cycles | Lower |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| S2 recv | 540,896 | 1.000 | .995 | .996 | .836 | 7 |
+| S1 recv | 2,782,754 | 1.011 | .983 | .985 | 1.079 | 8 |
+| S2 probes after dial | 581,377 | 1.003 | .982 | .986 | 1.033 | 8 |
+| S2 probes at first setup wake | 525,042 | .996 | .979 | .983 | .942 | 8 |
+| S1 prefetch | 2,872,393 | 1.004 | .997 | .997 | 1.047 | 4 |
+| S2 buffers and strings | 590,612 | .965 | 1.000 | .993 | .983 | 8 |
+
+No errors or missed arrivals. Each tunnel log accounted for
+all the bytes in both directions. The median instructions
+per tunnel with the revised probe change came to 250,407
+against 254,374. Total cycles fell in five pairs and the
+ratios ranged from .86 to 1.11. The buffers and strings
+came to 251,948 instructions against 253,756. The medians
+for the receive change at 512 connections were 35,365
+against 36,200 per request.
+
+On the shared cores the total cycle ratios for prefetch
+ranged from .59 to 1.73. Program cycles fell in six pairs,
+total cycles in four. The stored request starts at the
+prefetched address. The reply starts further along. The next event
+still has to read the direction from the middle line.
+Judge this one at 512 connections on the laptop. Do not
+add the gains or infer speed from the counts.
+
+Trace 600 tunnels at 600/s. The receive change moved 1,200
+calls from read to recvfrom. At 15,000 requests/s on 512
+connections, reads fell from 29,217 to 144. The call
+counts include the warm-up.
+
+### A dial that takes another turn
+
+The first version chose the wake when the dial finished.
+By then a token request or a dial could already have put
+a much later wake on the heap. Choose when putting the
+first setup deadline on the heap instead. The deadline
+can only move earlier while queued. No extra entry is
+needed for the probes.
+
+Trace 600 short tunnels per run. Add 1 ms each way on
+the upstream port alone. Count all setsockopt calls.
+The last column uses the revised source with the old
+profile for this call count only. All runs completed
+without errors or missed arrivals.
+
+| Workers | Extra round trip | Candidate | Choose after dial | Choose at first wake |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | None | 3,000 | 1,212 | 1,200 |
+| 1 | 2 ms | 3,000 | 2,994 | 1,200 |
+| 2 | None | 3,000 | 2,997 | 2,694 |
+| 2 | 2 ms | 3,000 | 3,000 | 2,739 |
+
+With two workers the accepting worker often sets a read
+deadline before reading the head. Leave it alone and set
+the probes at once. The fraction saved depends on when
+the first bytes arrive.
+
+Leave one tunnel silent with the idle limit disabled.
+The upstream side used one getsockopt and three setsockopt
+calls. At 2.4 s both TCP timers had about 27 s left.
+Both peers counted one more incoming segment between
+29.3 and 31.8 s. The test for a sleeping worker failed
+when we removed the check at the wake. The test for a
+handover failed when we removed the check at the move.
+
+### The release build of Cache
+
+Build `2151e5739a6a2807eac3bf5b8bcefc76c21a8f59` from
+`compete/blood-ceiling-cache`. In `ports/blood` run
+
+```sh
+BLOOD_TOOLCHAIN=0.0.30 BLOOD_CC=clang-20 blood build proxy.main --lto full --pgo use=proxy.profdata -o "$out/cache"
+```
+
+All six training loads wrote counts. The build had no
+stale functions. A second build from the checked-in
+profile gave the same bytes. Check, lint and the lab
+checks passed. All 362 ordinary tests ran without cached
+verdicts. They and the nine KDC tests passed. All 19
+available native checks passed. FEAT-RULE-67 did not
+apply and P2 FEAT-AUTH-10 still has no native check.
+
+Both one and two workers passed 245 wire demands covering
+691 cases each. The trace judge accepted all 860 scenarios
+on seeds 1 and 2, with no known differences allowed.
+
+The release and the earlier build that chose the wake
+after the dial each passed nine of ten live checks.
+Both timed out on the large reply in `early` before
+shutdown. Cache keeps the candidate's receive buffer.
+Use it for scouting only. Held is the separate trial
+of a floor for that buffer.
+
+Race Cache against the candidate with one and two
+workers. Measure short tunnels and requests at 512
+connections first. Include 16 connections and delayed
+tunnels to check the cost away from the busiest cases.
+Check bulk in both directions. Count the program and
+kernel cycles together on the same loads.
