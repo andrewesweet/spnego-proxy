@@ -3550,3 +3550,50 @@ Check S1max and S7 on two cores too. A short batch lets
 another worker take clients but does not guarantee a split.
 Compare the tails and the spread after a burst. Keep the
 candidate as the control.
+
+Short at `9733c62a` passed 359 ordinary tests, nine KDC
+tests and all 19 available native checks. Both worker counts
+passed all 245 wire demands and 691 cases each. The release
+binary still matched after extending the tests for both
+workers. This is a scouting build.
+
+### How a burst divides
+
+Pause the proxy in a private network. Connect all the
+clients, then resume both workers together. Count silent
+clients, tunnels with CONNECT ready, and persistent HTTP
+clients with a GET ready or sent 50 ms after resuming.
+Wait for every status line and the end of each response
+head before counting established connections.
+
+Count the watches on each worker's epoll descriptor.
+Subtract the listener and waker. Each silent client adds
+one watch. Each established connection adds two. Require
+the expected total, whole pairs on each worker and an
+unchanged split after another 100 ms. Run 12 repeats per
+build and size in each of two passes in opposite order.
+This counts ownership after a burst. It does not measure
+throughput.
+
+Each row gives the smaller worker's share in clients on
+Short and counts out of 24. A low count can depend on
+how soon the second worker runs on this shared machine.
+
+| Clients | Burst | Minimum | Median | Even splits | All on one |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Silent | 16 | 0 | 1 | 2 | 12 |
+| Silent | 64 | 0 | 0 | 2 | 16 |
+| Tunnels | 16 | 0 | 1 | 2 | 12 |
+| Tunnels | 64 | 0 | 25 | 4 | 7 |
+| HTTP ready | 16 | 0 | 4.5 | 2 | 8 |
+| HTTP ready | 64 | 23 | 30 | 7 | 0 |
+| HTTP after 50 ms | 16 | 2 | 6 | 6 | 0 |
+| HTTP after 50 ms | 64 | 1 | 28.5 | 1 | 0 |
+
+The candidate split all 192 bursts evenly. Short put all
+clients on one worker in 55 of 192 bursts. One worker can
+take a second batch before its peer wakes. The effect varied
+between passes. For 16 tunnels the smaller share had a median
+of seven in the first pass and was zero throughout the second.
+Check the tails on the laptop before trading the even split
+for a higher rate.
