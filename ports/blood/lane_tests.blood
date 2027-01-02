@@ -76,7 +76,7 @@ fn say(mut w: Wire, text: str) needs { std.os.Libc, std.sys.Net, Sockets, OpenSs
 fn Lane.admit(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now: u64, move place: Place)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let session = l.new_client(hub, fd, peer, now, place)
-    l.admit_here(hub, session, now, place)
+    l.admit_here(hub, session, now, place, false)
 }
 
 struct Rig {
@@ -1242,14 +1242,14 @@ test "places in transit count against the limit and outlive a stop" {
         p.hub.config.max_conns = 2
         p.one.watch_listener(p.hub, true)
         let group: Vec<Parcel> = []
-        assert p.one.take_one(p.hub, 0, 0, false, mut group)
-        assert p.one.take_one(p.hub, 0, 1, true, mut group)
-        assert p.one.take_one(p.hub, 0, 0, true, mut group)
-        assert p.one.take_one(p.hub, 0, 1, true, mut group)
+        assert p.one.take_one(p.hub, 0, 0, false, false, mut group)
+        assert p.one.take_one(p.hub, 0, 1, true, false, mut group)
+        assert p.one.take_one(p.hub, 0, 0, true, false, mut group)
+        assert p.one.take_one(p.hub, 0, 1, true, false, mut group)
         assert p.one.live == 3 && group.len() == 1
         assert p.hub.active.load(.SeqCst) == 2 && p.hub.extra.load(.SeqCst) == 2
         p.hub.stop()
-        assert !p.one.take_one(p.hub, 0, 0, true, mut group)
+        assert !p.one.take_one(p.hub, 0, 0, true, false, mut group)
         p.two.wake(p.hub, 0)
         assert p.two.stopping && p.two.is_needed(p.hub)
         p.hub.boxes[1].post(.Arrivals { parcels: group })
@@ -2769,6 +2769,26 @@ test "a worker starts upstream probes before handing over a tunnel with no idle 
         p.two.wake(p.hub, 0)
         assert p.two.live == 1 && p.two.slots[0].session.server.fd == fd
         assert option_of(fd, SOL_SOCKET, SO_KEEPALIVE) == 1 && option_of(fd, IPPROTO_TCP, TCP_KEEPIDLE) == 30
+        p.end()
+    }
+}
+
+test "a busy peer leaves eight immediate reads to the accepting worker" {
+    provide { std.os.Libc, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.Stdio.Null, Sockets, OpenSsl, TestC, std.sys.MemFs, Kdc.Scripted, Log.Live(false) } {
+        let (door, waiting) = waiting_clients(16)?
+        let p = new_pair(0)?
+        p.hub.listener = door
+        p.one.watch_listener(p.hub, true)
+        for i in 0..16 { say(mut waiting[i], "CON") }
+        p.two.share(p.hub, 100 * LOOK, 30 * LOOK)
+        p.one.accept(p.hub, 101 * LOOK)
+        assert p.one.live == 8 && !p.hub.expects_arrivals(1) && p.hub.active.load(.SeqCst) == 8
+        for i in 0..8 { assert p.one.slots[i].session.client.rx.len() == 3 }
+        p.one.accept(p.hub, 104 * LOOK)
+        assert p.one.live == 12 && p.hub.expects_arrivals(1)
+        p.two.wake(p.hub, 104 * LOOK)
+        assert p.two.live == 4
+        waiting.drain_with { move w => close_wire(move w) }
         p.end()
     }
 }

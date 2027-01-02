@@ -687,6 +687,7 @@ fn Lane.new(id: u64, move poller: std.sys.Poller) -> Lane {
 }
 
 const ACCEPT_LIMIT: u64 = 64
+const LOCAL_LIMIT: u64 = 8
 
 pub fn run_lane(hub: Hub, id: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
@@ -960,16 +961,20 @@ fn Lane.accept(mut l: Lane, hub: Hub, now: u64)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let group: Vec<Parcel> = []
     let next = if l.id + 1 == hub.lanes { 0 } else { l.id + 1 }
-    for n in 0..ACCEPT_LIMIT {
-        let to = if n & 1 == 1 { next } else { l.id }
-        if !l.take_one(hub, now, to, n > 0, mut group) { break }
+    let local = hub.lanes > 1 && hub.notices.with { notices =>
+        notices[next].coming > 0 || (notices[next].busy_at != 0 && notices[next].busy_at + 3 * LOOK > now)
+    }
+    let limit = if local { LOCAL_LIMIT } else { ACCEPT_LIMIT }
+    for n in 0..limit {
+        let to = if !local && n & 1 == 1 { next } else { l.id }
+        if !l.take_one(hub, now, to, n > 0, local, mut group) { break }
     }
     if move group.into_empty() is .Err(parcels) {
         hub.boxes[next].post(.Arrivals { parcels })
     }
 }
 
-fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, mut group: Vec<Parcel>) -> bool
+fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, local: bool, mut group: Vec<Parcel>) -> bool
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     if l.stopping || !l.accepting || hub.stopping.load(.SeqCst) { return false }
     let max = hub.config.max_conns
@@ -986,7 +991,7 @@ fn Lane.take_one(mut l: Lane, hub: Hub, now: u64, to: u64, started: bool, mut gr
         if to != l.id && session.phase is .Head && (!group.is_empty() || hub.offer_group(to)) {
             group.push(Parcel { place: .Some(place), session })
         } else {
-            l.admit_here(hub, session, now, place)
+            l.admit_here(hub, session, now, place, local)
         }
         return true
     }
@@ -1060,12 +1065,12 @@ fn Lane.new_client(mut l: Lane, hub: Hub, fd: i32, peer: std.sys.SocketAddr, now
     session
 }
 
-fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move place: Place)
+fn Lane.admit_here(mut l: Lane, hub: Hub, move session: Session, now: u64, move place: Place, local: bool)
     needs { std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Sockets, OpenSsl, Kdc, Log } {
     let i = l.seat(Slot { place: .Some(place), session, queued: NEVER })
     if l.slots[i].session.phase is .Queue { let _ = l.promote(hub, i, now) }
     // Do not make the other worker wait for local requests before it gets its share.
-    if hub.lanes == 1 { l.start_serving(hub, i, now) } else { l.serve(hub, i, now) }
+    if local || hub.lanes == 1 { l.start_serving(hub, i, now) } else { l.serve(hub, i, now) }
 }
 
 fn Lane.start_serving(mut l: Lane, hub: Hub, i: u64, now: u64)
