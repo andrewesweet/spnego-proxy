@@ -55,9 +55,9 @@ A race of ready binaries records what each named compiler says of itself. It can
 lab binaries -out /path/final go=go:cf11a86c rust=rust:b71e1fae goose=goose:0ea03336 blood=blood:d9168012 ceiling=blood:REVISION
 ```
 
-The contestant's file of that commit names the compiler and the build command, and this lab's `toolchains.json` has to have that compiler
-installed: for the line above Blood 0.0.28 and 0.0.30. It writes a `SHA256` beside the binaries and prints the `-bins` argument for `lab
-bench`, such as `blood=blood@0.0.28:...,ceiling=blood@0.0.30:...`.
+The contestant's file of that commit names the compiler and the build command. This lab's `toolchains.json` has to have that compiler, and it has to
+be installed: for the line above both Blood 0.0.28 and 0.0.30. The command writes a `SHA256` beside the binaries and prints the `-bins` argument for
+`lab bench`, such as `blood=blood@0.0.28:...,ceiling=blood@0.0.30:...`.
 The bytes of Rust and Goose also depend on the machine or the place of the checkout. To race the very programs of an earlier race, keep its binaries.
 
 Blood takes the clang that `BLOOD_CC` names, or else the newest `clang-NN` on PATH. So every lab command that
