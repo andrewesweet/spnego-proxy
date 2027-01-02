@@ -1645,9 +1645,10 @@ test "a long answer stays within the client allowance until the answer ends" {
         far.tx.push_str("HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\nContent-Length: 600000\r\n\r\n")
         far.tx.push_bytes(pattern(600_000))
         assert Sockets.set_int(far.fd, SOL_SOCKET, SO_SNDBUF, IntOption { value: 16_384 }, 4) == 0
-        for _ in 0..RIG_TURNS {
+        for _ in 0..10 * RIG_TURNS {
             let _ = flush(mut far)
             r.soon()
+            if r.l.slots[1].session.is_paced() && !r.l.slots[1].session.reads_server() { break }
         }
         let room = r.l.slots[1].session.most_down()
         assert room < MOST_HELD && unsent_limit(r.l.slots[1].session.client.fd) == room
@@ -2163,6 +2164,8 @@ test "the limit on an answer goes if its client sends the next request or takes 
             assert unsent_limit(fd) == r.l.slots[1].session.most_down() && !r.l.slots[1].session.reads_server()
             r.l.slots[1].session.work[0].room = FIRST_ROOM
             r.l.serve(r.hub, 1, 0)
+            let server = r.l.slots[1].session.server.fd
+            assert option_of(server, SOL_SOCKET, SO_BUF_LOCK) == 0
             let before = far.waiting()
             let read = r.l.slots[1].session.client.passed + r.l.slots[1].session.client.waiting()
             if way == "sends" { say(mut client, GET_TWO) } else if way == "the proxy stops" {
@@ -2186,6 +2189,7 @@ test "the limit on an answer goes if its client sends the next request or takes 
                 let _ = flush(mut far)
             }
             assert unsent_limit(fd) == 0 && r.l.slots[1].session.most_down() == MOST_HELD
+            assert option_of(server, SOL_SOCKET, SO_BUF_LOCK) == 0
             assert far.waiting() < before
             assert r.l.slots[1].session.client.passed + r.l.slots[1].session.client.waiting() > read + FIRST_ROOM + READ_SIZE
             close_wire(client)
