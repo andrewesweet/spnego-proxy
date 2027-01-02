@@ -2779,3 +2779,17 @@ the timer. At 2.4 s both had about 27 s left. The two peers
 each counted one more incoming segment between 29.3 and
 31.8 s of silence. The same check with the ordinary setup
 limit found both timers on at 350 ms.
+
+Choose the wake when first putting setup on the heap,
+including while waiting for a token or a dial. Waiting
+until the dial had finished missed most short tunnels
+with a network delay. The new token case found a wait of
+60 s with the old rule and 2 s with this one. The handover
+test found probes off when we removed the check before
+the move. It now finds the period set to 30 s.
+
+Repeat the silent tunnel check with this change. With
+both setup limits the upstream timer was off at 350 ms.
+The worker made one check and three settings on that
+socket. At 2.4 s both timers had about 27 s left. Both
+peers saw the first probe as before.
