@@ -806,7 +806,10 @@ fn Lane.share(mut l: Lane, hub: Hub, now: u64, cpu: u64) needs { std.os.Libc, st
     let .Some(id) = hub.sleeper(l.id, now) else { return }
     let parcels: Vec<Parcel> = []
     for i in chosen {
-        if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel { parcels.push(l.lift(i)) }
+        if l.slots[i].is_live() && l.slots[i].session.phase is .Tunnel {
+            l.slots[i].session.ensure_probes(hub.config.keepalive)
+            parcels.push(l.lift(i))
+        }
     }
     hub.boxes[id].post(.Arrivals { parcels })
 }
@@ -1542,9 +1545,21 @@ fn Lane.attempt_failed(mut l: Lane, hub: Hub, i: u64, reply: Reply, why: str, no
 }
 
 fn Lane.server_open(mut l: Lane, hub: Hub, i: u64, now: u64) needs { std.sys.Random, Sockets, OpenSsl, Log } {
-    set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive)
+    // Bring the first setup wake forward. Once queued it survives the switch to a tunnel.
+    let by = now + 2 * SECOND
+    let later = hub.config.keepalive >= 10 * SECOND && !l.slots[i].session.direct &&
+        l.slots[i].session.server.tls == 0 && l.slots[i].session.setup != NEVER &&
+        (l.slots[i].queued == NEVER || l.slots[i].queued <= by)
+    if !later { set_keepalive(l.slots[i].session.server.fd, hub.config.keepalive) }
     l.slots[i].session.work[0].dialing = []
     l.slots[i].session.server_ready(hub.config, now)
+    if later && l.slots[i].queued == NEVER { l.arm_by(i, std.num.min(by, l.due_of(hub, i))) }
+}
+
+fn Session.ensure_probes(s: Session, period: u64) needs { Sockets } {
+    if period < 10 * SECOND || s.direct || s.server.tls != 0 || !s.server.is_open() { return }
+    if !(s.phase is .Tunnel) && !(s.phase is .Exchange && s.is_connect()) { return }
+    if !option_on(s.server.fd, SOL_SOCKET, SO_KEEPALIVE) { set_keepalive(s.server.fd, period) }
 }
 
 fn Lane.watch(mut l: Lane, i: u64) -> bool needs { std.sys.Poll, Log } {
@@ -1592,7 +1607,10 @@ priv fn watch_wire(mut p: std.sys.Poller, slot: u64, mut w: Wire, read: bool, co
 }
 
 fn Lane.arm(mut l: Lane, hub: Hub, i: u64) {
-    let due = l.due_of(hub, i)
+    l.arm_by(i, l.due_of(hub, i))
+}
+
+fn Lane.arm_by(mut l: Lane, i: u64, due: u64) {
     if i < l.runs.pairs.len() && l.runs.pairs[i].client >= 0 {
         if due >= l.runs.pairs[i].queued { return }
         l.runs.pairs[i].queued = due
@@ -1627,6 +1645,7 @@ fn Lane.fire_timers(mut l: Lane, hub: Hub, now: u64)
         } else {
             if !l.slots[i].is_live() || l.slots[i].queued != top.value.at { continue }
             l.slots[i].queued = NEVER
+            l.slots[i].session.ensure_probes(hub.config.keepalive)
         }
         if l.due_of(hub, i) > now {
             l.arm(hub, i)
@@ -1849,10 +1868,12 @@ fn prepare(fd: i32, keepalive: u64) needs { Sockets } {
     send_at_once(fd)
 }
 
-fn sends_at_once(fd: i32) -> bool needs { Sockets } {
+fn sends_at_once(fd: i32) -> bool needs { Sockets } { option_on(fd, IPPROTO_TCP, TCP_NODELAY) }
+
+fn option_on(fd: i32, level: i32, name: i32) -> bool needs { Sockets } {
     let found = std.bytes.Bytes.zeroed(4)
     let len = AddrLen { value: 4 }
-    Sockets.get_bytes(fd, IPPROTO_TCP, TCP_NODELAY, mut found.slice_mut(0, 4), mut len) == 0 && std.bytes.load_u32_le(found.view_of(), 0) != 0
+    Sockets.get_bytes(fd, level, name, mut found.slice_mut(0, 4), mut len) == 0 && std.bytes.load_u32_le(found.view_of(), 0) != 0
 }
 
 fn send_at_once(fd: i32) needs { Sockets } {
