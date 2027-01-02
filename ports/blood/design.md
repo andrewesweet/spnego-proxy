@@ -58,9 +58,11 @@ closure and errors. Spend a quiet result once. Otherwise check individually.
 Never replay a sent request. Return one 502 if the server closes before replying.
 
 At 512 connections the compact layout raised throughput 19%. Grouping
-added 4.3% over individual checks. Budget 704 bytes per row. A close can
-race the send. Test every split, two clients, changed bodies, deadlines,
-group boundaries and closes on either side of the check.
+added 4.3% over individual checks. Budget 704 bytes per row. A server can
+close or send stray bytes after a quiet check. The proxy may mistake those
+bytes for the next reply to the same client. Grouping widens this interval.
+Test every split, two clients, changed bodies, deadlines, group boundaries
+and closes on either side of the check.
 
 ## Open, relay and log tunnels
 

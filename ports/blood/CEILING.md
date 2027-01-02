@@ -7,29 +7,56 @@ at `a47b4351`. Read it with `git show a47b4351:ports/blood/CEILING.md`.
 
 ## What the laptop measured
 
-Compare with closing Blood at `d9168012`. S1 is small HTTP, S2 opens a tunnel
-and exchanges 64 bytes each way, S3 transfers HTTP bodies and S4 transfers
-tunnel data. S5 holds idle tunnels, S6 mixes requests with slow readers and
-S7 measures overload. Higher rates and lower times, CPU and peaks win.
+On one core the judging build served 13% more small requests and opened
+41% more tunnels per second than closing Blood. It beat Go and Goose on
+both rates. On two cores its tunnel rate was level with Go's within the
+uncertainty of the race. Its middle-load tunnel p99 there was 3% higher
+than Goose's.
 
-These are medians of ratios within blocks. Brackets give 95% intervals where
-available. The last two scouting races used eight blocks each. The candidate
-at `29f36fb7` preceded the changes to waiting, admission, pacing and socket
-calls. Only the delayed download rows here measure the judging build
-`a47b4351`. The full judging race is pending.
+The laptop ran 16 blocks in two sessions with no errors or invalid rows.
+Each entry is the median of the ratios of Blood at `a47b4351` to the
+named build in the same block. Brackets give 95% intervals for the median
+where available. The race used the explicit full-LTO build. Results use
+one core unless stated. The load generator limited the two-core S1 maximum
+in 12 blocks, so we omit that rate.
 
-| One core | Relative to | Rate | CPU per GiB |
-| --- | --- | ---: | ---: |
-| Candidate, S1 maximum | Closing | 1.10 [1.08, 1.13] | |
-| Candidate, S2 maximum | Closing | 1.36 [1.32, 1.47] | |
-| Judging build, S3 down with 500 µs round trip | Closing | 1.02 [0.99, 1.03] | 1.02 [1.01, 1.06] |
-| Same download | Candidate | 1.11 [1.06, 1.21] | 0.85 [0.77, 0.89] |
+S1 serves small HTTP requests. S2 opens a tunnel and exchanges 64 bytes
+each way. S3 transfers HTTP bodies and S4 transfers tunnel data. S5 holds
+idle tunnels. S6 mixes requests with slow readers. S7 measures overload.
 
-Against closing Blood the candidate's middle-load p50 and p99 were 0.75
-and 0.82 for requests, 0.80 and 0.90 for tunnels. At saturation it served
-1.06 [1.05, 1.08] times Go's request rate and 1.04 [0.99, 1.04] times its
-tunnel rate. On two cores its tunnel rate was 0.96 [0.88, 0.99] of Go's.
-A one-core tunnel lead over Go remains uncertain.
+| Rate, higher is better | Closing Blood `d9168012` | Go `cf11a86c` | Goose `0ea03336` |
+| --- | ---: | ---: | ---: |
+| S1 maximum | 1.13 | 1.09 [1.07, 1.10] | 1.06 [1.04, 1.07] |
+| S1 maximum, changing field | 1.14 | 1.09 [1.08, 1.10] | 1.06 [1.06, 1.06] |
+| S1 maximum, 512 connections | 1.29 | 1.24 [1.23, 1.26] | 1.10 [1.08, 1.13] |
+| S2 maximum | 1.41 | 1.06 [1.05, 1.07] | 1.32 [1.29, 1.35] |
+| S2 maximum, two cores | 1.24 | 0.99 [0.97, 1.01] | 1.15 [1.12, 1.17] |
+| S3 down, 500 µs round trip | 1.01 | 1.14 [1.13, 1.15] | 1.06 [1.05, 1.07] |
+| S7 at twice capacity | 1.32 | — | — |
+
+| Latency, lower is better | Closing Blood | Go | Goose |
+| --- | ---: | ---: | ---: |
+| S1 middle p50 / p99 | 0.75 / 0.83 | 0.75 / 0.83 | 0.74 / 0.82 |
+| S2 middle p50 / p99 | 0.82 / 0.91 | 0.85 / 0.90 | 0.89 / 0.97 [0.94, 0.99] |
+| S2 middle p50 / p99, two cores | 0.84 / 0.92 | 0.77 / 0.85 | 0.92 / 1.03 [1.01, 1.07] |
+| S2 high p50 / p99 | 0.83 / 0.90 | 0.88 / 0.96 | 0.88 / 0.95 |
+
+The latency intervals apply to p99. Compared with closing Blood, the
+worker spent more CPU at light and middle loads and less at saturation.
+
+| CPU per operation relative to closing Blood | Light | Middle | High | Maximum | 500 µs round trip |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| S1 request | 1.23 | 1.16 | — | 0.88 | 0.90 |
+| S2 tunnel | 1.39 | 1.14 | 1.11 | 0.68 | 0.93 |
+
+Local S3, S4 and bulk rates ranged from 0.99 to 1.03 of closing Blood.
+S6 peak memory was 0.84 [0.62, 1.19]. Proportional set size was 0.78 per
+idle tunnel in S5 and 1.02 for the idle proxy.
+
+In a separate eight-block scouting race the same delayed download reached
+1.02 [0.99, 1.03] of closing Blood's rate for 1.02 [1.01, 1.06] times the
+CPU per GiB. Against the earlier candidate at `29f36fb7`, the ratios were
+1.11 [1.06, 1.21] for rate and 0.85 [0.77, 0.89] for CPU per GiB.
 
 ## How close the proxy came to the relays
 
@@ -57,8 +84,7 @@ p99, p99.9 or spread.
 On the VPS the best S3 relay, Edge, reached 11.28 GiB/s down and 11.01 up.
 Closing Blood reached 9.21 and 9.56. The gaps of 22% and 15% need a quieter
 machine. On the laptop Blend2 reached 1.04 [0.97, 1.10] of closing Blood
-on S3 downloads without delay. On two cores its S1 and S2 rates were 1.25
-and 1.19 times closing Blood. We lack a firm two-core limit.
+on S3 downloads without delay. We lack a firm two-core limit.
 
 Without a proxy the light and middle S1 medians were 149 and 136 µs.
 Blend2 added about 46 and 42 µs. At 500 µs round trip its light S1 and S2
@@ -83,7 +109,7 @@ the shared VPS help explain the results. They cannot settle a close race.
 | Adapt the wait to arrivals | Awake to closing at middle S1 gave 0.76 median for 1.16 CPU | Medium. Light S1 spread rose to 1.15 |
 | Sleep when empty | Rest to candidate used 0.83 [0.78, 0.87] CPU on light S2 with unchanged p50 and p99. Two-core middle S2 used 0.91 [0.88, 0.96] | Low. The first client wakes the worker |
 | Pack repeated HTTP into one row per pair | At 512 connections Models reached 1.14 and Dense 1.19 times closing rate | Medium. A 704-byte row and a return to the ordinary session on a miss |
-| Check idle servers in groups of 16 | Checks to Blend2 at 512 reached 1.043 [1.03, 1.07]. Polls per request fell from 0.988 to 0.107 under tracing | Medium. A close can cross the check |
+| Check idle servers in groups of 16 | Checks to Blend2 at 512 reached 1.043 [1.03, 1.07]. Polls per request fell from 0.988 to 0.107 under tracing | Medium. A close or stray bytes can follow the check |
 | Check for an already open dial and relay small plain transfers in place | The tunnel trial gave 0.93 middle S2 median. Whole made 3.01 epoll changes per tunnel against 4.00 on closing | Medium. Preserve blocked tails and agreement |
 | Batch tunnel records, write bytes directly, defer one repeated EOF | Ledger, Quill and Hush reached 1.16, 1.19 and 1.21 times closing S2 rate. A separate write per line cost the relay 18.5 percentage points | Medium. One unfinished batch per worker can be lost on a crash |
 | Return all spare pipes on the last close | FEAT-LIMITS-7 passed 30 of 30 runs on Blend2 against 28 on Blend | Low. The next burst opens fresh pipes |
