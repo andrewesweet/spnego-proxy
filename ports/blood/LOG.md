@@ -2753,3 +2753,29 @@ inside the group. In a separate trace of the test the turn
 used one poll of 16 sockets. Removing the call in dispatch
 removed this poll. The individual checks still let the
 functional test pass.
+
+## 2 January 2027, upstream probes in Cache
+
+Keep the first probe after the chosen period of silence on
+both sides. Leave the client, direct connections, HTTP and
+TLS alone. For a plain upstream CONNECT with a setup limit
+and a probe period of at least ten seconds, use the first
+setup wake if it comes within two seconds. Bring it forward
+if it has yet to go on the heap. If a later wake is already
+on the heap, set the options at once.
+
+The worker still sleeps until the earliest entry. Opening
+the tunnel cancels the setup limit but leaves its wake in
+place. At the wake check the socket before setting options.
+This also covers a server still deciding on CONNECT. Check
+before handing a tunnel to another worker as the wake stays
+behind. A cut has at most five seconds left to drain.
+
+The test with no idle limit failed with the call at the wake
+removed. It saw keep-alive off. It also checks the period,
+interval and next deadline. In a separate live run set the
+setup limit to 1.8 s. At 350 ms only the client side had
+the timer. At 2.4 s both had about 27 s left. The two peers
+each counted one more incoming segment between 29.3 and
+31.8 s of silence. The same check with the ordinary setup
+limit found both timers on at 350 ms.
